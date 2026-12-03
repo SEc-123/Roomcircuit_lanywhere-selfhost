@@ -2,13 +2,17 @@
 
 Select **Update** in RoomCircuit to see the current version, new version and what's changed. To install, close the game and press **A**. Keep RoomCircuit open until it finishes, then restart Atmosphère. Follow any further restart prompt and open **RoomCircuit** from `switch/RoomCircuit/`. Settings, custom nodes and appointments are preserved.
 
-For a first or manual install, extract the SD ZIP on a computer and merge `atmosphere/`, `switch/` and `config/` if present into the card root. The update screen is available even when the background module is missing or incompatible. If installation is interrupted, open **RoomCircuit Recovery** from the Homebrew Menu and follow its status before restarting.
+For a first or manual install, extract the SD ZIP on a computer and merge `atmosphere/`, `switch/` and `config/` if present into the card root. The update screen is available even when the background module is missing or incompatible.
+
+Updates started from the main RoomCircuit app in 0.9.16 or later keep a single app in the Homebrew Menu. If installation is interrupted and the main icon is missing, open the Homebrew Menu, press **B** to reach the SD root, then open **lanywhere → RoomCircuit Recovery**. Follow the recovery screen before restarting.
+
+An update started from 0.9.15 or earlier may show the previous app, the new app and **RoomCircuit Recovery**. After restarting, open **RoomCircuit** with the new version to finish the update.
 
 On restart, recognized settings and appointments are copied from the previous `switch/RoomCircuit/data/` or `lanywhere/` to `config/RoomCircuit/data/`; the originals are retained. Pending recovery or conflicting data can defer this migration. Keep both copies until recovery is complete. Custom node definitions are stored in `config/RoomCircuit/nodes.ini`.
 
 Older versions do not read the new data folder. If an older version changes its retained settings after a downgrade, back up and compare both data folders before deciding which changes to keep; they are not merged automatically.
 
-If **Update** asks you to move a conflicting file, move the exact path shown off the SD card and retry. For a leftover recovery app, that path is `switch/lanywhere-recovery.nro`. The updater keeps `lanywhere/.update/` and this recovery path for compatibility; do not remove them while an update is pending.
+If **Update** asks you to move a conflicting file, move the exact path shown off the SD card and retry. Keep `lanywhere/.update/` and the recovery app until the update finishes.
 
 **Uninstall can delete settings and appointments.** Back up `config/RoomCircuit/` and any older settings folders before choosing a full removal.
 
@@ -28,12 +32,16 @@ The preset managed build uses this update feed and the official signing steps ab
 
 点 RoomCircuit 的「更新」，查看当前版本、新版本和更新内容。关闭游戏后按 **A** 安装，完成后重启 Atmosphère。如仍有重启提示，按提示操作，再从 `switch/RoomCircuit/` 打开 RoomCircuit。设置、自定义节点和约局会保留。
 
-首次或手动安装时，在电脑解压 SD 包，把 `atmosphere/`、`switch/` 和存在的 `config/` 合并到卡根目录。后台缺失或版本不匹配时仍可打开更新入口。安装意外中断时，从自制软件菜单打开「RoomCircuit Recovery」处理，再按提示重启。
+首次或手动安装时，在电脑解压 SD 包，把 `atmosphere/`、`switch/` 和存在的 `config/` 合并到卡根目录。后台缺失或版本不匹配时仍可打开更新入口。
+
+从 0.9.16 或更高版本的 RoomCircuit 主程序发起更新后，相册中只保留一个入口。如果更新中断且主图标不见了，在自制软件菜单按 **B** 返回 SD 卡根目录，再进入「lanywhere → RoomCircuit Recovery」，按提示恢复并重启。
+
+从 0.9.15 或更早版本发起的更新可能显示旧版、新版和恢复图标。重启后，打开显示新版本号的 RoomCircuit 完成更新。
 
 重启后，旧的设置和约局会从 `switch/RoomCircuit/data/` 或 `lanywhere/` 校验复制到 `config/RoomCircuit/data/`，原文件保留。更新恢复未完成或数据冲突时迁移可能延后；恢复完成前请保留两处文件。自定义节点保存在 `config/RoomCircuit/nodes.ini`。
 
 旧版无法读取新数据目录。降级后若旧版修改过设置，请备份并对比两个数据目录，再决定保留哪些变更；它们不会自动合并。
 
-如果提示文件冲突，按提示将对应文件移出 SD 卡再重试。恢复应用残留的路径是 `switch/lanywhere-recovery.nro`。为兼容旧版本，更新事务仍使用 `lanywhere/.update/` 和这个恢复应用路径；更新未完成时不要删除。
+如果提示文件冲突，按提示将对应文件移出 SD 卡再重试。更新完成前请保留 `lanywhere/.update/` 和恢复应用。
 
 **卸载可能删除设置和约局。** 完全移除前，请备份 `config/RoomCircuit/` 和旧版设置目录。

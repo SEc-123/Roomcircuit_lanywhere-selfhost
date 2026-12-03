@@ -18,7 +18,7 @@ RoomCircuit
 
 在线更新
 点「更新」查看当前版本、新版本和更新内容。关闭游戏后按 A 安装，完成后重启回原来的大气层模式。
-安装中断时，从自制软件菜单打开 RoomCircuit Recovery。
+安装中断且主图标不见时，在自制软件菜单按 B 到 SD 卡根目录，再打开 lanywhere 文件夹里的 RoomCircuit Recovery。
 
 建房与加入
 • 单人建房。在大厅底部「建房线路」旁按 Y 更换节点，按 A 确认。在游戏的「本地无线」里建房。节点页按 R 筛地区，X 重新测速。
@@ -60,7 +60,7 @@ If older settings changed after a downgrade, back up and compare switch/RoomCirc
 
 Online updates
 Open Update to see both versions and what's new. Close the game and press A to install, then restart Atmosphère.
-If installation is interrupted, open RoomCircuit Recovery from the Homebrew Menu.
+If an interrupted update leaves the main icon missing, press B in the Homebrew Menu to reach the SD root, then open RoomCircuit Recovery in lanywhere/.
 
 Host or join
 • Host on your own. Press Y next to Hosting line, choose a node and press A. Host in the game’s Local Wireless menu. In the node picker, press R to filter by region or X to test again.

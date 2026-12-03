@@ -19,6 +19,8 @@ typedef enum {
     UPDATE_RECOVERY_CONFLICT,
     UPDATE_RENAMED_OVERLAY_CONFLICT,
     UPDATE_RENAMED_APP_CONFLICT,
+    UPDATE_PRIVATE_RECOVERY_CONFLICT,
+    UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT,
 } UpdateResult;
 
 typedef struct {
@@ -41,6 +43,9 @@ UpdateResult update_manifest_parse(const uint8_t raw[UPDATE_MANIFEST_SIZE],
 /* root is the absolute "sdmc:/" on Switch, or an isolated directory in host tests. */
 UpdateResult update_install(const char *root, const UpdateManifest *manifest,
                             const char *compressed_file, UpdateProgress progress, void *context);
+/* Replace the signed RoomCircuit entrypoints in place and keep recovery outside /switch. */
+UpdateResult update_install_canonical(const char *root, const UpdateManifest *manifest,
+                                      const char *compressed_file, UpdateProgress progress, void *context);
 /* Call before starting the relay-facing UI. Recovery may require a reboot. */
 UpdateResult update_recover(const char *root);
 /* Read-only inspection. An absent or empty transaction directory is clear. */

@@ -30,13 +30,18 @@
 #define COMMITTED 2u
 #define ROLLED_BACK 3u
 #define RECOVERY_APP "switch/lanywhere-recovery.nro"
+#define PRIVATE_RECOVERY_APP "lanywhere/RoomCircuit-Recovery.nro"
+#define CANONICAL_APP "switch/RoomCircuit/RoomCircuit.nro"
+#define CANONICAL_OVERLAY "switch/.overlays/RoomCircuit.ovl"
 #define BOOT_FLAG_ID 20u
 #define APP_ID 19u
+#define OVERLAY_ID 18u
 
 static atomic_flag updater_busy = ATOMIC_FLAG_INIT;
 typedef struct {
     uint32_t phase;
     uint32_t existed;
+    bool canonical_layout;
     char old_version[32];
     char new_version[32];
     uint32_t old_size[UPDATE_FILE_COUNT];
@@ -44,6 +49,14 @@ typedef struct {
     uint8_t old_hash[UPDATE_FILE_COUNT][32];
     uint8_t new_hash[UPDATE_FILE_COUNT][32];
 } Journal;
+
+static const char *install_destination(const Journal *journal, unsigned id) {
+    if (journal->canonical_layout) {
+        if (id == APP_ID) return CANONICAL_APP;
+        if (id == OVERLAY_ID) return CANONICAL_OVERLAY;
+    }
+    return LanywhereUpdateFiles[id];
+}
 
 typedef struct { const uint8_t *data; uint32_t size; uint8_t hash[32]; } Entry;
 
@@ -241,7 +254,8 @@ static bool matches_file(const char *path, uint32_t expected_size, const uint8_t
 }
 static bool journal_write(const char *root, const Journal *journal) {
     uint8_t bytes[JOURNAL_BYTES] = {0}; char temporary[PATH_MAX], path[PATH_MAX];
-    memcpy(bytes, "LNUT", 4); write32(bytes + 4, 1); write32(bytes + 8, journal->phase);
+    memcpy(bytes, "LNUT", 4); write32(bytes + 4, journal->canonical_layout ? 2 : 1);
+    write32(bytes + 8, journal->phase);
     write32(bytes + 12, journal->existed); memcpy(bytes + 16, journal->old_version, 32);
     memcpy(bytes + 48, journal->new_version, 32); write32(bytes + 80, UPDATE_FILE_COUNT);
     for (unsigned i = 0; i < UPDATE_FILE_COUNT; i++) {
@@ -262,7 +276,8 @@ static bool journal_read(const char *root, Journal *journal, bool *found) {
     FILE *stream = fopen(path, "rb"); if (!stream) return false;
     bool ok = fread(bytes, 1, sizeof(bytes), stream) == sizeof(bytes) && fgetc(stream) == EOF && !ferror(stream);
     if (fclose(stream) != 0) ok = false;
-    if (!ok || memcmp(bytes, "LNUT", 4) || read32(bytes + 4) != 1 || read32(bytes + 80) != UPDATE_FILE_COUNT ||
+    const uint32_t format = ok ? read32(bytes + 4) : 0;
+    if (!ok || memcmp(bytes, "LNUT", 4) || (format != 1 && format != 2) || read32(bytes + 80) != UPDATE_FILE_COUNT ||
         read32(bytes + 84) || read32(bytes + 8) != PREPARED ||
         (read32(bytes + 12) >> UPDATE_FILE_COUNT) || !display_text(bytes + 16, 32) || !display_text(bytes + 48, 32)) return false;
     uint32_t version[3];
@@ -270,6 +285,7 @@ static bool journal_read(const char *root, Journal *journal, bool *found) {
     digest(bytes, sizeof(bytes) - 32, hash);
     if (memcmp(hash, bytes + sizeof(bytes) - 32, 32)) return false;
     memset(journal, 0, sizeof(*journal)); journal->phase = read32(bytes + 8); journal->existed = read32(bytes + 12);
+    journal->canonical_layout = format == 2;
     memcpy(journal->old_version, bytes + 16, 32); memcpy(journal->new_version, bytes + 48, 32);
     for (unsigned i = 0; i < UPDATE_FILE_COUNT; i++) {
         const uint8_t *entry = bytes + 88 + i * 72;
@@ -314,10 +330,8 @@ static bool replace_file(const char *source, const char *target) {
 static bool verify_installed(const char *, const Journal *, bool);
 
 #define BRIDGE_BYTES (8u + 2u * 72u + 32u)
-static const unsigned BridgeIds[] = {18, 19};
-static const char *const BridgePaths[] = {
-    "switch/.overlays/RoomCircuit.ovl", "switch/RoomCircuit/RoomCircuit.nro"
-};
+static const unsigned BridgeIds[] = {OVERLAY_ID, APP_ID};
+static const char *const BridgePaths[] = {CANONICAL_OVERLAY, CANONICAL_APP};
 typedef struct {
     uint32_t existed;
     uint32_t old_size[2], new_size[2];
@@ -482,6 +496,14 @@ static bool bridge_recover_owner(const char *root) {
     return false;
 }
 
+static bool bridge_can_record_owner(const char *root) {
+    char owner[PATH_MAX], next[PATH_MAX]; bool exists, next_exists;
+    return safe_parent(root, BRIDGE_OWNER, true) && bridge_recover_owner(root) &&
+        path_join(owner, root, BRIDGE_OWNER) && regular_or_missing(owner, &exists) &&
+        (!exists || bridge_valid_owner(owner)) &&
+        path_join(next, root, BRIDGE_OWNER_NEXT) && regular_or_missing(next, &next_exists);
+}
+
 static bool bridge_write_owner(const char *root, const uint8_t cleanup[BRIDGE_CLEANUP_BYTES]) {
     char target[PATH_MAX], next[PATH_MAX], previous[PATH_MAX]; bool exists, previous_exists;
     uint8_t owner[BRIDGE_CLEANUP_BYTES];
@@ -517,22 +539,24 @@ static bool bridge_owned_matches(const char *root, unsigned index, const char *t
         size <= UPDATE_MAX_RAW && matches_file(target, size, owner + 8 + index * 36);
 }
 
+static bool signed_entrypoints(const char *root, const char *version, uint8_t record[156]) {
+    char path[PATH_MAX]; bool exists;
+    const char *relative = "switch/RoomCircuit/.entrypoints-signed";
+    if (!safe_parent(root, relative, false) || !path_join(path, root, relative) ||
+        !regular_or_missing(path, &exists) || !exists) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    bool valid = fread(record, 1, 156, file) == 156 && fgetc(file) == EOF && !ferror(file);
+    if (fclose(file) != 0) valid = false;
+    return valid && !memcmp(record, "RCI1", 4) && display_text(record + 4, 16) &&
+        !strcmp((const char *)record + 4, version) && update_crypto_ready() &&
+        crypto_sign_verify_detached(record + 92, record, 92, UPDATE_VERIFY_PUBLIC_KEY) == 0;
+}
+
 void update_record_renamed_ownership(const char *root, const char *version) {
     if (!root || !version || atomic_flag_test_and_set(&updater_busy)) return;
-    char owner_path[PATH_MAX], signed_path[PATH_MAX]; bool exists;
-    if (!bridge_recover_owner(root) || !safe_parent(root, BRIDGE_OWNER, false) || !path_join(owner_path, root, BRIDGE_OWNER) ||
-        !regular_or_missing(owner_path, &exists) ||
-        !safe_parent(root, "switch/RoomCircuit/.entrypoints-signed", false) ||
-        !path_join(signed_path, root, "switch/RoomCircuit/.entrypoints-signed") ||
-        !regular_or_missing(signed_path, &exists) || !exists) goto done;
-    uint8_t signed_record[156]; FILE *file = fopen(signed_path, "rb");
-    if (!file) goto done;
-    bool valid = fread(signed_record, 1, sizeof(signed_record), file) == sizeof(signed_record) &&
-        fgetc(file) == EOF && !ferror(file);
-    if (fclose(file) != 0) valid = false;
-    if (!valid || memcmp(signed_record, "RCI1", 4) || !display_text(signed_record + 4, 16) ||
-        strcmp((const char *)signed_record + 4, version) || !update_crypto_ready() ||
-        crypto_sign_verify_detached(signed_record + 92, signed_record, 92, UPDATE_VERIFY_PUBLIC_KEY) != 0) goto done;
+    uint8_t signed_record[156];
+    if (!bridge_recover_owner(root) || !signed_entrypoints(root, version, signed_record)) goto done;
     uint8_t cleanup[BRIDGE_CLEANUP_BYTES] = {0}; memcpy(cleanup, "RCC1", 4);
     bool already_owned = true;
     for (unsigned i = 0; i < 2; i++) {
@@ -578,6 +602,10 @@ UpdateResult update_promote_renamed(const char *root, bool allow_existing) {
     Journal journal; BridgeJournal bridge; bool found, has_bridge;
     if (!safe_parent(root, TXN "/journal", false) || !journal_read(root, &journal, &found) || !found || journal.phase != COMMITTED ||
         !verify_installed(root, &journal, false) || !bridge_read(root, &bridge, &has_bridge)) goto done;
+    if (journal.canonical_layout) {
+        if (!has_bridge) result = UPDATE_OK;
+        goto done;
+    }
     if (!has_bridge) {
         memset(&bridge, 0, sizeof(bridge));
         for (unsigned i = 0; i < 2; i++) {
@@ -623,8 +651,10 @@ static bool cleanup_recovery_app(const char *root) {
     uint8_t marker[40]; FILE *stream = fopen(marker_path, "rb"); if (!stream) return false;
     bool ok = fread(marker, 1, sizeof(marker), stream) == sizeof(marker) && fgetc(stream) == EOF && !ferror(stream);
     if (fclose(stream) != 0) ok = false;
-    if (!path_join(app_path, root, RECOVERY_APP) || !regular_or_missing(app_path, &exists)) return false;
-    if (exists && (!ok || memcmp(marker, "LNR1", 4) ||
+    const bool private_recovery = ok && !memcmp(marker, "LNR2", 4);
+    const char *relative = private_recovery ? PRIVATE_RECOVERY_APP : RECOVERY_APP;
+    if (!path_join(app_path, root, relative) || !regular_or_missing(app_path, &exists)) return false;
+    if (exists && (!ok || (!private_recovery && memcmp(marker, "LNR1", 4)) ||
         !matches_file(app_path, read32(marker + 4), marker + 8) || unlink(app_path) != 0)) return false;
     return unlink(marker_path) == 0;
 }
@@ -651,7 +681,8 @@ static bool cleanup_transaction(const char *root) {
 static bool verify_installed(const char *root, const Journal *journal, bool old) {
     for (unsigned i = 0; i < UPDATE_FILE_COUNT; i++) {
         char path[PATH_MAX]; bool exists;
-        if (!safe_parent(root, LanywhereUpdateFiles[i], false) || !path_join(path, root, LanywhereUpdateFiles[i]) ||
+        const char *relative = install_destination(journal, i);
+        if (!safe_parent(root, relative, false) || !path_join(path, root, relative) ||
             !regular_or_missing(path, &exists)) return false;
         if (old && !(journal->existed & (1u << i))) { if (exists) return false; continue; }
         if (!exists || !matches_file(path, old ? journal->old_size[i] : journal->new_size[i],
@@ -674,7 +705,8 @@ static bool rollback(const char *root, Journal *journal) {
     for (unsigned step = 0; step < UPDATE_FILE_COUNT; step++) {
         const unsigned i = step == UPDATE_FILE_COUNT - 1 ? BOOT_FLAG_ID : step >= BOOT_FLAG_ID ? step + 1 : step;
         char target[PATH_MAX], backup[PATH_MAX], temporary[PATH_MAX]; bool exists;
-        if (!safe_parent(root, LanywhereUpdateFiles[i], true) || !path_join(target, root, LanywhereUpdateFiles[i]) ||
+        const char *relative = install_destination(journal, i);
+        if (!safe_parent(root, relative, true) || !path_join(target, root, relative) ||
             !regular_or_missing(target, &exists)) return false;
         if (journal->existed & (1u << i)) {
             if (!transaction_path(backup, root, "old", i) || !path_join(temporary, root, TXN "/restore") ||
@@ -695,9 +727,13 @@ static UpdateResult recover_locked(const char *root) {
     Journal journal; bool found;
     if (!journal_read(root, &journal, &found)) return UPDATE_RECOVERY_REQUIRED;
     if (!found) return cleanup_transaction(root) ? UPDATE_OK : UPDATE_RECOVERY_REQUIRED;
+    if (journal.canonical_layout) {
+        BridgeJournal bridge;
+        if (!bridge_read(root, &bridge, &found) || found) return UPDATE_RECOVERY_REQUIRED;
+    }
     if (journal.phase == PREPARED && !rollback(root, &journal)) return UPDATE_RECOVERY_REQUIRED;
     bool old = journal.phase == ROLLED_BACK;
-    if (old && !bridge_restore(root)) return UPDATE_RECOVERY_REQUIRED;
+    if (old && !journal.canonical_layout && !bridge_restore(root)) return UPDATE_RECOVERY_REQUIRED;
     if (!verify_installed(root, &journal, old)) return UPDATE_RECOVERY_REQUIRED;
     return old ? UPDATE_RECOVERED : UPDATE_INSTALLED;
 }
@@ -743,7 +779,7 @@ UpdateResult update_acknowledge(const char *root) {
     Journal journal; BridgeJournal bridge; bool found, has_bridge = false; UpdateResult result = UPDATE_RECOVERY_REQUIRED;
     if (safe_parent(root, TXN "/journal", false) && journal_read(root, &journal, &found) && found &&
         journal.phase != PREPARED && verify_installed(root, &journal, journal.phase == ROLLED_BACK) &&
-        bridge_read(root, &bridge, &has_bridge)) {
+        bridge_read(root, &bridge, &has_bridge) && (!journal.canonical_layout || !has_bridge)) {
         bool valid = true;
         if (has_bridge && journal.phase == COMMITTED) {
             for (unsigned i = 0; i < 2; i++) {
@@ -756,6 +792,16 @@ UpdateResult update_acknowledge(const char *root) {
         }
         if (valid && has_bridge && journal.phase == COMMITTED)
             valid = bridge_cleanup_record(root, &bridge);
+        if (valid && journal.canonical_layout && journal.phase == COMMITTED) {
+            uint8_t owner[BRIDGE_CLEANUP_BYTES] = {0};
+            memcpy(owner, "RCC1", 4);
+            for (unsigned i = 0; i < 2; i++) {
+                const unsigned id = BridgeIds[i];
+                write32(owner + 4 + i * 36, journal.new_size[id]);
+                memcpy(owner + 8 + i * 36, journal.new_hash[id], 32);
+            }
+            valid = bridge_write_owner(root, owner);
+        }
         if (valid && cleanup_transaction(root)) {
             result = UPDATE_OK;
             if (has_bridge && journal.phase == COMMITTED) bridge_finish_cleanup(root);
@@ -801,7 +847,7 @@ static bool bundle_entries(const uint8_t *raw, size_t size, const char *version,
     return true;
 }
 
-static bool write_recovery_app(const char *root, const Entry *app) {
+static bool write_recovery_app(const char *root, const Entry *app, bool canonical) {
     uint32_t control;
     if (!nro_control(app->data, app->size, &control)) return false;
     uint8_t *copy = malloc(app->size);
@@ -812,10 +858,11 @@ static bool write_recovery_app(const char *root, const Entry *app) {
         memset(title, 0, 0x200); memcpy(title, "RoomCircuit Recovery", sizeof("RoomCircuit Recovery"));
     }
     char staged[PATH_MAX], target[PATH_MAX], marker_path[PATH_MAX]; bool exists;
-    uint8_t marker[40]; memcpy(marker, "LNR1", 4); write32(marker + 4, app->size);
+    const char *relative = canonical ? PRIVATE_RECOVERY_APP : RECOVERY_APP;
+    uint8_t marker[40]; memcpy(marker, canonical ? "LNR2" : "LNR1", 4); write32(marker + 4, app->size);
     digest(copy, app->size, marker + 8);
-    bool ok = safe_parent(root, RECOVERY_APP, true) && path_join(staged, root, TXN "/recovery-next") &&
-        path_join(target, root, RECOVERY_APP) && regular_or_missing(target, &exists) && !exists &&
+    bool ok = safe_parent(root, relative, true) && path_join(staged, root, TXN "/recovery-next") &&
+        path_join(target, root, relative) && regular_or_missing(target, &exists) && !exists &&
         path_join(marker_path, root, TXN "/recovery-owned") && write_file(staged, copy, app->size) &&
         write_file(marker_path, marker, sizeof(marker)) && durable_directory(root) &&
         rename(staged, target) == 0 && durable_directory(root);
@@ -823,7 +870,8 @@ static bool write_recovery_app(const char *root, const Entry *app) {
 }
 
 static UpdateResult install_locked(const char *root, const UpdateManifest *manifest,
-                                  const char *compressed_file, UpdateProgress progress, void *context) {
+                                  const char *compressed_file, UpdateProgress progress, void *context,
+                                  bool canonical) {
     UpdateManifest verified;
     if (!manifest) return UPDATE_INVALID;
     UpdateResult result = update_manifest_parse(manifest->raw_manifest, manifest->current_version, &verified);
@@ -836,6 +884,12 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     // With no pending transaction, a recovery file has no verified owner.
     if (lstat(recovery_path, &recovery_info) == 0) return UPDATE_RECOVERY_CONFLICT;
     if (errno != ENOENT) return UPDATE_IO;
+    if (canonical) {
+        if (!path_join(recovery_path, root, PRIVATE_RECOVERY_APP)) return UPDATE_INVALID;
+        if (lstat(recovery_path, &recovery_info) == 0) return UPDATE_PRIVATE_RECOVERY_CONFLICT;
+        if (errno != ENOENT) return UPDATE_IO;
+        if (!bridge_can_record_owner(root)) return UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT;
+    }
     uint32_t size; uint8_t hash[32];
     if (!file_digest(compressed_file, &size, hash)) return UPDATE_IO;
     if (size != verified.compressed_size || memcmp(hash, verified.bundle_sha256, 32)) return UPDATE_INVALID;
@@ -863,7 +917,7 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     if (result != UPDATE_OK || !bundle_entries(raw, verified.raw_size, verified.version, entries)) {
         free(raw); return result == UPDATE_OK ? UPDATE_INVALID : result;
     }
-    Journal journal = {0}; journal.phase = PREPARED;
+    Journal journal = {0}; journal.phase = PREPARED; journal.canonical_layout = canonical;
     memcpy(journal.old_version, verified.current_version, 32); memcpy(journal.new_version, verified.version, 32);
     struct statvfs disk;
     if (statvfs(root, &disk) != 0 || !disk.f_frsize) { free(raw); return UPDATE_SPACE; }
@@ -872,10 +926,23 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
      * and the largest old file copied during rollback before replacement. */
     uint64_t needed_blocks = (entries[APP_ID].size + block_size - 1) / block_size;
     uint32_t largest_old = 0;
+    uint8_t signed_record[156];
+    const bool signed_owner = canonical && signed_entrypoints(root, verified.current_version, signed_record);
     for (unsigned i = 0; i < UPDATE_FILE_COUNT; i++) {
         char target[PATH_MAX]; bool exists;
-        if (!safe_parent(root, LanywhereUpdateFiles[i], true) || !path_join(target, root, LanywhereUpdateFiles[i]) ||
+        const char *relative = install_destination(&journal, i);
+        if (!safe_parent(root, relative, true) || !path_join(target, root, relative) ||
             !regular_or_missing(target, &exists)) { free(raw); return UPDATE_IO; }
+        if (canonical && exists && (i == APP_ID || i == OVERLAY_ID)) {
+            const unsigned index = i == APP_ID ? 1 : 0;
+            const uint8_t *entry = signed_record + 20 + (1 - index) * 36;
+            const bool matches_signed = signed_owner && matches_file(target, read32(entry), entry + 4);
+            if (!matches_signed && !bridge_owned_matches(root, index, target) &&
+                !matches_file(target, entries[i].size, entries[i].hash)) {
+                free(raw);
+                return i == APP_ID ? UPDATE_RENAMED_APP_CONFLICT : UPDATE_RENAMED_OVERLAY_CONFLICT;
+            }
+        }
         journal.new_size[i] = entries[i].size; memcpy(journal.new_hash[i], entries[i].hash, 32);
         needed_blocks += (entries[i].size + block_size - 1) / block_size;
         if (exists) {
@@ -894,7 +961,7 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     if (!safe_parent(root, TXN "/journal", true)) { free(raw); return UPDATE_IO; }
     for (unsigned i = 0; i < UPDATE_FILE_COUNT; i++) {
         char target[PATH_MAX], staged[PATH_MAX], backup[PATH_MAX];
-        if (!path_join(target, root, LanywhereUpdateFiles[i]) || !transaction_path(staged, root, "new", i) ||
+        if (!path_join(target, root, install_destination(&journal, i)) || !transaction_path(staged, root, "new", i) ||
             !transaction_path(backup, root, "old", i)) { result = UPDATE_IO; break; }
         if (journal.existed & (1u << i)) {
             if (!copy_file(target, backup) || !matches_file(backup, journal.old_size[i], journal.old_hash[i])) {
@@ -905,7 +972,7 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
             result = UPDATE_IO; break;
         }
     }
-    if (result == UPDATE_OK && !write_recovery_app(root, &entries[APP_ID])) result = UPDATE_IO;
+    if (result == UPDATE_OK && !write_recovery_app(root, &entries[APP_ID], canonical)) result = UPDATE_IO;
     free(raw);
     if (result != UPDATE_OK) { cleanup_transaction(root); return result; }
     /* A second free-space check preserves the rollback scratch budget even if
@@ -922,8 +989,9 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     for (unsigned step = 0; step < UPDATE_FILE_COUNT; step++) {
         const unsigned i = step == UPDATE_FILE_COUNT - 1 ? BOOT_FLAG_ID : step >= BOOT_FLAG_ID ? step + 1 : step;
         char staged[PATH_MAX], target[PATH_MAX]; bool exists;
-        if (!safe_parent(root, LanywhereUpdateFiles[i], false) || !transaction_path(staged, root, "new", i) ||
-            !path_join(target, root, LanywhereUpdateFiles[i]) || !regular_or_missing(target, &exists) ||
+        const char *relative = install_destination(&journal, i);
+        if (!safe_parent(root, relative, false) || !transaction_path(staged, root, "new", i) ||
+            !path_join(target, root, relative) || !regular_or_missing(target, &exists) ||
             !replace_file(staged, target) || !durable_directory(root) ||
             !matches_file(target, journal.new_size[i], journal.new_hash[i])) {
             return rollback(root, &journal) ? UPDATE_RECOVERED : UPDATE_RECOVERY_REQUIRED;
@@ -938,6 +1006,14 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
 UpdateResult update_install(const char *root, const UpdateManifest *manifest,
                             const char *compressed_file, UpdateProgress progress, void *context) {
     if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context);
+    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, false);
     atomic_flag_clear(&updater_busy); return result;
+}
+
+UpdateResult update_install_canonical(const char *root, const UpdateManifest *manifest,
+                                      const char *compressed_file, UpdateProgress progress, void *context) {
+    if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
+    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, true);
+    atomic_flag_clear(&updater_busy);
+    return result;
 }

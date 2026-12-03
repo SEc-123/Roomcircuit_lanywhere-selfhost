@@ -135,6 +135,8 @@ static const UiTranslation translations[] = {
     {"Free some SD space and try again.", "请清理 SD 卡空间后重试。"},
     {"Update verification failed. Try again.", "更新校验失败，请重试。"},
     {"Move switch/lanywhere-recovery.nro off the SD card, then retry.", "请将 switch/lanywhere-recovery.nro 移出 SD 卡后重试。"},
+    {"Move lanywhere/RoomCircuit-Recovery.nro off the SD card, then retry.", "请将 lanywhere/RoomCircuit-Recovery.nro 移出 SD 卡后重试。"},
+    {"Move .entrypoints-owned-* out of switch/RoomCircuit, then retry.", "请将 switch/RoomCircuit 中的 .entrypoints-owned-* 移出 SD 卡后重试。"},
     {"Update cannot be installed. Use the complete SD package.", "无法安装更新，请使用完整 SD 包。"},
     {"Close the game from HOME, then try again.", "请在 HOME 关闭游戏后重试。"},
     {"Open switch/lanywhere.nro from Album to update.", "请从相册打开 switch/lanywhere.nro 后更新。"},

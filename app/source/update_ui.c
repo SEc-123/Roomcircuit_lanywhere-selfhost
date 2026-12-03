@@ -43,7 +43,7 @@ typedef struct {
 static Mutex lock;
 static UpdateView state;
 static Thread worker;
-static bool thread_created, socket_ready, canonical_path, initialized;
+static bool thread_created, socket_ready, canonical_path, canonical_install, initialized;
 static atomic_bool rollback_pending, must_exit;
 static atomic_bool worker_done, cancel_requested;
 static bool (*installation_allowed)(void *);
@@ -90,6 +90,10 @@ static const char *core_error(UpdateResult result)
     if (result == UPDATE_SPACE) return "Free some SD space and try again.";
     if (result == UPDATE_IO) return "Could not prepare the installation files on the SD card.";
     if (result == UPDATE_RECOVERY_CONFLICT) return "Move switch/lanywhere-recovery.nro off the SD card, then retry.";
+    if (result == UPDATE_PRIVATE_RECOVERY_CONFLICT) return "Move lanywhere/RoomCircuit-Recovery.nro off the SD card, then retry.";
+    if (result == UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT) return "Move .entrypoints-owned-* out of switch/RoomCircuit, then retry.";
+    if (result == UPDATE_RENAMED_APP_CONFLICT) return "Move conflicting switch/RoomCircuit/RoomCircuit.nro, then retry.";
+    if (result == UPDATE_RENAMED_OVERLAY_CONFLICT) return "Move conflicting switch/.overlays/RoomCircuit.ovl, then retry.";
     if (result == UPDATE_SIGNATURE || result == UPDATE_INVALID) return "Update verification failed. Try again.";
     return "Update cannot be installed. Use the complete SD package.";
 }
@@ -185,7 +189,9 @@ static void install_worker(void *unused)
     state.error = NULL;
     state.changed = true;
     mutexUnlock(&lock);
-    const UpdateResult installed = update_install(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL);
+    const UpdateResult installed = canonical_install ?
+        update_install_canonical(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL) :
+        update_install(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL);
     unlink(UpdateDownload);
     if (installed == UPDATE_OK || installed == UPDATE_INSTALLED) {
         must_exit = true;
@@ -266,6 +272,7 @@ bool update_ui_initialize(const char *running_path)
     const bool legacy_path = running_path && (!strcmp(running_path, "sdmc:/switch/lanywhere.nro") ||
         !strcmp(running_path, "/switch/lanywhere.nro"));
     canonical_path = renamed_path || legacy_path;
+    canonical_install = renamed_path;
     UpdateResult recovered = UPDATE_OK;
     if (game_closed()) {
         recovered = update_recover(UpdateRoot);
@@ -279,11 +286,7 @@ bool update_ui_initialize(const char *running_path)
         if (pending == UPDATE_INSTALLED) {
             const UpdateResult bridge = update_promote_renamed(UpdateRoot, renamed_path);
             if (bridge != UPDATE_OK) {
-                const char *error = bridge == UPDATE_RENAMED_APP_CONFLICT ?
-                    "Move conflicting switch/RoomCircuit/RoomCircuit.nro, then retry." :
-                    bridge == UPDATE_RENAMED_OVERLAY_CONFLICT ?
-                    "Move conflicting switch/.overlays/RoomCircuit.ovl, then retry." : core_error(bridge);
-                set_state(UpdateRecoveryBlocked, error);
+                set_state(UpdateRecoveryBlocked, core_error(bridge));
                 return true;
             }
         }

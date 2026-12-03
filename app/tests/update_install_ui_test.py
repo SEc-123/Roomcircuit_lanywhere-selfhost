@@ -36,9 +36,9 @@ harness=r'''
 /* TYPES */
 static UpdateView state;
 static int lock;
-static bool canonical_path=true, initialized=true;
+static bool canonical_path=true, canonical_install=true, initialized=true;
 static atomic_bool cancel_requested,rollback_pending,must_exit;
-static unsigned safe_calls,download_calls,install_calls,finish_calls,unlinks,lock_calls;
+static unsigned safe_calls,download_calls,install_calls,canonical_calls,finish_calls,unlinks,lock_calls;
 static bool safe_before=true,safe_after=true,cancel_after_download,cancel_at_commit;
 static UpdateResult install_result=UPDATE_INSTALLED,recovery_result=UPDATE_OK, check_result=UPDATE_OK;
 static UpdateNetworkResult network_result=UpdateNetworkOk;
@@ -76,6 +76,10 @@ UpdateResult update_install(const char *root,const UpdateManifest *manifest,cons
  assert(state.completed==0 && state.total==UPDATE_FILE_COUNT);
  install_calls++;progress(UPDATE_FILE_COUNT,UPDATE_FILE_COUNT,context);return install_result;
 }
+UpdateResult update_install_canonical(const char *root,const UpdateManifest *manifest,const char *path,UpdateProgress progress,void *context){
+ canonical_calls++;
+ return update_install(root,manifest,path,progress,context);
+}
 UpdateResult update_recover(const char *root){assert(!strcmp(root,UpdateRoot));return recovery_result;}
 #define mkdir fake_mkdir
 #define lstat fake_lstat
@@ -84,8 +88,8 @@ UpdateResult update_recover(const char *root){assert(!strcmp(root,UpdateRoot));r
 static void reset(const char *version){
  state=(UpdateView){0};snprintf(state.manifest.version,sizeof(state.manifest.version),"%s",version);
  state.manifest.bundle_sha256[0]=0x42;state.manifest.compressed_size=100;
- safe_calls=download_calls=install_calls=finish_calls=unlinks=lock_calls=0;
- safe_before=safe_after=canonical_path=true;cancel_after_download=cancel_at_commit=false;
+ safe_calls=download_calls=install_calls=canonical_calls=finish_calls=unlinks=lock_calls=0;
+ safe_before=safe_after=canonical_path=canonical_install=true;cancel_after_download=cancel_at_commit=false;
  atomic_store(&cancel_requested,false);atomic_store(&rollback_pending,false);atomic_store(&must_exit,false);
  install_result=UPDATE_INSTALLED;recovery_result=UPDATE_OK;network_result=UpdateNetworkOk;
 }
@@ -101,7 +105,9 @@ int main(void){
  reset("0.7.1");safe_after=false;install_worker(NULL);
  assert(state.screen==UpdateOffered&&!install_calls&&unlinks==1&&!strcmp(state.error,"Close the game from HOME, then try again."));
  reset("0.7.1");install_worker(NULL);
- assert(state.screen==UpdateRestart&&must_exit&&install_calls==1&&finish_calls==1&&unlinks==1);
+ assert(state.screen==UpdateRestart&&must_exit&&install_calls==1&&canonical_calls==1&&finish_calls==1&&unlinks==1);
+ reset("0.7.1");canonical_install=false;install_worker(NULL);
+ assert(state.screen==UpdateRestart&&must_exit&&install_calls==1&&canonical_calls==0);
  reset("0.7.1");install_result=UPDATE_IO;recovery_result=UPDATE_RECOVERED;install_worker(NULL);
  assert(state.screen==UpdateRestart&&must_exit&&rollback_pending&&install_calls==1);
  reset("0.7.1");install_result=UPDATE_IO;recovery_result=UPDATE_RECOVERY_REQUIRED;install_worker(NULL);

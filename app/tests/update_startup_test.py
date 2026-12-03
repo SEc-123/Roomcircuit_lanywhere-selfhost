@@ -44,7 +44,7 @@ static unsigned recover_result,pending_result,ack_result,pm_init_result,pm_resul
 static unsigned bridge_calls; static bool bridge_allow_existing;
 static u64 application_pid,current_pid=100;
 static const char *pending_version="0.7.0",*module_version="0.7.0";
-static bool malformed,initialized,canonical_path,socket_ready,rollback_pending,must_exit;
+static bool malformed,initialized,canonical_path,canonical_install,socket_ready,rollback_pending,must_exit;
 static bool storage_available = true;
 static unsigned storage_generation = 3;
 static bool roomcircuit_storage_available(void){return storage_available;}
@@ -96,14 +96,15 @@ static Result svcGetProcessId(u64 *out,int handle){assert(handle==CUR_PROCESS_HA
 /* FUNCTIONS */
 static void reset(void){
  update_ui_shutdown();assert(!socket_registered);
- rollback_pending=must_exit=false;initialized=canonical_path=socket_ready=socket_error=false;
+ rollback_pending=must_exit=false;initialized=canonical_path=canonical_install=socket_ready=socket_error=false;
  ack_calls=start_calls=recover_calls=inspect_calls=open_calls=close_calls=wait_calls=bridge_calls=0;bridge_result=UPDATE_OK;bridge_allow_existing=false;
  state.screen=-1;inspect_result=UPDATE_OK;pm_init_result=pm_result=0;application_pid=0;recover_result=UPDATE_OK;
  pending_result=UPDATE_INSTALLED;ack_result=UPDATE_OK;pending_version=module_version="0.7.0";svc_result=0;malformed=false;
 }
 int main(void){
  assert(!strcmp(UpdateRoot,"sdmc:/"));
- reset();assert(!update_ui_initialize("sdmc:/switch/lanywhere.nro")&&canonical_path&&start_calls==1&&!ack_calls);
+ reset();assert(!update_ui_initialize("sdmc:/switch/lanywhere.nro")&&canonical_path&&!canonical_install&&start_calls==1&&!ack_calls);
+ reset();assert(!update_ui_initialize("sdmc:/switch/RoomCircuit/RoomCircuit.nro")&&canonical_path&&canonical_install&&start_calls==1&&!ack_calls);
  reset();recover_result=UPDATE_INSTALLED;assert(update_ui_initialize("sdmc:/switch/lanywhere.nro")&&ack_calls==1&&!start_calls&&state.screen==UpdateRestart);
  reset();recover_result=pending_result=UPDATE_RECOVERED;assert(!update_ui_initialize("sdmc:/switch/lanywhere.nro")&&ack_calls==1);
  reset();recover_result=UPDATE_INSTALLED;pending_version="0.8.0";assert(update_ui_initialize("sdmc:/switch/lanywhere.nro")&&!ack_calls&&state.screen==UpdateRestart);

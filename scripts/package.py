@@ -156,7 +156,7 @@ def package_files(version, server, port, embedded):
         "安装：将 atmosphere、switch 及存在的 config 合并到 SD 卡根目录，再启动大气层。\n"
         "从相册打开 RoomCircuit。按 − 或点「约局」可预约。\n"
         "有新版时，应用顶部高亮提示。关闭游戏后安装，完成后重启回原来的大气层模式。\n"
-        "安装中断时，从自制软件菜单打开 RoomCircuit Recovery。\n"
+        "安装中断且主图标不见时，在自制软件菜单按 B 到 SD 卡根目录，再打开 lanywhere 文件夹里的 RoomCircuit Recovery。\n"
         f"{setup}\n"
         "语言跟随系统。中文系统显示中文，其他语言显示英文。\n"
         "在大厅底部「建房线路」旁按 Y 更换节点，按 A 确认。在游戏的「本地无线」里建房。\n"

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <sodium.h>
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -18,6 +20,7 @@
 static uint8_t test_key[32], secret_key[64];
 static char test_root[4096];
 static unsigned fault_at, mutation_count;
+static const char *fault_target;
 static bool inject_fail, cleanup_fault, owner_fault, directory_fault;
 static uint64_t fake_available;
 static unsigned last_progress;
@@ -53,7 +56,8 @@ static bool mutation(const char *path) {
         !strcmp(path + strlen(test_root), "/switch/RoomCircuit/.legacy-cleanup-v1") ||
         !strcmp(path + strlen(test_root), "/switch/RoomCircuit/.entrypoints-owned-v1")) && ++mutation_count == fault_at)
         _exit(99);
-    if (managed(path) && ++mutation_count == fault_at) {
+    if (managed(path) && (!fault_target || !strcmp(path + strlen(test_root) + 1, fault_target)) &&
+        ++mutation_count == fault_at) {
         if (inject_fail) return true;
         _exit(99);
     }
@@ -182,6 +186,144 @@ static void assert_commit_before_complete(unsigned completed, unsigned total, vo
         assert(journal_read(context, &journal, &found) && found && journal.phase == COMMITTED);
     }
 }
+
+static bool regular_file_at(const char *relative) {
+    char path[PATH_MAX]; bool exists;
+    assert(path_join(path, test_root, relative) && regular_or_missing(path, &exists));
+    return exists;
+}
+
+static unsigned visible_update_entries(void) {
+    char folder[PATH_MAX]; assert(path_join(folder, test_root, "switch"));
+    DIR *directory = opendir(folder); assert(directory);
+    // The fixture has one named app folder. hbmenu also lists every regular
+    // .nro at the /switch level and skips dot-prefixed entries.
+    unsigned visible = regular_file_at("switch/RoomCircuit/RoomCircuit.nro");
+    for (struct dirent *entry; (entry = readdir(directory));) {
+        const char *extension = strrchr(entry->d_name, '.');
+        if (entry->d_name[0] == '.' || !extension || strcasecmp(extension, ".nro")) continue;
+        char relative[PATH_MAX];
+        int length = snprintf(relative, sizeof(relative), "switch/%s", entry->d_name);
+        assert(length > 0 && (size_t)length < sizeof(relative));
+        visible += regular_file_at(relative);
+    }
+    assert(closedir(directory) == 0);
+    return visible;
+}
+
+static void prepare_canonical_root(const char *base, unsigned number) {
+    prepare_root(base, number, false);
+    for (unsigned i = 0; i < 2; i++) {
+        char old[PATH_MAX];
+        assert(path_join(old, test_root, LanywhereUpdateFiles[BridgeIds[i]]) && unlink(old) == 0);
+        create_known_renamed(test_root, BridgePaths[i], "0.7.0");
+    }
+    establish_signed_ownership(test_root, "0.7.0");
+}
+
+static void test_canonical_update(const char *base, const UpdateManifest *manifest) {
+    const char recovery[] = "lanywhere/RoomCircuit-Recovery.nro";
+
+    // The previous installer exposed the canonical app, legacy app and
+    // Recovery after installation and kept all three pending acknowledgement.
+    prepare_canonical_root(base, 1040);
+    assert(visible_update_entries() == 1);
+    assert(update_install(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(visible_update_entries() == 3);
+    assert(update_recover(test_root) == UPDATE_INSTALLED && visible_update_entries() == 3);
+    assert(update_promote_renamed(test_root, true) == UPDATE_OK);
+    assert(update_acknowledge(test_root) == UPDATE_OK && visible_update_entries() == 1);
+    assert_settings();
+
+    // A current installer commits to the canonical app and overlay before
+    // initial boot acknowledgement. The Recovery copy is outside /switch.
+    prepare_canonical_root(base, 1041);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_transaction_pending(test_root) == UPDATE_RECOVERY_REQUIRED);
+    assert(visible_update_entries() == 1 && regular_file_at(recovery));
+    assert(!regular_file_at("switch/.overlays/lanywhere.ovl"));
+    char pending[32];
+    assert(update_recover(test_root) == UPDATE_INSTALLED && visible_update_entries() == 1);
+    assert(update_pending_version(test_root, pending) == UPDATE_INSTALLED && !strcmp(pending, "0.7.1"));
+    assert(update_promote_renamed(test_root, true) == UPDATE_OK && visible_update_entries() == 1);
+    assert(update_acknowledge(test_root) == UPDATE_OK && update_transaction_pending(test_root) == UPDATE_OK);
+    assert(visible_update_entries() == 1 && !regular_file_at(recovery));
+    for (unsigned i = 0; i < 2; i++) {
+        char path[PATH_MAX]; assert(path_join(path, test_root, BridgePaths[i]));
+        assert(bridge_owned_matches(test_root, i, path));
+    }
+    assert_settings();
+
+    // On Switch, a crash can fall between unlink and rename. Exercise each
+    // mutation of the canonical app and of the boot flag during installation.
+    const char *const targets[] = {BridgePaths[1], LanywhereUpdateFiles[BOOT_FLAG_ID]};
+    for (unsigned i = 0; i < 2; i++) for (unsigned failure = 1; failure <= 2; failure++) {
+        prepare_canonical_root(base, 1042 + i * 2 + failure);
+        char target[PATH_MAX]; uint32_t size; uint8_t hash[32];
+        assert(path_join(target, test_root, targets[i]) && file_digest(target, &size, hash));
+        pid_t child = fork(); assert(child >= 0);
+        if (!child) {
+            fault_target = targets[i]; mutation_count = 0; fault_at = failure;
+            update_install_canonical(test_root, manifest, download_path, NULL, NULL);
+            _exit(10);
+        }
+        int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
+        assert(regular_file_at(recovery));
+        assert(regular_file_at(targets[i]) == (failure == 1));
+        assert(update_transaction_pending(test_root) == UPDATE_RECOVERY_REQUIRED);
+        assert(update_recover(test_root) == UPDATE_RECOVERED);
+        assert(update_pending_version(test_root, pending) == UPDATE_RECOVERED && !strcmp(pending, "0.7.0"));
+        assert(matches_file(target, size, hash) && visible_update_entries() == 1);
+        for (unsigned j = 0; j < 2; j++) {
+            char original[PATH_MAX]; assert(path_join(original, test_root, BridgePaths[j]));
+            assert(bridge_owned_matches(test_root, j, original));
+        }
+        assert(update_acknowledge(test_root) == UPDATE_OK && update_transaction_pending(test_root) == UPDATE_OK);
+        assert(!regular_file_at(recovery));
+        assert_settings();
+    }
+}
+
+static void test_canonical_update_conflicts(const char *base, const UpdateManifest *manifest) {
+    const char recovery[] = "lanywhere/RoomCircuit-Recovery.nro";
+    prepare_canonical_root(base, 1047);
+    char unknown[PATH_MAX]; assert(path_join(unknown, test_root, BridgePaths[1]));
+    const char different[] = "unrelated app"; uint8_t hash[32];
+    assert(write_file(unknown, different, sizeof(different)));
+    digest(different, sizeof(different), hash);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_RENAMED_APP_CONFLICT);
+    assert(matches_file(unknown, sizeof(different), hash));
+    assert(update_transaction_pending(test_root) == UPDATE_OK && !regular_file_at(recovery));
+    assert_settings();
+
+    // A valid signed package proof must not bypass a damaged marker that
+    // would prevent the new app from acknowledging the committed update.
+    prepare_canonical_root(base, 1048);
+    char marker[PATH_MAX]; assert(path_join(marker, test_root, BRIDGE_OWNER));
+    const char damaged[] = "damaged marker";
+    assert(write_file(marker, damaged, sizeof(damaged)));
+    digest(damaged, sizeof(damaged), hash);
+    char app[PATH_MAX], overlay[PATH_MAX];
+    uint8_t app_hash[32], overlay_hash[32]; uint32_t app_size, overlay_size;
+    assert(path_join(app, test_root, BridgePaths[1]) && file_digest(app, &app_size, app_hash));
+    assert(path_join(overlay, test_root, BridgePaths[0]) && file_digest(overlay, &overlay_size, overlay_hash));
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT);
+    assert(matches_file(marker, sizeof(damaged), hash));
+    assert(matches_file(app, app_size, app_hash) && matches_file(overlay, overlay_size, overlay_hash));
+    assert(update_transaction_pending(test_root) == UPDATE_OK && !regular_file_at(recovery));
+    assert_settings();
+
+    prepare_canonical_root(base, 1049);
+    char occupied[PATH_MAX]; assert(path_join(occupied, test_root, recovery));
+    const char existing[] = "unrelated recovery";
+    assert(write_file(occupied, existing, sizeof(existing)));
+    digest(existing, sizeof(existing), hash);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_PRIVATE_RECOVERY_CONFLICT);
+    assert(matches_file(occupied, sizeof(existing), hash));
+    assert(update_transaction_pending(test_root) == UPDATE_OK && visible_update_entries() == 1);
+    assert_settings();
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && sodium_init() >= 0);
     uint8_t seed[32] = {7}; assert(crypto_sign_seed_keypair(test_key, secret_key, seed) == 0);
@@ -192,6 +334,9 @@ int main(int argc, char **argv) {
     assert(update_manifest_parse(manifest_bytes, "0.7.2", &manifest) == UPDATE_OLDER);
     manifest_bytes[100] ^= 1; assert(update_manifest_parse(manifest_bytes, "0.7.0", &manifest) == UPDATE_SIGNATURE); manifest_bytes[100] ^= 1;
     assert(update_manifest_parse(manifest_bytes, "0.7.0", &manifest) == UPDATE_OK);
+
+    test_canonical_update(argv[1], &manifest);
+    test_canonical_update_conflicts(argv[1], &manifest);
 
     prepare_root(argv[1], 0, false);
     assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
@@ -572,5 +717,5 @@ int main(int argc, char **argv) {
     write32(raw+12,1);assert(!bundle_entries(raw,length,"0.7.1",entries));write32(raw+12,0);
     write32(raw+16,UINT32_MAX);assert(!bundle_entries(raw,length,"0.7.1",entries));
     free(raw); free(bundle);
-    printf("PASS signed updater: %u install and 43 rollback interruption boundaries, missing originals, signatures, versions, allowlist, symlink rejection, rollback-space preflight, read-only transaction inspection, recovery-file conflict and preserved settings\n", cases);
+    printf("PASS signed updater: %u legacy install and 43 rollback interruption boundaries, canonical single entry and rollback, missing originals, signatures, versions, allowlist, symlink rejection, rollback-space preflight, read-only transaction inspection, recovery-file conflict and preserved settings\n", cases);
 }
