@@ -59,4 +59,41 @@ int main() {
     for (unsigned i=0;i<2048;i++) assert(assembly.Push(1,2,3,100+i,1,0,original.data(),1,1,discard));
     assert(!assembly.Push(1,2,3,99999,1,0,original.data(),1,1,discard));
     assert(assembly.Push(1,2,3,99999,1,0,original.data(),1,2001,discard));
+
+    // Two missing tails must not block later game datagrams until expiry.
+    // Both slots may also belong to a single stalled peer in a larger room.
+    for (uint32_t stalled : {1u, 7u}) {
+        assembly.Reset(); delivered = 0;
+        for (unsigned id : {1u, 2u})
+            assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,deliver));
+        assert(!assembly.Push(1,2,3,3,1472,0,original.data(),1100,149,deliver));
+        assert(!assembly.Push(1,2,3,3,1472,1100,original.data()+1100,372,150,deliver));
+        for (unsigned n : {1472u,4096u}) {
+            for (unsigned off=0; off<n; off+=1100)
+                assert(assembly.Push(1,2,3,n,n,off,original.data()+off,std::min(1100u,n-off),151,deliver));
+            assert(actual.size()==n && !std::memcmp(original.data(),actual.data(),n));
+        }
+        assert(delivered==2);
+        assert(!assembly.Push(stalled,2,3,1,1472,1100,original.data()+1100,372,152,deliver));
+        assert(!assembly.Push(stalled,2,3,1,1472,0,original.data(),1100,153,deliver));
+    }
+
+    // Stalling is measured from new progress, not first arrival or duplicates.
+    assembly.Reset();
+    assert(assembly.Push(1,2,3,1,2205,1100,original.data()+1100,1100,0,deliver));
+    assert(assembly.Push(2,2,3,2,1472,0,original.data(),1100,0,discard));
+    assert(assembly.Push(1,2,3,1,2205,2200,original.data()+2200,5,140,deliver));
+    assert(assembly.Push(2,2,3,2,1472,0,original.data(),1100,140,discard));
+    assert(!assembly.Push(3,2,3,3,1,0,original.data(),1,160,discard));
+    assert(assembly.Push(2,2,3,3,1,0,original.data(),1,160,discard));
+    assert(assembly.Push(1,2,3,1,2205,0,original.data(),1100,170,deliver));
+    assert(actual.size()==2205 && !std::memcmp(original.data(),actual.data(),2205));
+    assert(!assembly.Push(2,2,3,2,1472,1100,original.data()+1100,372,180,discard));
+
+    // An evicted message and its replacement each need a replay marker.
+    assembly.Reset();
+    for (unsigned i=0;i<2046;i++) assert(assembly.Push(1,2,3,100+i,1,0,original.data(),1,0,discard));
+    for (unsigned id : {1u, 2u}) assert(assembly.Push(1,2,3,id,2,0,original.data(),1,0,discard));
+    assert(!assembly.Push(1,2,3,3,1,0,original.data(),1,200,discard));
+    for (unsigned id : {1u, 2u}) assert(assembly.Push(1,2,3,id,2,1,original.data()+1,1,201,discard));
 }

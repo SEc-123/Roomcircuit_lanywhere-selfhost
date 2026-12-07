@@ -13,6 +13,7 @@ RoomCircuit
 应用、浮层与设置分别位于 switch/RoomCircuit/、switch/.overlays/ 和 config/RoomCircuit/。
 自定义服务器安装包保留已有配置；新旧配置冲突时不会覆盖原文件。若仍有旧入口，请选择新路径中的 RoomCircuit.nro，确认后再手动移除旧入口。
 从旧版升级前备份 lanywhere/ 和 switch/RoomCircuit/；不要在在线更新尚未完成时使用其他安装器。
+如果游戏启动黑屏，完全关闭游戏，在浮层「控制」中关闭「联机插件」，再启动游戏。恢复联机时重新开启并重开游戏。
 若迁移后后台无法加载，请保留并备份旧设置目录和 config/RoomCircuit/ 后再排查。
 若降级后提示旧设置已变更，请备份并对比 switch/RoomCircuit/data/ 和 config/RoomCircuit/data/，再决定保留哪些数据。
 
@@ -55,6 +56,7 @@ Games that need a player name use your Switch name automatically.
 The app, overlay and settings are in switch/RoomCircuit/, switch/.overlays/ and config/RoomCircuit/.
 Custom-server packages preserve existing settings and do not overwrite conflicting configurations. If an old entry remains, use RoomCircuit.nro at the new path and check the old entry before removing it.
 Before upgrading an older installation, back up lanywhere/ and switch/RoomCircuit/. Do not run another installer while an online update is pending.
+If a game hangs at launch, close it, turn off Plugin under Controls in the overlay and reopen the game. To use RoomCircuit again, turn Plugin back on and reopen the game.
 If the module cannot load after migration, keep and back up the old settings folders and config/RoomCircuit/ before troubleshooting.
 If older settings changed after a downgrade, back up and compare switch/RoomCircuit/data/ and config/RoomCircuit/data/ before choosing which data to keep.
 

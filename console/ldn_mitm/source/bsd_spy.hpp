@@ -13,6 +13,7 @@
 #include <stratosphere.hpp>
 #include "tcp_stream_hooks.hpp"
 #include "ldn_accept_trace.hpp"
+#include "ldnmitm_config.hpp"
 
 #define AMS_IBSD_SPY(C, H)                                                                                                                                  \
     AMS_SF_METHOD_INFO(C, H,  2, Result, Socket,  (ams::sf::Out<s32> out_ret, ams::sf::Out<s32> out_errno, s32 domain, s32 type, s32 protocol),           \
@@ -75,7 +76,7 @@ namespace ams::mitm::bsd {
             static bool ShouldMitm(const sm::MitmProcessInfo &client_info) {
                 const bool application = ncm::IsApplicationId(client_info.program_id);
                 if (application) log::RecordBsdQuery(client_info.process_id.value, client_info.program_id.value);
-                return application;
+                return application && ldn::LdnConfig::getEnabled();
             }
 
             Result Socket(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 domain, s32 type, s32 protocol);

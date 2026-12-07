@@ -340,7 +340,7 @@ namespace {
             if (R_FAILED(result) || !g_snapshot.config_ok || actual != next)
                 g_notice = tr("Change failed. Reconnect and try again.", "修改失败，请重新连接后再试。");
             else g_notice = m_logging ? tr("Logging updated.", "日志设置已更新。") :
-                tr("Applies next time the game opens local wireless.", "下次进入游戏的本地联机时生效。");
+                tr("Reopen the game to apply this change.", "重新打开游戏后生效。");
             g_notice_until = armGetSystemTick() + 5 * armGetSystemTickFreq();
             this->setState(actual);
             return true;

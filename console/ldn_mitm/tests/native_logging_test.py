@@ -127,12 +127,30 @@ namespace ams::sm {
 struct MitmProcessInfo {struct {u64 value;} process_id; ncm::ProgramId program_id;};
 }
 namespace ams::mitm::ldn {
+struct LdnConfig {
+ static inline std::atomic_bool enabled{true};
+ static bool getEnabled() {return enabled.load();}
+};
 struct QueryRoot { /* SHOULD MITM */ };
 }
 namespace ams::mitm::bsd {
 struct QueryRoot { /* BSD SHOULD MITM */ };
 }
 int main(){
+ // New game sessions should bypass both services when disabled. The
+ // overlay must still be able to reach the configuration service.
+ using ams::mitm::ldn::LdnConfig;
+ using Local = ams::mitm::ldn::QueryRoot;
+ using Sockets = ams::mitm::bsd::QueryRoot;
+ const ams::sm::MitmProcessInfo game{{147},{0x0100755017ee0000ULL}};
+ const ams::sm::MitmProcessInfo overlay{{144},{0x420000000007e51aULL}};
+ for (bool enabled : {true,false,true}) {
+    LdnConfig::enabled.store(enabled);
+    assert(Local::ShouldMitm(game) == enabled);
+    assert(Sockets::ShouldMitm(game) == enabled);
+    assert(Local::ShouldMitm(overlay));
+    assert(!Sockets::ShouldMitm(overlay));
+ }
  for(int failure=1;failure<=6;failure++) {
   exists=false;file.clear();fault=failure;
   if(failure==5)file.assign(256*1024,'x');

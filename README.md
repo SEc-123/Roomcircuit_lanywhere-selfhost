@@ -31,6 +31,8 @@ You need a Switch running Atmosphère, an internet connection, and a game with a
 2. Extract it on a computer. Merge the ZIP's `atmosphere/` and `switch/` folders, and `config/` if present, into the root of your SD card. This installs RoomCircuit's version of the `ldn_mitm` module.
 3. Safely eject the SD card and restart Atmosphère. Open **RoomCircuit** from **Album** or its overlay. The app is in `switch/RoomCircuit/`, the overlay in `switch/.overlays/`, and settings in `config/RoomCircuit/`.
 
+**Sphaira** — Save [roomcircuit.json](https://raw.githubusercontent.com/SEc-123/Roomcircuit_lanywhere-selfhost/main/docs/distribution/sphaira/roomcircuit.json) in `/config/sphaira/github/`. Reopen Sphaira, choose **GitHub → RoomCircuit**, then restart Atmosphère. This replaces any existing `ldn_mitm` module.
+
 ## Play
 
 ### Host a room

@@ -5,6 +5,9 @@
 const MAX_PAYLOAD = 65507;
 const MAX_CHUNK = 1100;
 const MAX_FRAGMENTS = 128;
+// Under slot pressure only, let a fresh datagram make progress after loss.
+// Ordinary reordering still has the full assembly deadline.
+const STALLED_MS = 150;
 function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
                   maxRecentPerMember = 2048, maxRecentTotal = 65536, now = Date.now } = {}) {
     for (const [name, value] of Object.entries({ maxTotal, perMember, ttlMs, maxRecentPerMember, maxRecentTotal })) {
@@ -24,8 +27,7 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
         for (const [id, expires] of state.recent) if (expires <= time) { state.recent.delete(id); recentIds--; }
         if (!state.pending.size && !state.recent.size) owners.delete(owner);
     }
-    function sweep() {
-        const time = now();
+    function sweep(time = now()) {
         for (const [owner, state] of owners) expire(owner, state, time);
     }
     function clear(owner) {
@@ -61,13 +63,24 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
         if (!message) {
             // Reserve one recent-ID slot for each pending message. Do not evict a
             // still-live replay marker to admit another message.
-            if (state && (state.pending.size >= perMember || state.recent.size + state.pending.size >= maxRecentPerMember)) return null;
-            if (allocated + total > maxTotal || pendingMessages + recentIds >= maxRecentTotal) sweep();
-            if (allocated + total > maxTotal || pendingMessages + recentIds >= maxRecentTotal) return null;
+            if (state && state.recent.size + state.pending.size >= maxRecentPerMember) return null;
+            let victim;
+            if (state && state.pending.size >= perMember) {
+                if (offset !== 0) return null;
+                for (const [oldId, old] of state.pending) {
+                    if (time - old.progress >= STALLED_MS && (!victim || old.progress < victim.progress))
+                        victim = { id: oldId, progress: old.progress, total: old.total };
+                }
+                if (!victim) return null;
+            }
+            const needed = total - (victim?.total ?? 0);
+            if (allocated + needed > maxTotal || pendingMessages + recentIds >= maxRecentTotal) sweep(time);
+            if (allocated + needed > maxTotal || pendingMessages + recentIds >= maxRecentTotal) return null;
+            if (victim) invalidate(state, victim.id, time);
             // sweep may have removed this owner's now-empty state.
             state = owners.get(owner);
             if (!state) { state = { pending: new Map(), recent: new Map() }; owners.set(owner, state); }
-            message = { meta, total, buffer: Buffer.alloc(total), ranges: new Map(), covered: 0, expires: time + ttlMs };
+            message = { meta, total, buffer: Buffer.alloc(total), ranges: new Map(), covered: 0, expires: time + ttlMs, progress: time };
             state.pending.set(id, message);
             allocated += total;
             pendingMessages++;
@@ -80,6 +93,7 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
         if (message.ranges.size >= MAX_FRAGMENTS) return invalidate(state, id, time);
         chunk.copy(message.buffer, offset);
         message.ranges.set(offset, chunk.length);
+        message.progress = time;
         message.covered += chunk.length;
         if (message.covered !== total) return null;
         // All ranges are in bounds and disjoint; equality therefore proves full

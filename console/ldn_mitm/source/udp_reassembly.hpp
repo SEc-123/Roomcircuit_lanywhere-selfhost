@@ -7,11 +7,12 @@ namespace ams::mitm::lanywhere {
     constexpr std::size_t MaxUdpPayload = 65507, FragmentChunk = 1100;
     // Fixed bounded storage avoids allocating on untrusted UDP input.
     class FragmentAssembly {
+        static constexpr uint64_t StalledMs = 150;
         struct Slot {
             bool used{};
             uint32_t source{}, id{};
             uint16_t src_port{}, dst_port{}, total{};
-            uint64_t started{};
+            uint64_t started{}, progress{};
             std::size_t count{};
             unsigned ranges{};
             struct Range { uint16_t offset, size; } fragments[128]{};
@@ -30,18 +31,43 @@ namespace ams::mitm::lanywhere {
                 offset >= total || size > static_cast<std::size_t>(total - offset)) return false;
             for (auto &s : slots) if (s.used && now_ms - s.started >= 2000) s.used = false;
             Replay *free_replay = nullptr;
+            unsigned available = 0;
             for (auto &r : replay) {
                 if (r.used && now_ms >= r.expires) r.used = false;
                 if (r.used && r.source == source && r.id == id) return false;
-                if (!r.used && !free_replay) free_replay = &r;
+                if (!r.used) {
+                    ++available;
+                    if (!free_replay) free_replay = &r;
+                }
             }
             Slot *slot = nullptr, *empty = nullptr;
+            unsigned pending = 0;
             for (auto &s : slots) {
+                if (s.used) ++pending;
                 if (s.used && s.source == source && s.id == id) slot = &s;
                 if (!s.used && !empty) empty = &s;
             }
             if (!slot) {
-                if (!empty) return false;
+                // Each pending ID needs a future replay marker, including a
+                // stalled ID we retire to admit this packet.
+                if (available <= pending) return false;
+                if (!empty) {
+                    if (offset != 0) return false;
+                    Slot *oldest = nullptr, *same = nullptr;
+                    bool all_stalled = true;
+                    for (auto &s : slots) {
+                        if (now_ms - s.progress < StalledMs) { all_stalled = false; continue; }
+                        if (!oldest || s.progress < oldest->progress) oldest = &s;
+                        if (s.source == source && (!same || s.progress < same->progress)) same = &s;
+                    }
+                    // Slots are shared by all stations. Prefer our own stale
+                    // slot and only cross sources if the whole pool stalled.
+                    empty = same ? same : (all_stalled ? oldest : nullptr);
+                    if (!empty) return false;
+                    *free_replay = {true, empty->source, empty->id, now_ms + 2000};
+                    free_replay = nullptr;
+                    for (auto &r : replay) if (!r.used) { free_replay = &r; break; }
+                }
                 slot = empty; slot->used = true; slot->source = source; slot->id = id;
                 slot->src_port = src_port; slot->dst_port = dst_port; slot->total = total;
                 slot->started = now_ms; slot->count = 0; slot->ranges = 0;
@@ -66,6 +92,7 @@ namespace ams::mitm::lanywhere {
             std::memcpy(slot->data + offset, data, size);
             for (std::size_t i = 0; i < size; ++i) slot->received[(offset+i)/8] |= uint8_t(1u << ((offset+i)%8));
             slot->count += size;
+            slot->progress = now_ms;
             if (slot->count == slot->total) {
                 if (!free_replay) { slot->used = false; return false; }
                 deliver(slot->data, slot->total, source, src_port, dst_port);

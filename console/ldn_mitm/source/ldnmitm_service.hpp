@@ -21,6 +21,7 @@ namespace ams::mitm::ldn {
             static bool ShouldMitm(const sm::MitmProcessInfo &client) {
                 if (ncm::IsApplicationId(client.program_id)) {
                     log::RecordLdnQuery(client.process_id.value, client.program_id.value);
+                    return LdnConfig::getEnabled();
                 }
                 return true;
             }

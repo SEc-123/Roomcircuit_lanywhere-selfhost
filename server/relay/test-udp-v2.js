@@ -3,7 +3,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const { spawn } = require('node:child_process'), { once } = require('node:events');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path'), dgram = require('node:dgram');
 const { setTimeout: delay } = require('node:timers/promises');
-const { ConsolePeer, until } = require('./test-public-e2e');
+const { ConsolePeer, networkInfo, until } = require('./test-public-e2e');
 const { create: reassembler } = require('./udp-fragments');
 
 class Peer extends ConsolePeer {
@@ -104,6 +104,29 @@ test('fragment owners and room destinations isolate data; re-registration, timeo
     await a.fragment(b.ip,1,data.length,1100,data.subarray(1100)); await b.payload(a,data);
     await a.sendPayload(b.ip,1,data); await delay(60); assert.equal(b.datagrams.length,0);
     await outsider.sendPayload(b.ip,2,data); await delay(60); assert.equal(b.datagrams.length,0);
+});
+
+test('a public game keeps forwarding complete datagrams after two missing tails', async t => {
+    const open = await launch(t), a = await open('Alpha'), b = await open('Bravo');
+    await a.create(); await a.publish(networkInfo([a], 4)); await b.join(a.code);
+    b.relay(a.index, 3, networkInfo([b], 4).subarray(0x68, 0xa8));
+    await a.ldn(b, 3);
+    const info = networkInfo([a, b], 4);
+    await a.publish(info); a.relay(b.index, 4, info);
+    assert.equal((await b.ldn(a, 4))[0x67], 2);
+    await a.registerV2(); await b.registerV2();
+    for (const id of [1, 2]) await a.fragment(b.ip, id, 1472, 0, Buffer.alloc(1100, id));
+    await a.sendGameData(b.ip, 'small'); await b.gameData(a, 'small');
+    await delay(200);
+    for (const [id, size] of [[3, 1472], [4, 4096]]) {
+        const data = Buffer.alloc(size, id);
+        await a.sendPayload(b.ip, id, data);
+        await b.payload(a, data);
+    }
+    await a.sendPayload(b.ip, 1, Buffer.alloc(1472, 1));
+    await a.sendGameData(b.ip, 'barrier'); await b.gameData(a, 'barrier');
+    assert.equal(b.datagrams.length, 0, 'retired ID did not arrive');
+    assert.equal(a.dropped + b.dropped, 0);
 });
 
 test('mixed rooms deliver small legacy datagrams and report unsupported large legacy deliveries without truncation', async t => {

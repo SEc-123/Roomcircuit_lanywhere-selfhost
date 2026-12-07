@@ -1,33 +1,54 @@
-name: "Fallo / Bug"
-description: "Algo no funciona en la app, el sysmodule o el servidor / Something is broken in the app, sysmodule or server"
-title: "[Fallo / Bug] "
+name: "Fallo de RoomCircuit / Bug / 故障反馈"
+description: "Report a startup or connection problem / 反馈启动或联机问题"
+title: "[Bug] "
 labels: ["bug"]
 body:
+  - type: dropdown
+    id: stage
+    attributes:
+      label: "¿Dónde falló? / Where did it fail? / 在哪一步出错？"
+      options:
+        - "Console boot / 主机启动"
+        - "RoomCircuit or overlay / 应用或浮层"
+        - "Game launch / 游戏启动"
+        - "Host, search or join / 建房、搜索或加入"
+        - "During play / 对局中"
+        - "Other / 其他"
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:
-      label: "Qué pasó y qué esperabas / What happened and what you expected"
+      label: "¿Qué pasó? / What happened? / 发生了什么？"
+      description: "Include the steps and any error code. / 请写明操作步骤和错误码。"
     validations:
       required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: "Pasos para que vuelva a pasar / Steps to reproduce"
-      placeholder: |
-        1. Abrí LANywhere / Opened LANywhere
-        2. ...
   - type: input
-    id: versions
+    id: roomcircuit
     attributes:
-      label: "Versión de LANywhere y de Atmosphère / LANywhere and Atmosphère version"
-      placeholder: "LANywhere 0.1.0, Atmosphère 1.12.1"
+      label: "Versión e instalación / RoomCircuit version and install method / 插件版本及安装方式"
+      placeholder: "0.9.16, Sphaira"
     validations:
       required: true
+  - type: input
+    id: system
+    attributes:
+      label: "Switch model, firmware and Atmosphère / 主机型号、系统及大气层版本"
+      placeholder: "OLED, 23.5.0, AMS 1.12.2, emuMMC"
+  - type: input
+    id: game
+    attributes:
+      label: "Juego y versión / Game and version / 游戏及版本"
+  - type: input
+    id: node
+    attributes:
+      label: "For disconnects, node and local time with time zone / 掉线时的节点、时间及时区"
   - type: textarea
     id: log
     attributes:
-      label: "Registro / Log"
+      label: "Registro / Relevant log lines / 相关日志片段"
       description: |
-        Contenido de `sdmc:/lanywhere/relay.log` (no tiene datos personales: solo apodos y códigos de sala).
-        Share only relevant lines. Remove nicknames, room codes, IP addresses and credentials.
+        Boot errors — `atmosphere/fatal_reports/`. Game launch — enable **Controls → Logging** before launching, then check `ldn_mitm.log` at the SD root. Connections — `config/RoomCircuit/data/relay.log`.
+        开机报错看 `atmosphere/fatal_reports/`。游戏启动异常时，先在浮层「控制」中开启「记录日志」，再看卡根目录的 `ldn_mitm.log`。联机日志在 `config/RoomCircuit/data/relay.log`。
+        Remove names, room codes, IPs and credentials. / 请隐去昵称、房间码、地址和凭据。
       render: text

@@ -83,4 +83,32 @@ const payload = Buffer.alloc(2205); for (let i = 0; i < payload.length; i++) pay
     assert.equal(r.push(owner, 99, meta, 129, 128, Buffer.from([1])), null, '129th unique fragment invalidates');
     assert.equal(r.bytes, 0, 'range-budget invalidation frees its payload allocation');
 }
-console.log('UDP fragments: reordered/duplicate coverage, strict invalidation, owner isolation, deadlines, byte/message limits, replay and max datagram passed');
+{
+    // Progress protects the older message; a duplicate cannot keep the other
+    // slot alive. Late noninitial fragments must not cause eviction.
+    const r = create({ now: clock });
+    const send = (id, offset) => r.push(owner, id, meta, payload.length, offset, payload.subarray(offset, offset + 1100));
+    send(1, 1100); send(2, 0);
+    time += 149;
+    send(1, 2200); send(2, 0);
+    assert.equal(r.push(owner, 3, meta, 1, 0, Buffer.from([3])), null);
+    time += 1;
+    send(4, 1100);
+    assert.deepEqual(r.push(owner, 3, meta, 1, 0, Buffer.from([3])), Buffer.from([3]));
+    assert.deepEqual(send(1, 0), payload);
+    for (const off of [1100, 2200, 0]) assert.equal(send(2, off), null);
+    assert.equal(r.bytes, 0, 'the retired ID cannot allocate or deliver again');
+}
+{
+    // Check the new memory and replay reservation before sacrificing a slot.
+    for (const limits of [{ maxRecentPerMember: 2 }, { maxRecentTotal: 2 }, { maxTotal: 64 }]) {
+        const r = create({ now: clock, ...limits });
+        for (const id of [1, 2]) r.push(owner, id, meta, 32, 0, Buffer.alloc(16, id));
+        time += 160;
+        assert.equal(r.push(owner, 3, meta, 33, 0, Buffer.alloc(33)), null);
+        for (const id of [1, 2])
+            assert.deepEqual(r.push(owner, id, meta, 32, 16, Buffer.alloc(16, id)), Buffer.alloc(32, id));
+        assert.equal(r.bytes, 0);
+    }
+}
+console.log('UDP fragments: reordered/duplicate coverage, stalled-slot recovery, strict invalidation, owner isolation, deadlines, byte/message limits, replay and max datagram passed');

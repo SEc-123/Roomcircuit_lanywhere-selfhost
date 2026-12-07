@@ -34,6 +34,7 @@ extern "C" {
 #include "ldnmitm_service.hpp"
 #include "ldn_accept_trace.hpp"
 #include <atomic>
+#include <mutex>
 #include "bsd_spy.hpp"
 #include "lanywhere_service.hpp"
 #include "appointment_notifier.hpp"
@@ -97,6 +98,9 @@ namespace ams {
         // LANywhere: bsd:u (sockets de los juegos) tiene llamadas que bloquean (recv, poll, accept): con
         // pocos hilos, unas pocas esperando datos dejarían sin atender al resto.
         const size_t TotalThreads = 12;
+        // Four control sessions can be busy while system LDN and new clients need service.
+        const size_t BootThreads = 6;
+        static_assert(BootThreads > 1 && BootThreads <= TotalThreads);
         const size_t NumExtraThreads = TotalThreads - 1;
         const size_t ThreadStackSize = 0x4000;
 
@@ -169,6 +173,16 @@ namespace ams {
 
             ServerManager g_server_manager;
 
+            // ProcessForMitmServer relinks its port on scope exit, after OnNeedsToAccept.
+            // Only the worker returning from that dispatch may act on this request.
+            thread_local bool g_expand_after_accept = false;
+
+            void NoteGameSession(Result result, const sm::MitmProcessInfo &client) {
+                if (R_SUCCEEDED(result) && ncm::IsApplicationId(client.program_id)) {
+                    g_expand_after_accept = true;
+                }
+            }
+
             Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
                 if (port_index == PortIndex_Lanywhere) {
                     const Result rc = this->AcceptImpl(server, sf::CreateSharedObjectEmplaced<mitm::lanywhere::ILanywhereService, mitm::lanywhere::LanywhereService>());
@@ -187,6 +201,7 @@ namespace ams {
                 log::RecordLdnAccept("ack.done", info);
                 if (port_index == PortIndex_Bsd) {
                     const Result rc = this->AcceptMitmImpl(server, sf::CreateSharedObjectEmplaced<mitm::bsd::IBsdSpy, mitm::bsd::BsdSpyService>(decltype(fsrv)(fsrv), client_info), fsrv);
+                    NoteGameSession(rc, client_info);
                     log::RecordLdnAccept("accept.done", info, rc.GetValue());
                     return this->RecoverAcceptFailure(server, rc);
                 }
@@ -197,6 +212,7 @@ namespace ams {
                 g_ldn_accept_worker.store(os::GetCurrentThread());
                 ON_SCOPE_EXIT { g_ldn_accept_worker.store(nullptr); g_traced_accept = nullptr; };
                 const Result rc = this->AcceptMitmImpl(server, std::move(object), fsrv);
+                NoteGameSession(rc, client_info);
                 log::RecordLdnAccept("accept.done", info, rc.GetValue());
                 return this->RecoverAcceptFailure(server, rc);
             }
@@ -204,48 +220,60 @@ namespace ams {
             alignas(os::MemoryPageSize) u8 g_extra_thread_stacks[NumExtraThreads][ThreadStackSize];
             os::ThreadType g_extra_threads[NumExtraThreads];
 
-            void LoopServerThread(void *)
-            {
-                g_server_manager.LoopProcess();
+            std::atomic<size_t> g_extra_worker_count{};
+            constinit os::SdkMutex g_growth_lock;
+
+            void LoopServerThread(void *);
+
+            bool CreateExtraWorker(size_t index) {
+                auto *worker = g_extra_threads + index;
+                if (R_FAILED(os::CreateThread(worker, LoopServerThread, nullptr,
+                                              g_extra_thread_stacks[index], ThreadStackSize, ThreadPriority))) {
+                    return false;
+                }
+                os::SetThreadNamePointer(worker, "ldn_mitm::Thread");
+                return true;
             }
 
-            void ProcessForServerOnAllThreads(void *)
-            {
-                /* Initialize threads. */
-                if constexpr (NumExtraThreads > 0)
-                {
-                    const s32 priority = os::GetThreadCurrentPriority(os::GetCurrentThread());
-                    for (size_t i = 0; i < NumExtraThreads; i++)
-                    {
-                        R_ABORT_UNLESS(os::CreateThread(g_extra_threads + i, LoopServerThread, nullptr, g_extra_thread_stacks[i], ThreadStackSize, priority));
-                        os::SetThreadNamePointer(g_extra_threads + i, "ldn_mitm::Thread");
+            void GrowGameWorkers() {
+                if (g_extra_worker_count.load() == NumExtraThreads) return;
+                std::unique_lock lock(g_growth_lock, std::try_to_lock);
+                if (!lock.owns_lock()) return;
+
+                // Keep the running prefix on quota failure. A later accepted game
+                // session can retry the unused slot without blocking other workers.
+                for (size_t i = g_extra_worker_count.load(); i < NumExtraThreads; ++i) {
+                    if (!CreateExtraWorker(i)) break;
+                    os::StartThread(g_extra_threads + i);
+                    g_extra_worker_count.store(i + 1);
+                }
+            }
+
+            void LoopServerThread(void *) {
+                // Match ServerManagerBase::LoopProcess, including its stop event.
+                while (auto *holder = g_server_manager.WaitSignaled()) {
+                    R_ABORT_UNLESS(g_server_manager.Process(holder));
+                    if (g_expand_after_accept) {
+                        g_expand_after_accept = false;
+                        GrowGameWorkers();
                     }
                 }
+            }
 
-                // Reserve the mandatory service workers before starting optional
-                // node discovery/retry threads. Resource exhaustion in the
-                // optional work is handled without aborting the sysmodule.
+            void ProcessForServerOnAllThreads(void *) {
+                // Reserve the initial workers before optional discovery and retry work.
+                size_t reserved = 0;
+                while (reserved < BootThreads - 1 && CreateExtraWorker(reserved)) ++reserved;
+                g_extra_worker_count.store(reserved);
                 mitm::lanywhere::InitializeNodeSelection();
 
-                /* Start extra threads. */
-                if constexpr (NumExtraThreads > 0)
-                {
-                    for (size_t i = 0; i < NumExtraThreads; i++)
-                    {
-                        os::StartThread(g_extra_threads + i);
-                    }
-                }
-
-                /* Loop this thread. */
+                // A worker can accept a game immediately. Only start our fixed prefix.
+                for (size_t i = 0; i < reserved; ++i) os::StartThread(g_extra_threads + i);
                 LoopServerThread(nullptr);
 
-                /* Wait for extra threads to finish. */
-                if constexpr (NumExtraThreads > 0)
-                {
-                    for (size_t i = 0; i < NumExtraThreads; i++)
-                    {
-                        os::WaitThread(g_extra_threads + i);
-                    }
+                // A worker being joined may itself have started more workers.
+                for (size_t i = 0; i < g_extra_worker_count.load(); ++i) {
+                    os::WaitThread(g_extra_threads + i);
                 }
             }
         }
