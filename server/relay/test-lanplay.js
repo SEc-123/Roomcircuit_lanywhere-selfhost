@@ -65,7 +65,7 @@ class Console {
         this.udp.on('message', (m) => {
             if (m.length < 5 || m.readUInt32LE(0) !== MAGIC) return;
             if (m[4] === 0x84 && m.length === 9) { this.udpFeatures = m.readUInt32LE(5); return; }
-            if (m[4] === 0x82) this.data.push(m);
+            if (m[4] === 0x82 || m[4] === 0x87) this.data.push(m);
             else if (m[4] === 0x85 && m.length > 21) {
                 const source = m.readUInt32LE(5), meta = `${m.readUInt16LE(9)}:${m.readUInt16LE(11)}`;
                 let owner = this.fragmentOwners.get(source);
@@ -88,11 +88,11 @@ class Console {
         return until(() => { const i = this.frames.findIndex((f) => f.type === type && pred(f.body)); return i >= 0 && this.frames.splice(i, 1)[0].body; }, ms, `${this.name}: trama 0x${type.toString(16)}`);
     }
     onRoom(b) { this.code = b.subarray(0, 6).toString(); this.index = b[6]; this.ip = b.readUInt32LE(7); this.token = b.readUInt32LE(11); }
-    async register() {
+    async register(bits = 12) {
         const h = Buffer.alloc(13); h.writeUInt32LE(MAGIC, 0); h[4] = 4; h.writeUInt32LE(this.token, 5);
-        h.writeUInt32LE(12, 9);
+        h.writeUInt32LE(bits, 9);
         this.udp.send(h, PORT, '127.0.0.1');
-        await until(() => this.udpFeatures === 12, 2000, `${this.name}: registro UDP v2`);
+        await until(() => this.udpFeatures === bits, 2000, `${this.name}: registro UDP v2`);
     }
     sendData(dst, sport, dport, text) {
         const payload = Buffer.from(text);
@@ -305,6 +305,18 @@ async function main() {
         const d7 = await until(() => host.data.find(m => m.length === 13 + fragmentedGame.length), 3000, 'fragmentos de LAN Play en la consola');
         assert.deepEqual(d7.subarray(13), fragmentedGame);
         ok('fragmentos de LAN Play hacia una consola, reensamblados');
+
+        await host.register(12 | (1 << 21));
+        const routedPayload = Buffer.from('selected endpoint broadcast');
+        const broadcastIp = L.udpPacket(emu.ip, 12345, L.BCAST, 12345, routedPayload);
+        const route = Buffer.alloc(16);
+        route.writeUInt32BE(emu.ip,0);route.writeUInt32BE(host13,4);route.writeUInt16LE(78,8);
+        route[11]=1;route.writeUInt16LE(broadcastIp.length,12);route.writeUInt16LE(broadcastIp.length,14);
+        emu.sock.send(Buffer.concat([Buffer.from([L.P.IPV4_FRAG]),route,broadcastIp]),LP_PORT,'127.0.0.1');
+        const routedBroadcast = await until(()=>host.data.find(m=>m.subarray(13).equals(routedPayload)),3000,'inner broadcast preserves a unicast relay recipient');
+        assert.equal(routedBroadcast[4],0x87);
+        await host.register();
+        ok('unicast fragment envelope preserves broadcast kind for its selected native recipient');
 
         // ---------- B: grupo de un emulador, una consola se une ----------
         const emu2 = new Emu(0x0a0d0909, 'ryu-dos');

@@ -31,7 +31,8 @@ def declaration(source, signature):
 # Bind the dispatch test to the actual read site, not just an unused helper.
 worker = function('void Worker(')
 assert 'read_epoch=g_stream_epoch.load();' in worker
-assert 'ReadFrame(p[0].fd,' in worker and 'HandleFrame(type, buf, n, read_epoch)' in worker
+assert 'recv(p[0].fd, out, size, MSG_DONTWAIT)' in worker
+assert 'HandleFrame(control_frame.Type(), control_frame.Body(), control_frame.BodySize(), read_epoch)' in worker
 assert worker.index('read_epoch=g_stream_epoch.load();') < worker.index('::poll(p,')
 poll_room=extract.function(sources['lan_discovery.cpp'],'void LANDiscovery::pollRoom(')
 assert poll_room.index('lanywhere::TakeControl(')<poll_room.index('this->onRoomMessage(')<poll_room.index('this->refreshTcpBinding();')
@@ -107,7 +108,7 @@ namespace test_tcpstream {
 namespace tcpstream=test_tcpstream;
 constexpr size_t MaxMembers=8,NickLength=32,MaxControl=0x500,ControlQueueSize=16;
 constexpr int ConnectTimeoutMs=5000,MatchIoTimeoutMs=900;
-constexpr u32 CapabilityFragment=4,CapabilityHeartbeat=8,UdpMagic=0x594e414c;
+constexpr u32 CapabilityFragment=4,CapabilityHeartbeat=8,CapabilityDelivery=1u<<21,UdpMagic=0x594e414c;
 constexpr u8 Features=1,T_Create=1,T_Join=2,T_Leave=3,T_Resume=6,T_Caps=11,T_CapsReply=0x89,
  T_Room=0x81,T_Error=0x85,T_MemberJoined=0x82,T_MemberLeft=0x83,T_RelayIn=0x84,
  U_Register=1,U_RegisterV2=4,U_Registered=0x81,U_RegisteredV2=0x84;

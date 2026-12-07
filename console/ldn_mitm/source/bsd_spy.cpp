@@ -50,11 +50,12 @@ namespace ams::mitm::bsd {
 
             // The kernel sees a wildcard for an explicit virtual bind. Preserve
             // that logical interface, and keep real loopback traffic local.
-            bool loopbackBound() const { return (bound_ip >> 24) == 127; }
-            bool watchesRoomPort() const { return used && bound_port && !physical_peer && !loopbackBound(); }
+            // A second BSD session can bind this socket while a read is waiting.
+            bool mayWaitForRoom() const { return used && !physical_peer && (!bound_ip || virtual_bound); }
+            bool watchesRoomPort() const { return bound_port && mayWaitForRoom(); }
             bool roomReadsOnly() const { return virtual_bound || peer_ip; }
             bool rejectsDestination(u32 ip) const {
-                if (!virtual_bound && !loopbackBound()) return false;
+                if (!bound_ip && !virtual_bound) return false;
                 const bool room = lanywhere::InRoom() && lanywhere::IsVirtual(ip);
                 return virtual_bound != room;
             }
@@ -148,7 +149,15 @@ namespace ams::mitm::bsd {
                 free_slot->program_id = owner.program;
                 free_slot->process_id = owner.process;
                 do { ++g_socket_identity; } while (!g_socket_identity);
-                free_slot->identity = free_slot->descriptor_serial = g_socket_identity;
+                free_slot->descriptor_serial = g_socket_identity;
+                // A duplicate can outlive the descriptor that opened its socket.
+                // Reserve a logical slot unused by every live alias.
+                static_assert(MaxSockets == udp::ListenerSlots);
+                u64 occupied = 0;
+                for (const auto &socket : g_sockets)
+                    if (socket.used && socket.identity) occupied |= udp::ListenerBit(socket.identity);
+                const unsigned slot = static_cast<unsigned>(__builtin_ctzll(~occupied));
+                free_slot->identity = udp::ListenerKey(g_socket_identity, slot);
             }
             return create ? free_slot : nullptr;
         }
@@ -164,16 +173,27 @@ namespace ams::mitm::bsd {
             for (auto &client : g_clients) if (!client.count) { client = {owner, 1}; return; }
         }
 
-        // Called under g_lock. A duplicate or another listener can still own this port.
+        // Called under g_lock. A descriptor alias shares its socket's receive rights.
+        void SyncListener(const SocketStats &socket) {
+            if (socket.domain != AF_INET || socket.type != SOCK_DGRAM) return;
+            const u16 port = socket.watchesRoomPort() && !socket.read_shutdown ? socket.bound_port : 0;
+            if (udp::listeners.Set(socket.identity, port, socket.peer_ip, socket.peer_port, socket.virtual_bound))
+                lanywhere::DiscardSocket(socket.identity);
+        }
+
         void RetireSocket(SocketStats &socket, u64 through) {
-            const bool receives = socket.domain == AF_INET && socket.type == SOCK_DGRAM && socket.watchesRoomPort();
             socket.used = false;
-            if (!receives) return;
+            if (socket.domain != AF_INET || socket.type != SOCK_DGRAM) return;
+            bool other_listener = false;
             for (const auto &other : g_sockets) {
+                if (!other.used) continue;
+                if (other.identity == socket.identity) return;
                 if (other.domain == AF_INET && other.type == SOCK_DGRAM &&
-                    other.bound_port == socket.bound_port && other.watchesRoomPort()) return;
+                    other.bound_port == socket.bound_port && other.watchesRoomPort()) other_listener = true;
             }
-            lanywhere::DiscardPort(socket.bound_port, through);
+            udp::listeners.Set(socket.identity, 0, 0, 0, false);
+            lanywhere::DiscardSocket(socket.identity);
+            if (socket.bound_port && through && !other_listener) lanywhere::DiscardPort(socket.bound_port, through);
         }
 
         void CloseSocketOwner(tcpstream::Owner owner) {
@@ -194,6 +214,7 @@ namespace ams::mitm::bsd {
         template<class Update> void UpdateAliases(const SocketStats &socket, Update update) {
             const u64 identity = socket.identity;
             for (auto &alias : g_sockets) if (alias.used && alias.identity == identity) update(alias);
+            SyncListener(socket);
         }
 
         void ForgetReusedDescriptor(tcpstream::Owner owner, s32 fd) {
@@ -225,11 +246,28 @@ namespace ams::mitm::bsd {
             return socket && socket->domain == AF_INET && socket->type == SOCK_DGRAM ? *socket : SocketStats{};
         }
 
+        void RecordImplicitPort(tcpstream::Owner owner, const SocketStats &before, u16 port) {
+            if (!port) return;
+            std::scoped_lock lock(g_lock);
+            auto *socket = Find(before.fd, owner, false);
+            if (socket && socket->descriptor_serial == before.descriptor_serial && !socket->bound_port)
+                UpdateAliases(*socket, [&](SocketStats &alias) { alias.bound_port = port; });
+        }
+
+        // Native sendto can assign a port even on a later error (e.g. broadcast denied).
+        // The observation never changes the result returned to the game.
+        void ObserveNativeSend(tcpstream::Forward &forward, tcpstream::Owner owner, const SocketStats &socket) {
+            if (!socket.used || socket.bound_port) return;
+            tcpstream::Endpoint local{};
+            const auto named = forward.Name(socket.fd, &local);
+            if (!named.ipc && named.ret == 0) RecordImplicitPort(owner, socket, local.port);
+        }
+
         bool UdpReadable(tcpstream::Owner owner, s32 fd) {
             const auto socket = UdpSocket(owner, fd);
             if (!socket.watchesRoomPort()) return false;
             return socket.read_shutdown ||
-                (lanywhere::InRoom() && lanywhere::HasData(socket.bound_port, socket.peer_ip, socket.peer_port));
+                (lanywhere::InRoom() && lanywhere::HasData(socket.bound_port, socket.peer_ip, socket.peer_port, socket.identity));
         }
 
         void Summary(const SocketStats &s, const char *why) {
@@ -278,7 +316,7 @@ namespace ams::mitm::bsd {
         constexpr s32 BsdGetFl = static_cast<s32>(socket::FcntlCommand::F_GetFl);
         constexpr s32 BsdPeek = static_cast<s32>(socket::MsgFlag::Msg_Peek);
         constexpr s32 BsdDontWait = static_cast<s32>(socket::MsgFlag::Msg_DontWait);
-        static_assert(BsdNonblock == NativeNonblock && BsdDontWait == NativeDontWait && ErrnoAgain == NativeAgain &&
+        static_assert(BsdNonblock == NativeNonblock && BsdDontWait == NativeDontWait && BsdPeek == NativePeek && ErrnoAgain == NativeAgain &&
                       ErrnoMsgSize == NativeMessageSize && ErrnoHost == NativeHostUnreachable);
         struct PollFd { s32 fd; s16 events; s16 revents; };
         constexpr s16 PollIn = 0x0001, PollRdNorm = 0x0040;
@@ -374,7 +412,7 @@ namespace ams::mitm::bsd {
         for (size_t i = 0; i < n; ++i) {
             const auto udp = UdpSocket(owner, in_fds[i].fd);
             if (tcpstream::NeedsPollSlices(tcpstream::Global(), owner, in_fds[i].fd) || udp.roomReadsOnly() ||
-                ((in_fds[i].events & (PollIn | PollRdNorm)) && udp.watchesRoomPort())) {
+                ((in_fds[i].events & (PollIn | PollRdNorm)) && udp.mayWaitForRoom())) {
                 sliced = true;
                 break;
             }
@@ -463,7 +501,7 @@ namespace ams::mitm::bsd {
             if (!bit(original[0],fd) && !bit(original[1],fd) && !bit(original[2],fd)) continue;
             const auto udp = UdpSocket(owner, fd);
             if (tcpstream::NeedsPollSlices(tcpstream::Global(), owner, fd) || udp.peer_ip ||
-                (bit(original[0], fd) && udp.watchesRoomPort())) {
+                (bit(original[0], fd) && udp.mayWaitForRoom())) {
                 sliced = true;
                 break;
             }
@@ -555,7 +593,7 @@ namespace ams::mitm::bsd {
             u32 src_ip;
             u16 src_port;
             const ssize_t n = lanywhere::ReceiveData(socket.bound_port, buffer, size, &src_ip, &src_port,
-                (flags & BsdPeek) != 0, socket.peer_ip, socket.peer_port);
+                (flags & BsdPeek) != 0, socket.peer_ip, socket.peer_port, socket.identity);
             if (n >= 0 && from != nullptr) {
                 std::memset(from, 0, sizeof(*from));
                 from->sin_len = sizeof(*from);
@@ -615,7 +653,7 @@ namespace ams::mitm::bsd {
         if(tcpstream::Global().IsStreamSocket(TcpOwner(m_client_info),fd))R_SUCCEED();
         const auto owner = TcpOwner(m_client_info);
         const auto socket = UdpSocket(owner, fd);
-        if (!socket.watchesRoomPort()) R_SUCCEED();
+        if (!socket.mayWaitForRoom()) R_SUCCEED();
         *handled = true;
         if (socket.roomReadsOnly() && !lanywhere::InRoom()) {
             *ret = -1; *err = ErrnoHost; *addrlen = 0; R_SUCCEED();
@@ -708,7 +746,7 @@ namespace ams::mitm::bsd {
         // Mirror ReceiveVirtual: prefer the next matching room datagram, even
         // when it is empty. Wildcard sockets can also receive physical traffic.
         const long next = socket.read_shutdown ? 0 :
-            lanywhere::NextDataSize(socket.bound_port, socket.peer_ip, socket.peer_port);
+            lanywhere::NextDataSize(socket.bound_port, socket.peer_ip, socket.peer_port, socket.identity);
         if (next < 0 && !socket.roomReadsOnly())
             return sm::mitm::ResultShouldForwardToSession();
         if (output.GetSize() < sizeof(s32)) {
@@ -902,6 +940,8 @@ namespace ams::mitm::bsd {
         out_ret.SetValue(out.ret);
         out_errno.SetValue(out.err);
 
+        ObserveNativeSend(forward, owner, udp_socket);
+
         std::scoped_lock lk(g_lock);
         if (auto *s = Find(fd, TcpOwner(m_client_info), true)) {
             s->sent_packets++;
@@ -1056,6 +1096,8 @@ namespace ams::mitm::bsd {
                 R_SUCCEED();
             }
         }
+        const auto owner = TcpOwner(m_client_info);
+        const auto before = UdpSocket(owner, fd);
         Out out = {};
         R_TRY(serviceDispatchInOut(m_forward_service.get(), 14, fd, out,
             .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_In },
@@ -1064,11 +1106,21 @@ namespace ams::mitm::bsd {
         out_ret.SetValue(out.ret);
         out_errno.SetValue(out.err);
 
+        tcpstream::Endpoint local{};
+        bool observed_port = false;
+        if (out.ret == 0 && before.used) {
+            tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
+            const auto named = forward.Name(fd, &local);
+            observed_port = !named.ipc && named.ret == 0;
+        }
+
         char a[48];
         std::scoped_lock lk(g_lock);
         WriteLine("[%016lx] connect(fd %d, %s) = %d (errno %d)", m_client_info.program_id.value, fd, FormatAddr(a, sizeof(a), addr.GetPointer(), addr.GetSize()), out.ret, out.err);
-        if (out.ret == 0) {
-            if (auto *socket = Find(fd, TcpOwner(m_client_info), false)) UpdateAliases(*socket, [&](SocketStats &alias) {
+        if (out.ret == 0 && before.used) {
+            auto *socket = Find(fd, owner, false);
+            if (socket && socket->descriptor_serial == before.descriptor_serial) UpdateAliases(*socket, [&](SocketStats &alias) {
+                if (observed_port) alias.bound_port = local.port;
                 alias.connected_local_ip = 0;
                 alias.peer_ip = 0;
                 alias.peer_port = 0;
@@ -1165,7 +1217,17 @@ namespace ams::mitm::bsd {
             TcpAddress(addr, {udp.virtual_bound ? udp.bound_ip : udp.connected_local_ip, udp.bound_port});
             ret.SetValue(0); error.SetValue(0); length.SetValue(16); R_SUCCEED();
         }
-        tcpstream::Forward forward(m_forward_service.get(),TcpDispatch);const tcpstream::IpcBuffer b{addr.GetPointer(),addr.GetSize(),true};const auto r=forward.Call(16,&fd,sizeof(fd),&b,1,true);R_TRY(r.ipc);ret.SetValue(r.ret);error.SetValue(r.error);length.SetValue(r.length);R_SUCCEED();
+        tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
+        const tcpstream::IpcBuffer buffer{addr.GetPointer(), addr.GetSize(), true};
+        const auto result = forward.Call(16, &fd, sizeof(fd), &buffer, 1, true);
+        R_TRY(result.ipc);
+        if (result.ret == 0 && udp.used && !udp.bound_port &&
+            tcpstream::ReadAddress(addr.GetPointer(), std::min<size_t>(addr.GetSize(), result.length), &local))
+            RecordImplicitPort(TcpOwner(m_client_info), udp, local.port);
+        ret.SetValue(result.ret);
+        error.SetValue(result.error);
+        length.SetValue(result.length);
+        R_SUCCEED();
     }
     Result BsdSpyService::GetSockOpt(sf::Out<s32> ret,sf::Out<s32> error,sf::Out<u32> length,s32 fd,s32 level,s32 option,const sf::OutAutoSelectBuffer &value) {
         const auto owner=TcpOwner(m_client_info);
@@ -1200,6 +1262,7 @@ namespace ams::mitm::bsd {
                 if (!socket.used || socket.process_id != owner.process || socket.program_id != owner.program || socket.shutdown_exempt) continue;
                 if (how != 1) socket.read_shutdown = true;
                 if (how != 0) socket.write_shutdown = true;
+                SyncListener(socket);
             }
         }
         ret.SetValue(r.ret);error.SetValue(r.error);R_SUCCEED();
@@ -1229,7 +1292,19 @@ namespace ams::mitm::bsd {
         if (tcpstream::Global().GetStatus(owner, input.fd).state != tcpstream::State::Unmanaged) {
             ret.SetValue(-1); error.SetValue(95); R_SUCCEED();
         }
-        if (!socket.roomReadsOnly() && (!socket.watchesRoomPort() || !lanywhere::InRoom())) {
+        mmsg::Cursor in{buffer.GetPointer(), buffer.GetSize()};
+        size_t largest = 0;
+        bool ancillary = false;
+        const bool eligible = socket.mayWaitForRoom();
+        const bool valid = eligible && mmsg::Validate(in, input.vlen, largest, [&](const mmsg::Message &msg) {
+            ancillary |= msg.control_size != 0;
+        });
+        // An ordinary receive started on an unbound wildcard fd can cross a
+        // concurrent bind. Let RecvFrom watch both routes throughout that wait.
+        // Keep native handling for special flags and physical control messages.
+        const bool wait_before_bind = eligible && !socket.bound_port && valid && !ancillary &&
+            !(input.flags & ~(NativePeek | NativeDontWait | mmsg::WaitForOne));
+        if (!socket.roomReadsOnly() && (!socket.watchesRoomPort() || !lanywhere::InRoom()) && !wait_before_bind) {
             Out out{};
             R_TRY(serviceDispatchInOut(m_forward_service.get(), 29, input, out,
                 .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
@@ -1244,11 +1319,8 @@ namespace ams::mitm::bsd {
             ret.SetValue(!done && err ? -1 : done);
             error.SetValue(done ? 0 : err);
         };
-        if (!lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
-        mmsg::Cursor in{buffer.GetPointer(), buffer.GetSize()};
-        size_t largest;
-        if (input.seconds < 0 || input.seconds > 86400 || input.nanoseconds < 0 || input.nanoseconds >= 1000000000 ||
-            !mmsg::Validate(in, input.vlen, largest, [](const mmsg::Message &) {})) {
+        if (!wait_before_bind && !lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+        if (input.seconds < 0 || input.seconds > 86400 || input.nanoseconds < 0 || input.nanoseconds >= 1000000000 || !valid) {
             finish(22); R_SUCCEED();
         }
         auto payload = mmsg::Scratch(largest);
@@ -1280,10 +1352,9 @@ namespace ams::mitm::bsd {
             s32 bytes = -1, err = 0;
             const auto record_start = os::GetSystemTick();
             for (;;) {
-                if (UdpSocket(owner, input.fd).descriptor_serial != socket.descriptor_serial) {
-                    finish(9); R_SUCCEED();
-                }
-                if (!lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+                const auto current = UdpSocket(owner, input.fd);
+                if (current.descriptor_serial != socket.descriptor_serial) { finish(9); R_SUCCEED(); }
+                if ((!wait_before_bind || current.roomReadsOnly()) && !lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
                 // Only an explicit batch timeout needs extra deadline accounting.
                 // The ordinary receive path already handles SO_RCVTIMEO and O_NONBLOCK.
                 const s32 flags = (input.flags & ~mmsg::WaitForOne) | ((deadline || immediate) ? NativeDontWait : 0);
@@ -1328,6 +1399,10 @@ namespace ams::mitm::bsd {
             R_TRY(serviceDispatchInOut(m_forward_service.get(), 30, input, out,
                 .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
                 .buffers = {{buffer.GetPointer(), buffer.GetSize()}}));
+            if (socket.used && !socket.bound_port) {
+                tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
+                ObserveNativeSend(forward, owner, socket);
+            }
             ret.SetValue(out.ret); error.SetValue(out.err); R_SUCCEED();
         }
 

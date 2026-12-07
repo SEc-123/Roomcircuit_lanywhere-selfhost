@@ -23,6 +23,9 @@ preamble=r'''
 #include <cerrno>
 #include <cstdlib>
 #include "transport_recovery.hpp"
+#include "room_control_frame.hpp"
+#include "udp_inbox.hpp"
+namespace udp = ams::mitm::udp;
 using namespace ams::mitm::lanywhere;
 using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;using u64=uint64_t;using s64=int64_t;
 constexpr size_t MaxPayload=1472;constexpr int POLLIN=1,POLLHUP=2,POLLERR=4,POLLNVAL=8;using ssize_t=long;
@@ -33,24 +36,60 @@ static os::TimeSpan KeepAliveInterval={5000};static os::Tick g_last_keepalive={0
 enum class RelayState{Idle=0,Connecting=1,InRoom=2,Error=3}; static RelayState g_state=RelayState::InRoom;
 static std::mutex g_lock,g_send_lock;static std::atomic<u64> g_stream_epoch{1};static std::atomic<bool>g_stream_ready{true};
 static int g_tcp=10,g_udp=11,g_server=0,g_received=0;static u32 g_udp_features=8,g_heartbeat_sequence=0;static bool g_recovering=false;static char g_error[64]={};
-constexpr u32 CapabilityFragment=4,CapabilityHeartbeat=8,UdpMagic=0x594e414c; enum {U_Register=1,U_Registered=0x81,U_DataIn=0x82,U_DataFragmentIn=0x85,U_HeartbeatAck=0x86,U_RegisterV2=4,U_RegisteredV2=0x84,U_Heartbeat=6,U_KeepAlive=3,T_Ping=5,T_Pong=0x86};
+constexpr u32 CapabilityFragment=4,CapabilityHeartbeat=8,CapabilityDelivery=1u<<21,UdpMagic=0x594e414c; enum {U_Register=1,U_Registered=0x81,U_DataIn=0x82,U_DataFragmentIn=0x85,U_HeartbeatAck=0x86,U_BroadcastIn=0x87,U_BroadcastFragmentIn=0x88,U_RegisterV2=4,U_RegisteredV2=0x84,U_Heartbeat=6,U_KeepAlive=3,T_Ping=5,T_Pong=0x86};
 static u32 le32(const u8*b){return u32(b[0])|(u32(b[1])<<8)|(u32(b[2])<<16)|(u32(b[3])<<24);}static u16 le16(const u8*b){return b[0]|u16(b[1])<<8;}static void put32(u8*b,u32 v){for(int i=0;i<4;i++)b[i]=v>>(8*i);}
-static void Log(const char*,...){}static void Enqueue(const u8*,size_t){}static void EnqueueDatagram(u32,u16,u16,const u8*,size_t){}
-struct Fragments {template<class F>void Push(u32,u16,u16,u32,u16,u16,const u8*,size_t,u64,F){}void Reset(){}};static Fragments g_fragments;
+static void Log(const char*,...){}static void Enqueue(const u8*,size_t,udp::Delivery){}static void EnqueueDatagram(u32,u16,u16,const u8*,size_t,udp::Delivery){}
+struct Fragments {template<class F>void Push(u32,u16,u16,u32,u16,u16,const u8*,size_t,u64,F,bool){}void Reset(){}};static Fragments g_fragments;
 struct HeartbeatTracker{bool needs=(scenario==1||scenario==4);void Acknowledge(u32){} bool NeedsRegistration(){return needs;}void Reset(){needs=false;} void Sent(u32){}};
 namespace util {void Strlcpy(char*dst,const char*src,size_t n){std::snprintf(dst,n,"%s",src);}}
 static bool UdpSend(int type,const u8*,size_t){if(type==U_RegisterV2)registration_count++;return true;}
 static ssize_t UdpReceiveFrom(int,int,u8*b,size_t){if(scenario!=4)return -1;put32(b,UdpMagic);b[4]=U_RegisteredV2;put32(b+5,g_udp_features);return 9;}
-static ssize_t ReadFrame(int,u8*type,u8*,size_t,int){*type=T_Pong;return 0;}static void HandleFrame(u8,const u8*,size_t,u64){}
+constexpr int MSG_DONTWAIT = 128;
+static ssize_t recv(int fd, u8 *out, size_t size, int flags) {
+    if (fd != g_tcp || !size || flags != MSG_DONTWAIT) std::abort();
+    if ((scenario == 11 || scenario == 14) && outer_polls == 1) {
+        out[0] = 7;
+        return 1;
+    }
+    if (scenario == 12 || scenario == 13) {
+        static int calls = 0;
+        ++calls;
+        if (calls == 1) {
+            out[0] = 8; out[1] = 0; out[2] = T_Pong;
+            return 3;
+        }
+        if (scenario == 12 && calls == 3) return 0; // EOF in the body.
+        if (scenario == 13 && calls >= 3) { out[0] = 0; return 1; }
+        errno = EWOULDBLOCK; return -1;
+    }
+    if (scenario == 15 || scenario == 16) {
+        out[0] = 0; out[1] = scenario == 16 ? 255 : 0; out[2] = 0;
+        return 3;
+    }
+    if (size != 3) std::abort();
+    out[0]=1; out[1]=0; out[2]=T_Pong;
+    return 3;
+}
+static int handled = 0;
+static void HandleFrame(u8 type,const u8*,size_t size,u64 epoch){
+    if (type != T_Pong || size != 0 || epoch != g_stream_epoch.load()) std::abort();
+    ++handled;
+}
 static bool SendFrame(int,const u8*,size_t){ping_count++;return true;}static void RefreshHostMetadata(){}
-static RecoveryResult Reconnect(){reconnect_calls++;g_recovering=true;if(scenario==8){g_state=RelayState::Idle;g_recovering=false;return RecoveryResult::Cancelled;}if(scenario==9)return RecoveryResult::Expired;return RecoveryResult::TimedOut;}
+static RecoveryResult Reconnect(){reconnect_calls++;g_recovering=true;if(scenario==8){g_state=RelayState::Idle;g_recovering=false;return RecoveryResult::Cancelled;}if(scenario==9)return RecoveryResult::Expired;if(scenario==14){++g_stream_epoch;g_recovering=false;return RecoveryResult::Resumed;}return RecoveryResult::TimedOut;}
 static void SetError(const char*s){std::snprintf(stored_error,sizeof(stored_error),"%s",s);g_state=RelayState::Error;}
 static void CloseSockets(){close_calls++;}
 static int poll(pollfd *p, int nfds, int wait) {
  if (nfds != 2 || wait < 0 || wait > 1000) std::abort();
  p[0].revents = p[1].revents = 0;
- clock_ms += wait;
+ clock_ms += scenario == 13 ? std::min(wait, 600) : wait;
  ++outer_polls;
+ if (scenario >= 11) {
+    if (scenario == 11 && outer_polls > 1) return 0;
+    if (scenario == 14 && outer_polls == 2) { p[0].revents = POLLERR; return 1; }
+    if (scenario == 14 && outer_polls == 4) { g_state = RelayState::Idle; return 0; }
+    p[0].revents = POLLIN; return 1;
+ }
  if (scenario == 4 && registration_count && g_recovering) {
     p[1].revents = POLLIN;
     return 1;
@@ -80,12 +119,17 @@ int main(int argc,char**argv){if(argc!=2)return 10;scenario=std::atoi(argv[1]);W
  case 8:if(reconnect_calls!=1||g_state!=RelayState::Idle||stored_error[0])return 19;puts("PASS: cancellation does not overwrite Idle");break;
  case 9:if(g_state!=RelayState::Error||std::strcmp(stored_error,"Room session expired. Rejoin from the game."))return 20;puts("PASS: expired seat error is explicit");break;
  case 10:if(g_state!=RelayState::Error||std::strcmp(stored_error,"Could not reconnect. Check Wi-Fi and rejoin."))return 21;puts("PASS: timeout error differs from expired seat");break;
- default:return 22;}return 0;}
+ case 11:if(reconnect_calls!=1||handled||clock_ms!=3000)return 22;puts("PASS partial TCP header expires at its original two-second deadline");break;
+ case 12:if(reconnect_calls!=1||handled||outer_polls!=2)return 23;puts("PASS EOF mid-frame invokes recovery without dispatch");break;
+ case 13:if(reconnect_calls!=1||handled||clock_ms!=2600)return 24;puts("PASS trickle in TCP body does not extend frame deadline");break;
+ case 14:if(reconnect_calls!=1||handled!=1||outer_polls!=4)return 25;puts("PASS resumed socket starts a new frame after partial header");break;
+ case 15:case 16:if(reconnect_calls!=1||handled||outer_polls!=1)return 26;puts("PASS invalid TCP frame length invokes recovery without dispatch");break;
+ default:return 27;}return 0;}
 '''
 out=Path(__file__).parent
 with tempfile.TemporaryDirectory(prefix='relay-recovery-worker-') as td:
  p=Path(td);(p/'worker.cpp').write_text(preamble+functions+'\n'+post)
  subprocess.run(shlex.split(os.environ.get('CXX','c++'))+['-std=c++17','-Wall','-Wextra','-Werror','-I',str(base),str(p/'worker.cpp'),'-o',str(p/'worker')],check=True,timeout=30)
- for mode in range(1,11):subprocess.run([str(p/'worker'),str(mode)],check=True,timeout=30)
+ for mode in range(1,17):subprocess.run([str(p/'worker'),str(mode)],check=True,timeout=30)
 print('Actual relay SHA256:',hashlib.sha256(source.encode()).hexdigest())
 print('Actual Worker/RegisterUdpAgain/RecoverTransport and TcpLiveness with deterministic mock I/O, clock and mocked Reconnect; not actual Switch.')

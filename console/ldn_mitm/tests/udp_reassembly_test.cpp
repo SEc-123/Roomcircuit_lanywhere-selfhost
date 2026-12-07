@@ -93,6 +93,15 @@ int main() {
         assert(assembly.Push(stalled,2,3,2,1472,1100,original.data()+1100,372,155,discard));
     }
 
+    // Fragments cannot change from unicast to broadcast mid-message.
+    assembly.Reset(); delivered = 0;
+    assert(assembly.Push(1,2,3,7,1472,0,original.data(),1100,0,deliver,false));
+    assert(!assembly.Push(1,2,3,7,1472,1100,original.data()+1100,372,1,deliver,true));
+    assert(delivered==0);
+    assert(assembly.Push(1,2,3,8,1472,1100,original.data()+1100,372,2,deliver,true));
+    assert(assembly.Push(1,2,3,8,1472,0,original.data(),1100,3,deliver,true));
+    assert(delivered==1 && actual.size()==1472 && !std::memcmp(original.data(),actual.data(),1472));
+
     // Stalling is measured from new progress, not first arrival or duplicates.
     assembly.Reset();
     assert(assembly.Push(1,2,3,1,2205,1100,original.data()+1100,1100,0,deliver));

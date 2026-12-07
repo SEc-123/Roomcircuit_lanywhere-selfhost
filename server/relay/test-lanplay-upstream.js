@@ -71,7 +71,7 @@ test('realm pages retain native host metadata while external LDN hosts have no f
  const native=new Peer('NativeMetadataHost','127.0.0.1',g.port),viewer=new Peer('MetadataViewer','127.0.0.1',g.port);
  const emu=new Emu(0x0a0d4444,'ExternalLegacyHost',up,0x7f00000000000112n);t.after(()=>{native.close();viewer.close();emu.close();});
  await emu.start();emu.host();
- for(const p of[native,viewer]){await p.connect();p.send(0x20,Buffer.from('lanplay-test'));const selected=await p.frame(0xa0);assert.equal(selected.readUInt32LE(),462);p.send(11);assert.equal((await p.frame(0x89)).readUInt32LE(),462);}
+ for(const p of[native,viewer]){await p.connect();p.send(0x20,Buffer.from('lanplay-test'));const selected=await p.frame(0xa0);assert.equal(selected.readUInt32LE(),462 | (1 << 21));p.send(11);assert.equal((await p.frame(0x89)).readUInt32LE(),462 | (1 << 21));}
  const game=0x7f00000000000111n,gb=Buffer.alloc(8),nick=Buffer.alloc(32);gb.writeBigUInt64LE(game);nick.write('NativeMetadataHost');
  native.send(1,Buffer.concat([gb,nick,Buffer.from([1])]));const room=await native.frame(0x81);native.code=room.subarray(0,6);native.ip=room.readUInt32LE(7);
  const info=networkInfo(native.ip,'NativeMetadataHost');info.writeBigUInt64LE(game);native.send(7,info);
@@ -160,4 +160,53 @@ test('explicit provider registry preserves original destinations and excludes th
   assert.deepEqual(byId.get(id),{id,host,port:11451});
  assert.deepEqual(byId.get('lanplay-de-servegame'),{id:'lanplay-de-servegame',host:'switch.servegame.com',port:11451});
  assert(!byId.has('lanplay-de-erdbeer'));
+});
+
+
+test('selected local realm preserves negotiated broadcast kinds through the gateway', {timeout:20000}, async t => {
+    const {ConsolePeer, networkInfo} = require('./test-public-e2e');
+    const {DELIVERY_KIND} = require('./udp-fragments');
+    const relay = await standard(t);
+    const gw = await setup(t, relay);
+    const game = 0x0100559011740000n;
+    const host = new ConsolePeer('Room host', gw.port), guest = new ConsolePeer('Room guest', gw.port);
+    t.after(() => { host.close(); guest.close(); });
+    for (const peer of [host, guest]) {
+        await peer.open();
+        peer.send(0x20,Buffer.from('lanplay-test'));
+        assert((await peer.frame(0xa0)).readUInt32LE() & DELIVERY_KIND);
+    }
+    await host.create(game);
+    await host.publish(networkInfo([host], 4, game));
+    await guest.join(host.code, {game});
+    guest.relay(host.index, 3, networkInfo([guest], 4, game).subarray(0x68,0xa8));
+    await host.ldn(guest, 3);
+    const info = networkInfo([host, guest], 4, game);
+    await host.publish(info);
+    host.relay(guest.index, 4, info);
+    await guest.ldn(host, 4);
+
+    const features = Buffer.alloc(4);
+    for (const [peer, mask] of [[host, 12], [guest, 12 | DELIVERY_KIND]]) {
+        features.writeUInt32LE(mask);
+        await peer.sendUdp(4, features);
+        const ack = await peer.receive(peer.datagrams, b=>b[4]===0x84, 'negotiated registration');
+        assert.equal(ack.readUInt32LE(5), mask);
+    }
+    await host.sendGameData(host.ip | 255, 'room');
+    const msg = await guest.receive(guest.datagrams, b=>b[4]===0x87, 'forwarded directed broadcast');
+    assert.equal(msg.subarray(13).toString(),'room');
+    for (const off of [1100, 0]) {
+        const h=Buffer.alloc(16);
+        h.writeUInt32LE(host.ip | 255);h.writeUInt16LE(1234,4);h.writeUInt16LE(2345,6);
+        h.writeUInt32LE(1,8);h.writeUInt16LE(1472,12);h.writeUInt16LE(off,14);
+        await host.sendUdp(5, Buffer.concat([h,Buffer.alloc(off?372:1100,0x71)]));
+    }
+    const parts=[];
+    for (let i=0; i<2; i++)
+        parts.push(await guest.receive(guest.datagrams,b=>b[4]===0x88,'forwarded broadcast fragment'));
+    assert.deepEqual(parts.map(x=>x.readUInt16LE(19)).sort((a,b)=>a-b),[0,1100]);
+    assert.deepEqual(Buffer.concat(parts.map(x=>x.subarray(21))),Buffer.alloc(1472,0x71));
+    await guest.sendGameData(guest.ip | 255, 'legacy');
+    await host.gameData(guest, 'legacy');
 });

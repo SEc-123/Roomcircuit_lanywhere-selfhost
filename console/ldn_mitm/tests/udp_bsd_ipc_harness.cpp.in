@@ -218,6 +218,10 @@ static void testExplicitUdpBind(BsdSpyService &service, GameNamespace &kernel) {
             physical.sin_port = htons(bound.port);
             physical.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             assert(::sendto(kernel.Real(fd), &native, 1, 0, reinterpret_cast<sockaddr*>(&physical), sizeof(physical)) == 1);
+            // A successful UDP send may precede delivery even on loopback.
+            // Establish native readiness before asserting the hook's zero-time poll.
+            pollfd pending{kernel.Real(fd), POLLIN, 0};
+            assert(::poll(&pending, 1, 250) == 1 && (pending.revents & POLLIN));
         };
         auto queue_relay = [&] { assert(lanywhere::queue.Push(0x0a0d4321, 45601, bound.port, &relay, 1)); };
         auto check = [&](bool ready) {
@@ -361,13 +365,91 @@ static void testVirtualSocketQueries(BsdSpyService &service) {
     std::cout << "PASS virtual UDP connected local address, dup, FIONREAD and native fallback" << std::endl;
 }
 /* UDP_MMSG_TESTS */
+/* UDP_IMPLICIT_PORT_TESTS */
+static void testSocketRecipients(BsdSpyService &service, GameNamespace &kernel) {
+    using udp::Delivery;
+    int result = -1, error = -1, available = -1;
+    u32 length = 0;
+    u8 address[16]{}, bytes[8]{};
+    auto open = [&] {
+        assert(!service.Socket({&result},{&error},AF_INET,SOCK_DGRAM,0) && result >= 0);
+        int one = 1;
+        assert(!::setsockopt(kernel.Real(result),SOL_SOCKET,SO_REUSEPORT,&one,sizeof(one)));
+        return result;
+    };
+    auto bind = [&](int fd, u16 port) {
+        auto local = tcpstream::MakeAddress({0, port});
+        assert(!service.Bind({&result},{&error},fd,Input(&local,sizeof(local))) && !result);
+    };
+    const int lobby=open(), quest=open();
+    bind(lobby,0);
+    assert(!service.GetSockName({&result},{&error},{&length},lobby,Output(address,16)) && !result);
+    tcpstream::Endpoint local{};
+    assert(tcpstream::ReadAddress(address,length,&local) && local.port);
+    bind(quest,local.port);
+    const u32 host=0x0a0d4321;
+    const u16 source_port=41001;
+    auto peer=tcpstream::MakeAddress({host,source_port});
+    assert(!service.Connect({&result},{&error},quest,Input(&peer,sizeof(peer))) && !result);
+    auto push = [&](Delivery kind, u8 value) {
+        assert(lanywhere::queue.Push(host,source_port,local.port,&value,1,kind));
+    };
+    auto receive = [&](int fd, bool peek=false) {
+        assert(!service.RecvFrom({&result},{&error},{&length},fd,peek ? 0x82 : 0x80,
+                                 Output(bytes,sizeof(bytes)),Output(address,sizeof(address))));
+        if (result == -1) { assert(error==11); return -1; }
+        tcpstream::Endpoint origin{};
+        assert(result==1 && !error && tcpstream::ReadAddress(address,length,&origin));
+        assert(origin.ip==host && origin.port==source_port);
+        return int(bytes[0]);
+    };
+    auto poll = [&](int fd) {
+        tcpstream::NativePollFd entry{fd,1,0};
+        assert(!service.Poll({&result},{&error},1,0,Input(&entry,sizeof(entry)),Output(&entry,sizeof(entry))));
+        return bool(entry.revents & 1);
+    };
+    auto query = [&](int fd) {
+        available=-1;
+        auto rc=service.Ioctl({&result},{&error},fd,0x4004667f,1,{}, {}, {}, {},
+                              Output(&available,sizeof(available)),{}, {}, {});
+        if (rc==sm::mitm::ResultShouldForwardToSession()) return -1;
+        assert(!rc && !result && !error);
+        return available;
+    };
+    auto close = [&](int fd) { assert(!service.Close({&result},{&error},fd) && !result); };
+
+    push(Delivery::Unicast,1);
+    assert(!poll(lobby) && poll(quest));
+    assert(query(lobby)==-1 && query(quest)==1 && receive(lobby)==-1);
+    assert(receive(quest,true)==1 && receive(quest)==1);
+
+    assert(!service.DuplicateSocket({&result},{&error},{quest,0,0}) && result>=0);
+    const int alias=result;
+    push(Delivery::Broadcast,2);
+    assert(poll(lobby) && poll(alias) && poll(quest));
+    assert(receive(lobby,true)==2 && receive(lobby)==2 && receive(lobby)==-1);
+    close(quest);
+    assert(receive(alias)==2 && receive(alias)==-1);
+    push(Delivery::Broadcast,3);
+    close(alias);
+    const int next=open();
+    bind(next,local.port);
+    assert(receive(next)==-1 && receive(lobby)==3);
+    push(Delivery::Broadcast,4);
+    assert(receive(next)==4 && receive(lobby)==4);
+    close(lobby); close(next);
+    lanywhere::queue.Clear();
+    std::cout<<"PASS distinct unicast and broadcast routing, readiness, dup and close"<<std::endl;
+}
 int main(){
  tcpstream::Proxy proxy(nullptr,nullptr);tcpstream::selected=&proxy;
  GameNamespace kernel;
  const sm::MitmProcessInfo owner{{333},{0x0100000000011111}};
  auto make=[&](const sm::MitmProcessInfo &id){return std::make_unique<BsdSpyService>(std::make_shared<Service>(Service{&kernel}),id);};
  auto service=make(owner),another=make(owner);
+ testSocketRecipients(*service,kernel);
  testVirtualSocketQueries(*service);
+ testImplicitPortAndWait();
  testRoomEntryDuringWait(*service, kernel);
  testReusablePoll(*service, kernel);
  testExplicitUdpBind(*service, kernel);

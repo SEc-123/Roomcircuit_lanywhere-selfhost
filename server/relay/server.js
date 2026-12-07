@@ -46,7 +46,8 @@ const pushProtocol = require('./appointment-push');
 const upstreamGateway = require('./upstream-gateway');
 const roomMetadata = require('./room-metadata').create();
 const streamProtocol = require('./tcp-stream-protocol');
-const fragments = require('./udp-fragments').create();
+const { create: createFragments, DELIVERY_KIND: UDP_DELIVERY_KIND } = require('./udp-fragments');
+const fragments = createFragments();
 setInterval(() => fragments.sweep(), 250).unref();
 
 function integerSetting(value, fallback, name, min, max) {
@@ -98,7 +99,8 @@ if (!/^\d+(?:\.\d+)?$/.test(capSetting) || !Number.isSafeInteger(CAP_BYTES) || C
 const MAX_MEMBERS = 8;
 const MAX_PAYLOAD = 1472;  // un datagrama UDP con MTU 1500, como en una LAN
 const MAX_GAME_PAYLOAD = 65507, FRAGMENT_CHUNK = 1100, LEGACY_DOWNLINK_PAYLOAD = 1459;
-const UDP_FEATURES = 4 | 8;
+// Receivers negotiate this bit before we mark broadcast downlinks.
+const UDP_FEATURES = 4 | 8 | UDP_DELIVERY_KIND;
 // Metadata extensions may add their independent capability bit here.
 const SELF_CAPABILITIES = (process.env.LANYWHERE_LANPLAY_REALM ? 65536 : 0) | 3 | UDP_FEATURES | 16 | 32 | 64 | streamProtocol.CAPABILITY |
     ((LANPLAY_PORT || process.env.LANYWHERE_LANPLAY_REALM) ? streamProtocol.LEGACY_CAPABILITY : 0) |
@@ -172,7 +174,8 @@ const T = { CREATE: 0x01, JOIN: 0x02, LEAVE: 0x03, RELAY: 0x04, PING: 0x05, RESU
             RESERVATION: 0x88, CAPABILITIES: 0x89, PAGE: 0x8a };
 const inboundDeadline = require('./inbound-deadline');
 const U = { REGISTER: 0x01, DATA: 0x02, KEEPALIVE: 0x03, REGISTER_V2: 0x04, FRAGMENT: 0x05, HEARTBEAT: 0x06,
-    REGISTERED: 0x81, DATA_IN: 0x82, REGISTERED_V2: 0x84, FRAGMENT_IN: 0x85, HEARTBEAT_ACK: 0x86 };
+    REGISTERED: 0x81, DATA_IN: 0x82, REGISTERED_V2: 0x84, FRAGMENT_IN: 0x85, HEARTBEAT_ACK: 0x86,
+    BROADCAST_IN: 0x87, BROADCAST_FRAGMENT_IN: 0x88 };
 const E = { NO_ROOM: 1, FULL: 2, OTHER_GAME: 3, BAD_REQUEST: 4, NO_SEAT: 5, PAUSED: 6, BUSY: 7, UPDATE: 8, VERSION: 9, DATA_UNSUPPORTED: 10 };
 const LDN = { SCAN: 1, SCAN_RESP: 2, CONNECT: 3, SYNC: 4, DISCONNECT: 5 };
 const GAME_CODE_STATUS = { OK: 0, UNAVAILABLE: 1, INVALID: 2, ROOM_UNAVAILABLE: 3, NOT_HOST: 4, BUSY: 5, HIDDEN: 6, WRONG: 7 };
@@ -1356,7 +1359,7 @@ function unsupportedDatagram(member, reason = 'el destinatario necesita actualiz
     }
 }
 
-function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPeers = false) {
+function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPeers = false, deliveryBroadcast = false) {
     if (paused || !active(member) || portsPayload.length < 4 || portsPayload.length - 4 > MAX_GAME_PAYLOAD) return;
     const { room, flow } = member;
     const published = room.published;
@@ -1378,6 +1381,7 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
     out.writeUInt8(U.DATA_IN, 4);
     out.writeUInt32LE(member.ip, 5);
     portsPayload.copy(out, 9);
+    let markedBroadcast;
     for (const m of others(room, member)) {
         if (paused) break;
         if (!broadcast && m.ip !== dst) continue;
@@ -1393,19 +1397,26 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
             queued = m.socket.data(member, directed ? NET13_BROADCAST : dst, portsPayload, routeLanPeers || directed);
         } else {
             const payload = portsPayload.subarray(4);
+            const markBroadcast = (broadcast || deliveryBroadcast) && Boolean(m.udpFeatures & UDP_DELIVERY_KIND);
             if ((m.udpFeatures & 4) && payload.length > FRAGMENT_CHUNK) {
                 const id = outboundMessageId = (outboundMessageId + 1) >>> 0;
                 for (let offset = 0; offset < payload.length && !paused; offset += FRAGMENT_CHUNK) {
                     const chunk = payload.subarray(offset, offset + FRAGMENT_CHUNK);
                     const packet = Buffer.alloc(21 + chunk.length);
-                    packet.writeUInt32LE(UDP_MAGIC); packet[4] = U.FRAGMENT_IN;
+                    packet.writeUInt32LE(UDP_MAGIC); packet[4] = markBroadcast ? U.BROADCAST_FRAGMENT_IN : U.FRAGMENT_IN;
                     packet.writeUInt32LE(member.ip, 5); portsPayload.copy(packet, 9, 0, 4);
                     packet.writeUInt32LE(id, 13); packet.writeUInt16LE(payload.length, 17); packet.writeUInt16LE(offset, 19);
                     chunk.copy(packet, 21);
                     if (!udpSend(packet, m.udp.port, m.udp.address, m.flow)) { queued = false; break; }
                 }
             } else if (payload.length <= LEGACY_DOWNLINK_PAYLOAD) {
-                queued = udpSend(out, m.udp.port, m.udp.address, m.flow);
+                if (markBroadcast && !markedBroadcast) {
+                    // Old and new clients can share a room. Each queued Buffer
+                    // must retain its wire type until the asynchronous send completes.
+                    markedBroadcast = Buffer.from(out);
+                    markedBroadcast[4] = U.BROADCAST_IN;
+                }
+                queued = udpSend(markBroadcast ? markedBroadcast : out, m.udp.port, m.udp.address, m.flow);
             } else {
                 if (flow) flow.unsupported++;
                 unsupportedDatagram(member);

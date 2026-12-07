@@ -83,11 +83,12 @@ namespace sm::mitm { static constexpr int ResultShouldForwardToSession(){return 
 namespace mitm::lanywhere {
 static u32 MyIp(){return 0x0a0d0102;}
 static bool room=true;static RelayQueue queue;static int unavailable=0;static u32 sent_ip;static u16 sent_port,sent_source;static std::vector<u8> sent_data;
-static long NextDataSize(u16 port,u32 peer,u16 source){return queue.NextSize(port,peer,source);}
+static long NextDataSize(u16 port,u32 peer,u16 source,u64 key=0){return queue.NextSize(port,peer,source,key);}
+static void DiscardSocket(u64 key){queue.DiscardSocket(key);}
 static void DiscardPort(u16 port,u64 through){queue.DiscardPort(port,through);}
 static bool InRoom(){return room;}static bool IsVirtual(u32 ip){return (ip>>16)==0x0a0d;}
-static bool HasData(u16 port,u32 peer=0,u16 source=0){return queue.Has(port,peer,source);}
-static ssize_t ReceiveData(u16 port,void *data,size_t size,u32 *ip,u16 *src,bool peek,u32 peer=0,u16 source=0){return queue.Take(port,data,size,ip,src,peek,peer,source);}
+static bool HasData(u16 port,u32 peer=0,u16 source=0,u64 key=0){return queue.Has(port,peer,source,key);}
+static ssize_t ReceiveData(u16 port,void *data,size_t size,u32 *ip,u16 *src,bool peek,u32 peer=0,u16 source=0,u64 key=0){return queue.Take(port,data,size,ip,src,peek,peer,source,key);}
 static bool SendData(u32 ip,u16 src,u16 dst,const void *data,size_t size){sent_ip=ip;sent_port=dst;sent_source=src;sent_data.assign(static_cast<const u8*>(data),static_cast<const u8*>(data)+size);return true;}
 static void ReportTcpUnavailable(){unavailable++;}
 }
@@ -108,7 +109,7 @@ Result Ioctl(sf::Out<s32> ret, sf::Out<s32> error, s32 fd, u32 request, s32 coun
  Result SendTo(sf::Out<s32>,sf::Out<s32>,s32,s32,const sf::InAutoSelectBuffer&,const sf::InAutoSelectBuffer&);
 ''' +base[b:]
 fields=source[source.index('        struct Destination {'):source.index('        os::Tick g_last_summary;')]
-helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'void OpenSocketOwner(', 'void RetireSocket(', 'void CloseSocketOwner(', 'template<class Update> void UpdateAliases(', 'void ForgetReusedDescriptor(', 'bool TrackDuplicate(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
+helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'void OpenSocketOwner(', 'void SyncListener(', 'void RetireSocket(', 'void CloseSocketOwner(', 'template<class Update> void UpdateAliases(', 'void ForgetReusedDescriptor(', 'bool TrackDuplicate(', 'SocketStats UdpSocket(', 'void RecordImplicitPort(', 'void ObserveNativeSend(', 'bool UdpReadable('])
 base=base.replace('/* UDP_TABLE_SOURCE */',fields+'\n'+helpers)
 methods=['Ioctl','EnsureUdpPort','Socket','Poll','Select','Recv','RecvFrom','ReceiveVirtual','Fcntl','SetSockOpt','Send','SendTo','Bind','Connect','Listen','Close','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']
 base=base.replace(' Result Socket(', ' Result Listen(sf::Out<s32>,sf::Out<s32>,s32,s32);\n Result Socket(',1)
@@ -117,6 +118,7 @@ base=base.replace('/* ACTUAL_SOURCE */',functions).replace('/* BSD_PREDICATE */'
 sdk=(ROOT/'console/Atmosphere-libs/libstratosphere/include/stratosphere/ncm/ncm_content_meta_id.hpp').read_text()
 base=base.replace('/* SDK_PREDICATE */','')
 main=Path(__file__).with_name('udp_bsd_ipc_harness.cpp.in').read_text()
+main=main.replace('/* UDP_IMPLICIT_PORT_TESTS */', Path(__file__).with_name('udp_implicit_port_harness.cpp.in').read_text())
 main=main.replace('/* UDP_MMSG_TESTS */', Path(__file__).with_name('udp_mmsg_harness.cpp.in').read_text())
 with tempfile.TemporaryDirectory(prefix='udp-actual-ipc-') as td:
  td=Path(td);cpp=td/'udp.cpp';exe=td/'udp';cpp.write_text(base+main)

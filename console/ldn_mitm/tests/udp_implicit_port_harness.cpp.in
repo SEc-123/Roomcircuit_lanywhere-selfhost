@@ -1,0 +1,161 @@
+// Exercise the actual BSD hooks across an unbound-to-bound descriptor transition.
+static void testImplicitPortAndWait() {
+    GameNamespace kernel;
+    kernel.next = 30;
+    const sm::MitmProcessInfo owner{{432}, {0x0100559011740000}};
+    BsdSpyService service(std::make_shared<Service>(Service{&kernel}), owner);
+    int ret = -1, err = 0;
+    u32 length = 0;
+    u8 address[16]{}, data[2]{};
+    const auto create = [&] {
+        int fd = -1, error = -1;
+        assert(!service.Socket({&fd}, {&error}, AF_INET, SOCK_DGRAM, 0) && fd >= 0);
+        return fd;
+    };
+    const auto close_fd = [&](int fd) {
+        int result = -1, error = -1;
+        assert(!service.Close({&result}, {&error}, fd) && !result);
+    };
+    const auto kernel_port = [](int fd) {
+        ::sockaddr_in local{};
+        socklen_t size = sizeof(local);
+        assert(!::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size));
+        return ntohs(local.sin_port);
+    };
+    const auto poll_fd = [&](int fd, int ms) {
+        tcpstream::NativePollFd item{fd, 1, 0};
+        assert(!service.Poll({&ret}, {&err}, 1, ms, Input(&item, sizeof(item)), Output(&item, sizeof(item))));
+        return ret;
+    };
+    const auto receive = [&](int fd, int flags) {
+        assert(!service.RecvFrom({&ret}, {&err}, {&length}, fd, flags,
+                                 Output(data, sizeof(data)), Output(address, sizeof(address))));
+        return ret;
+    };
+    const u8 value = 0x71;
+    const auto enqueue = [&](u16 port) {
+        assert(port && lanywhere::queue.Push(0x0a0d4321, 34002, port, &value, 1));
+    };
+    const int peer = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ::sockaddr_in loop{};
+    loop.sin_family = AF_INET;
+    loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(peer >= 0 && !::bind(peer, reinterpret_cast<sockaddr*>(&loop), sizeof(loop)));
+    loop.sin_port = htons(kernel_port(peer));
+    const auto endpoint = tcpstream::MakeAddress({INADDR_LOOPBACK, ntohs(loop.sin_port)});
+
+    // A sendto before room entry binds the real fd; its duplicate can receive
+    // immediately when a peer sends to that port, without another send or bind.
+    lanywhere::room = false;
+    const int fd = create();
+    assert(!service.DuplicateSocket({&ret}, {&err}, {fd, 0, 0}) && ret >= 0);
+    const int copy = ret;
+    assert(!service.SendTo({&ret}, {&err}, fd, 0, Input(&value, 1), Input(&endpoint, sizeof(endpoint))) && ret == 1);
+    const u16 port = kernel_port(kernel.Real(fd));
+    auto destination = loop;
+    destination.sin_port = htons(port);
+    assert(::sendto(peer, &value, 1, 0, reinterpret_cast<sockaddr*>(&destination), sizeof(destination)) == 1);
+    assert(poll_fd(copy, 250) == 1 && receive(copy, 0x80) == 1 && data[0] == value);
+    lanywhere::room = true;
+    enqueue(port);
+    assert(poll_fd(copy, 0) == 1 && receive(copy, 0x80) == 1 && data[0] == value);
+    close_fd(copy);
+    close_fd(fd);
+
+    // BSD can autobind before discovering a send error. Either OS outcome
+    // (still unbound or assigned an ephemeral port) must match the real fd.
+    lanywhere::room = false;
+    const int rejected = create();
+    const auto broadcast = tcpstream::MakeAddress({0xffffffff, ntohs(loop.sin_port)});
+    assert(!service.SendTo({&ret}, {&err}, rejected, 0, Input(&value, 1), Input(&broadcast, sizeof(broadcast))));
+    assert(ret < 0 && err != 0);
+    const auto after_error = kernel_port(kernel.Real(rejected));
+    assert(bsd::UdpSocket({owner.process_id.value, owner.program_id.value}, rejected).bound_port == after_error);
+    lanywhere::room = true;
+    if (after_error) {
+        enqueue(after_error);
+        assert(poll_fd(rejected, 0) == 1 && receive(rejected, 0x80) == 1);
+    }
+    close_fd(rejected);
+
+    const int externally_bound = create();
+    assert(::sendto(kernel.Real(externally_bound), &value, 1, 0, reinterpret_cast<sockaddr*>(&loop), sizeof(loop)) == 1);
+    assert(!service.GetSockName({&ret}, {&err}, {&length}, externally_bound, Output(address, sizeof(address))) && !ret);
+    enqueue(kernel_port(kernel.Real(externally_bound)));
+    assert(poll_fd(externally_bound, 0) == 1 && receive(externally_bound, 0x80) == 1);
+    close_fd(externally_bound);
+
+    // Reuse the returned descriptor number while the post-send port query is
+    // in flight. The reply still belongs only to the retired generation.
+    const int old = create();
+    bool replaced = false;
+    kernel.before_dispatch = [&](u32 command) {
+        if (command != 16 || replaced) return;
+        replaced = true;
+        close_fd(old);
+        const int next = kernel.next;
+        kernel.next = old;
+        assert(create() == old);
+        kernel.next = next;
+        assert(::sendto(kernel.Real(old), &value, 1, 0, reinterpret_cast<sockaddr*>(&loop), sizeof(loop)) == 1);
+    };
+    assert(!service.SendTo({&ret}, {&err}, old, 0, Input(&value, 1), Input(&endpoint, sizeof(endpoint))) && ret == 1);
+    kernel.before_dispatch = {};
+    assert(replaced && kernel_port(kernel.Real(old)));
+    assert(!bsd::UdpSocket({owner.process_id.value, owner.program_id.value}, old).bound_port);
+    close_fd(old);
+
+    for (const int operation : {6, 5, 9}) {
+        const int waiting = create();
+        timeval timeout{0, 100000};
+        assert(!::setsockopt(kernel.Real(waiting), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        bool bound = false;
+        kernel.before_dispatch = [&](u32 command) {
+            if (command != static_cast<u32>(operation) || bound) return;
+            bound = true;
+            int rc = -1, error = -1;
+            const auto any = tcpstream::MakeAddress({0, 0});
+            assert(!service.Bind({&rc}, {&error}, waiting, Input(&any, sizeof(any))) && !rc);
+            enqueue(kernel_port(kernel.Real(waiting)));
+        };
+        if (operation == 6) assert(poll_fd(waiting, 100) == 1);
+        if (operation == 5) {
+            u8 bits[128]{}, out[128]{};
+            const u8 mask = 1u << (waiting % 8);
+            bits[waiting / 8] |= mask;
+            tcpstream::NativeSelectData select{};
+            select.nfds = waiting + 1;
+            select.microseconds = 100000;
+            assert(!service.Select({&ret}, {&err}, select, Input(bits, sizeof(bits)), {}, {},
+                                   Output(out, sizeof(out)), {}, {}) && ret == 1 && (out[waiting / 8] & mask));
+        }
+        assert(receive(waiting, operation == 9 ? 0 : 0x80) == 1 && data[0] == value);
+        assert(bound);
+        kernel.before_dispatch = {};
+        close_fd(waiting);
+    }
+    // The bsd:u 29 caller can also arrive before bind. The normal virtual
+    // UDP path must deliver the first packet within the original batch wait.
+    const int batch_fd = create();
+    const auto native_batches = kernel.command_count[29];
+    bool bound_during_batch = false;
+    kernel.before_dispatch = [&](u32 cmd) {
+        if (cmd != 9 || bound_during_batch) return;
+        bound_during_batch = true;
+        int rc = -1, error = -1;
+        const auto any = tcpstream::MakeAddress({0, 0});
+        assert(!service.Bind({&rc}, {&error}, batch_fd, Input(&any, sizeof(any))) && !rc);
+        lanywhere::room = true;
+        enqueue(kernel_port(kernel.Real(batch_fd)));
+    };
+    lanywhere::room = false;
+    Messages batch;
+    batch.add({0,0});
+    assert(!service.RecvMMsg({&ret}, {&err}, {batch_fd,1,0,0,0,100000000}, batch.buffer()));
+    assert(ret == 1 && !err && bound_during_batch && kernel.command_count[29] == native_batches);
+    batch.check({value});
+    kernel.before_dispatch = {};
+    close_fd(batch_fd);
+    ::close(peer);
+    std::cout << "PASS implicit UDP port, aliases, fd reuse and binding during poll/select/recv" << std::endl;
+}

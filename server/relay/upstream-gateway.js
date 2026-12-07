@@ -6,6 +6,7 @@ const dgram = require('node:dgram');
 const crypto = require('node:crypto');
 const { parse: parseMetadata, RECORD_BYTES } = require('./room-metadata');
 const streamProtocol = require('./tcp-stream-protocol');
+const { DELIVERY_KIND } = require('./udp-fragments');
 const { CAPABILITY: APPOINTMENT_PUSH_CAPABILITY } = require('./appointment-push');
 const { CAPABILITY: REGIONAL_LOBBY_CAPABILITY, COMMUNITY_LOBBY_CAPABILITY } = require('./regional-directory');
 const MAGIC = 0x594e414c;
@@ -342,13 +343,13 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
             if (!active(route) || !record?.frontUdp || paused() || sender.address !== endpoint.host || sender.port !== endpoint.port ||
                 bytes.length < 5 || bytes.readUInt32LE() !== MAGIC || !rate(record, bytes.length, 'in')) return;
             if (bytes[4] === 0x81) { if (bytes.length !== 5) return; }
-            else if (bytes[4] === 0x82) {
+            else if (bytes[4] === 0x82 || (bytes[4] === 0x87 && (record.udpFeatures & DELIVERY_KIND))) {
                 if (bytes.length < 13 || ![...record.members.values()].includes(bytes.readUInt32LE(5))) return;
                 if (bytes.length > 13 + 1459) { unsupported(record, 'upstream datagram exceeds legacy path support'); return; }
             } else if (route.provider.udpCaps && bytes[4] === 0x84) {
                 if (bytes.length !== 9 || bytes.readUInt32LE(5) !== record.udpFeatures) return;
             } else if ((record.udpFeatures & 8) && bytes[4] === 0x86) { if (bytes.length !== 9) return; }
-            else if ((record.udpFeatures & 4) && bytes[4] === 0x85) {
+            else if ((record.udpFeatures & 4) && (bytes[4] === 0x85 || (bytes[4] === 0x88 && (record.udpFeatures & DELIVERY_KIND)))) {
                 if (bytes.length <= 21 || bytes.length > 1121 || ![...record.members.values()].includes(bytes.readUInt32LE(5)) ||
                     !bytes.readUInt16LE(17) || bytes.readUInt16LE(17) > 65507 || bytes.readUInt16LE(19) + bytes.length - 21 > bytes.readUInt16LE(17)) return;
             } else return;
@@ -464,6 +465,14 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
         if (type === 3 && record) { route.discardRoomEvents = true; forget(record); }
         return true;
     }
+    function validGameDestination(route, record, dst) {
+        if (dst === 0xffffffff || dst === 0x0a0dffff || dst === 0x0a7200ff) return true;
+        for (const ip of record.members.values()) if (ip === dst) return true;
+        // A local realm verifies the address and enforces final room membership.
+        const host = record.members.get(0);
+        return route.provider.lanplay && (dst === (record.ip | 255) || (host && dst === (host | 255)));
+    }
+
     function handleDatagram(bytes, sender) {
         if (bytes.length < 9 || bytes.readUInt32LE() !== MAGIC) return false;
         const record = tokens.get(bytes.readUInt32LE(5));
@@ -478,14 +487,14 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
             if (!record.frontUdp || bytes.length < 17) return true;
             if (bytes.length > 17 + 1455) { unsupported(record,'provider only supports legacy UDP payloads up to 1455 bytes');return true; }
             const dst = bytes.readUInt32LE(9);
-            if (![0xffffffff,0x0a0dffff,0x0a7200ff,...record.members.values()].includes(dst)) return true;
+            if (!validGameDestination(route, record, dst)) return true;
         } else if (route.provider.udpCaps && type === 4) {
             if (bytes.length !== 13 || !bytes.readUInt32LE(9) || (bytes.readUInt32LE(9) & ~route.provider.udpCaps)) return true;
         } else if ((record.udpFeatures & 8) && type === 6) { if (!record.frontUdp || bytes.length !== 13) return true; }
         else if ((record.udpFeatures & 4) && type === 5) {
             if (!record.frontUdp || bytes.length <= 25 || bytes.length > 1125 || !bytes.readUInt16LE(21) ||
                 bytes.readUInt16LE(21) > 65507 || bytes.readUInt16LE(23) + bytes.length - 25 > bytes.readUInt16LE(21) ||
-                ![0xffffffff,0x0a0dffff,...record.members.values()].includes(bytes.readUInt32LE(9))) return true;
+                !validGameDestination(route, record, bytes.readUInt32LE(9))) return true;
         } else { error(route.front,4,'provider does not support UDP extension');return true; }
         if (route.udp.getSendQueueSize() + bytes.length > 128*1024) return true;
         if (type === 1 || type === 4) record.udpFeatures = type === 4 ? bytes.readUInt32LE(9) : 0;

@@ -14,7 +14,7 @@ test('fork room passes through its own upstream realm without leaking to a secon
  const viewer=new Peer('NativeGuest','127.0.0.1',g.port),other=new Peer('OtherRealm','127.0.0.1',g.port);
  const host=new ForkPeer(0x0a0d0666,0xc0a80233,'ForkHost',a);t.after(()=>{viewer.close();other.close();if(host.sock)host.close();});
  try {
- for(const [p,id] of [[viewer,'fork-a'],[other,'fork-b']]){await p.connect();p.send(0x20,Buffer.from(id));const selected=await p.frame(0xa0);assert.equal(selected.readUInt32LE(),462)}
+ for(const [p,id] of [[viewer,'fork-a'],[other,'fork-b']]){await p.connect();p.send(0x20,Buffer.from(id));const selected=await p.frame(0xa0);assert.equal(selected.readUInt32LE(),462 | (1 << 21))}
  await host.start();host.host();let room;
  for(let i=0;i<40&&!room;i++){const page=await groupPage(viewer);for(let k=0;k<page[0];k++){const r=page.subarray(1+k*(6+NI),1+(k+1)*(6+NI));if(r.subarray(6+NODES+12,6+NODES+20).toString()==='ForkHost')room=r;}if(!room)await delay(150);}
  assert(room,'fork broadcast host must appear after provider gateway');assert.equal(room.readUInt32LE(6+NODES),host.virt);
@@ -25,6 +25,11 @@ test('fork room passes through its own upstream realm without leaking to a secon
  const sync=await viewer.frame(0x84);assert.equal(sync[1],4);assert.equal(sync.readUInt32LE(2+NODES),host.virt);
  host.game(viewer.ip,viewer.ip,Buffer.from('through-realm'));await until(()=>viewer.packets.some(p=>p[4]===0x82&&p.subarray(13).toString()==='through-realm'));
  const dest=Buffer.alloc(8);dest.writeUInt32LE(host.virt);dest.writeUInt16LE(12345,4);dest.writeUInt16LE(12345,6);viewer.sendUdp(2,Buffer.concat([dest,Buffer.from('back-through-realm')]));await until(()=>host.received.some(p=>p.body.toString()==='back-through-realm'&&p.dst===host.real));
+ const features=Buffer.alloc(4);features.writeUInt32LE(12 | (1<<21));viewer.sendUdp(4,features);
+ await until(()=>viewer.packets.some(p=>p[4]===0x84&&p.readUInt32LE(5)===(12 | (1<<21))));
+ host.game(viewer.ip,0xffffffff,Buffer.from('inner broadcast'),45602);
+ await until(()=>viewer.packets.some(p=>p[4]===0x87&&p.subarray(13).toString()==='inner broadcast'));
+ assert(!other.packets.some(p=>[0x82,0x87].includes(p[4])));
  // Route 0x24/A4 through the real frontend gateway and isolated realm to the legacy fork adapter.
  host.received.length=0;const cmd=(op,owner,id,nonce,fields={},payload=Buffer.alloc(0))=>P.encode(host.virt,{op,owner,id,nonce,...fields},payload);
  viewer.send(0x24,cmd(P.OP.OPEN,0,1,123n,{srcPort:50100,dstPort:6500,aux:8192},room.subarray(6,38)));

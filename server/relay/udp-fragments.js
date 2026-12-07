@@ -111,4 +111,6 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
     return { push, clear, sweep, get bytes() { return allocated; } };
 }
 
-module.exports = { create };
+// Negotiated on the room protocol. Original LAN Play IPv4 frames keep their own destination.
+const DELIVERY_KIND = 1 << 21;
+module.exports = { create, DELIVERY_KIND };

@@ -1060,7 +1060,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
     }
 
     // Un emulador envía un paquete del juego: si va a una consola de su sala (o a todos), sale por la sala.
-    function gameData(src13, dst13, sport, dport, data, ipId) {
+    function gameData(src13, dst13, sport, dport, data, ipId, deliveryBroadcast = false) {
         if (dst13 === gatewayIp) {
             // On iOS a game broadcast may be sent to the selected gateway as a
             // unicast. Only an admitted standard LAN Play member can originate
@@ -1086,8 +1086,9 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                 const wrapped = Fork.unwrap(ipId, data);
                 if (!wrapped || wrapped.data.length > Fork.MAX_PAYLOAD ||
                     (ipId === Fork.GAME_V2 && (wrapped.realSrc !== real ||
-                        (dst13 !== BCAST && dst13 !== 0xffffffff && wrapped.realDst !== dst13) ||
+                        (dst13 !== BCAST && dst13 !== 0xffffffff && wrapped.realDst !== dst13 && wrapped.realDst !== 0xffffffff) ||
                         ((dst13 === BCAST || dst13 === 0xffffffff) && wrapped.realDst !== 0xffffffff)))) continue;
+                deliveryBroadcast ||= ipId === Fork.GAME_V2 && wrapped.realDst === 0xffffffff;
                 body = wrapped.data;
             }
             const directed = directedBroadcast(vs.member, dst13);
@@ -1104,7 +1105,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             traffic.up++; traffic.upBytes += data.length; traffic.upMax = Math.max(traffic.upMax, data.length);
             const ports = Buffer.alloc(4);
             ports.writeUInt16LE(sport, 0); ports.writeUInt16LE(dport, 2);
-            forwardData(vs.member, broadcast ? BCAST : dst13, Buffer.concat([ports, body]));
+            forwardData(vs.member, broadcast ? BCAST : dst13, Buffer.concat([ports, body]), false, false, deliveryBroadcast);
         }
     }
     function onTcp(client, p) {
@@ -1185,8 +1186,16 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             if (toConsole || broadcast || directedBroadcast(lanMember(src), dst) || (!upstream && dst === gatewayIp)) {
                 const whole = relayReassemble(client, payload, fragment);
                 const p = whole && parseIpv4(whole);
-                if (p && p.src === src && p.dst === dst && !p.mf && !p.off)
-                    reassembledGame(p, p.id);
+                if (p && p.src === src && !p.mf && !p.off) {
+                    if (p.dst === dst) reassembledGame(p, p.id);
+                    else if (toConsole && (p.dst === BCAST || p.dst === 0xffffffff) && p.proto === 17 && p.body.length >= 8) {
+                        // A unicast fragment envelope preserves the game's local
+                        // broadcast without exposing it to another room's endpoint.
+                        const length = p.body.readUInt16BE(4), dport = p.body.readUInt16BE(2);
+                        if (length >= 8 && length <= p.body.length && dport !== LDN_PORT && dport !== 11453)
+                            gameData(src, dst, p.body.readUInt16BE(0), dport, p.body.subarray(8, length), p.id, true);
+                    }
+                }
             }
         }
     });

@@ -9,7 +9,7 @@ namespace ams::mitm::lanywhere {
     class FragmentAssembly {
         static constexpr uint64_t StalledMs = 150;
         struct Slot {
-            bool used{};
+            bool used{}, broadcast{};
             uint32_t source{}, id{};
             uint16_t src_port{}, dst_port{}, total{};
             uint64_t started{}, progress{};
@@ -26,7 +26,7 @@ namespace ams::mitm::lanywhere {
         template<class Deliver>
         bool Push(uint32_t source, uint16_t src_port, uint16_t dst_port, uint32_t id,
                   uint16_t total, uint16_t offset, const uint8_t *data, std::size_t size,
-                  uint64_t now_ms, Deliver deliver) {
+                  uint64_t now_ms, Deliver deliver, bool broadcast = false) {
             if (!data || !total || total > MaxUdpPayload || !size || size > FragmentChunk ||
                 offset >= total || size > static_cast<std::size_t>(total - offset)) return false;
             for (auto &s : slots) if (s.used && now_ms - s.started >= 2000) s.used = false;
@@ -70,11 +70,11 @@ namespace ams::mitm::lanywhere {
                     free_replay = nullptr;
                     for (auto &r : replay) if (!r.used) { free_replay = &r; break; }
                 }
-                slot = empty; slot->used = true; slot->source = source; slot->id = id;
+                slot = empty; slot->used = true; slot->broadcast = broadcast; slot->source = source; slot->id = id;
                 slot->src_port = src_port; slot->dst_port = dst_port; slot->total = total;
                 slot->started = now_ms; slot->count = 0; slot->ranges = 0;
                 std::memset(slot->received, 0, sizeof(slot->received));
-            } else if (slot->src_port != src_port || slot->dst_port != dst_port || slot->total != total) {
+            } else if (slot->broadcast != broadcast || slot->src_port != src_port || slot->dst_port != dst_port || slot->total != total) {
                 slot->used = false; return false;
             }
             std::size_t overlap = 0;

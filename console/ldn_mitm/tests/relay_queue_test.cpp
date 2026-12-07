@@ -2,7 +2,94 @@
 #include <cassert>
 #include <vector>
 
+static void testRecipients() {
+    using namespace ams::mitm;
+    lanywhere::BasicRelayQueue<3, 64, false> queue;
+    const uint64_t lobby = udp::ListenerKey(1, 0), quest = udp::ListenerKey(2, 1);
+    const uint64_t specific = udp::ListenerKey(3, 2), reopened = udp::ListenerKey(4, 1);
+    const uint32_t host = 12;
+    const uint16_t sport = 100, port = 200;
+    const uint8_t bytes[]{'o','k'};
+    uint8_t out[2]{};
+    uint32_t ip; uint16_t from;
+    auto take = [&](uint64_t key, bool peek = false) {
+        return queue.Take(port, out, sizeof(out), &ip, &from, peek, 0, 0, key);
+    };
+    auto push = [&](udp::Delivery type) {
+        return queue.Push(host, sport, port, bytes, sizeof(bytes), type);
+    };
+    assert(push(udp::Delivery::Unicast)); // Arrived before the first bind.
+    udp::listeners.Set(lobby, port, 0, 0, false);
+    udp::listeners.Set(quest, port, host, sport, false);
+    assert(!queue.Has(port, 0, 0, lobby));
+    assert(take(quest, true)==2 && take(quest)==2 && queue.Consumed()==1);
+    udp::listeners.Set(specific, port, host, sport, true);
+    assert(push(udp::Delivery::Unicast));
+    assert(take(lobby)==-1 && take(quest)==-1 && take(specific)==2);
+    assert(ip==host && from==sport && out[0]=='o' && out[1]=='k');
+
+    assert(push(udp::Delivery::Broadcast));
+    assert(take(lobby,true)==2 && take(lobby)==2 && take(lobby)==-1);
+    assert(take(specific)==2 && queue.Consumed()==3);
+    // The final pending recipient closes. A new listener using its slot
+    // never acquires that older delivery, even before stale cleanup.
+    udp::listeners.Set(quest,0,0,0,false);
+    udp::listeners.Set(reopened,port,0,0,false);
+    assert(take(reopened)==-1);
+    queue.DiscardSocket(quest);
+    assert(!queue.Has(port));
+    // An unrelated slot has a later generation when the new packet arrives.
+    // The old descriptor may neither read nor retire its replacement's right.
+    const uint64_t future = udp::ListenerKey(30,3);
+    udp::listeners.Set(future,444,0,0,false);
+    assert(push(udp::Delivery::Broadcast));
+    assert(!queue.Has(port,0,0,quest) && take(quest,true)==-1);
+    queue.DiscardSocket(quest);
+    assert(take(reopened)==2 && take(specific)==2 && take(lobby)==2);
+    assert(queue.Consumed()==4);
+
+    assert(push(udp::Delivery::Legacy));
+    assert(take(lobby)==2 && take(specific)==-1 && queue.Consumed()==5);
+    for (int i=0;i<3;++i) assert(push(udp::Delivery::Unicast));
+    assert(!push(udp::Delivery::Unicast) && queue.Dropped()==1);
+    for (int i=0;i<3;++i) assert(take(specific)==2);
+    for (const auto key : {lobby, specific, reopened, future}) udp::listeners.Set(key,0,0,0,false);
+    assert(push(udp::Delivery::Broadcast));
+    assert(take(0)==2); // Standalone transport consumer with no BSD listeners.
+}
+static void testRecipientStorageBudget() {
+    using namespace ams::mitm;
+    lanywhere::BasicRelayQueue<2, 512, false> queue;
+    const uint32_t host = 12;
+    const uint16_t source = 100, port = 200;
+    const uint8_t bytes[]{'o','k'};
+    uint8_t out[2]{};
+    uint32_t ip;
+    uint16_t sport;
+    // An early packet is resolved after all listeners bind, including slot 63.
+    assert(queue.Push(host, source, port, bytes, 2, udp::Delivery::Broadcast));
+    for (size_t i = 0; i < udp::ListenerSlots; ++i)
+        udp::listeners.Set(udp::ListenerKey(i + 1, i), port, 0, 0, false);
+    assert(queue.NextSize(port, 0, 0, udp::ListenerKey(1, 0)) == 2);
+    // The full snapshot needs 504 extra bytes. Payload + metadata stay
+    // under the same hard storage cap, even while no reader has consumed.
+    assert(!queue.Push(host, source, port, nullptr, 0, udp::Delivery::Broadcast));
+    assert(queue.Dropped() == 1);
+    for (size_t i = 0; i < udp::ListenerSlots; ++i) {
+        const auto key = udp::ListenerKey(i + 1, i);
+        assert(queue.Take(port, out, sizeof(out), &ip, &sport, false, 0, 0, key) == 2);
+        assert(out[0] == 'o' && out[1] == 'k');
+        assert(!queue.Has(port, 0, 0, key));
+        udp::listeners.Set(key, 0, 0, 0, false);
+    }
+    assert(queue.Consumed() == 1);
+    assert(queue.Push(host, source, port, nullptr, 0, udp::Delivery::Legacy));
+    assert(queue.Take(port, out, sizeof(out), &ip, &sport, false) == 0);
+}
+
 int main() {
+    testRecipients();
+    testRecipientStorageBudget();
     using ams::mitm::lanywhere::RelayQueue;
     RelayQueue q;
     const uint8_t data[] = {1,2,3,4};

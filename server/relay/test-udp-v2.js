@@ -23,11 +23,11 @@ class Peer extends ConsolePeer {
         await new Promise((resolve, reject) => this.udp.send(Buffer.concat([head, body]), this.proxy.address().port,
             '127.0.0.1', error => error ? reject(error) : resolve()));
     }
-    async registerV2() {
-        const features = Buffer.alloc(4); features.writeUInt32LE(12);
+    async registerV2(bits = 12) {
+        const features = Buffer.alloc(4); features.writeUInt32LE(bits);
         await this.sendUdp(4, features);
         const packet = await this.receive(this.datagrams, bytes => bytes[4] === 0x84, 'V2 registration');
-        assert.equal(packet.length, 9); assert.equal(packet.readUInt32LE(5), 12);
+        assert.equal(packet.length, 9); assert.equal(packet.readUInt32LE(5), bits);
     }
     async fragment(destination, id, total, offset, chunk, sourcePort = 1234, destinationPort = 2345) {
         const header = Buffer.alloc(16); header.writeUInt32LE(destination); header.writeUInt16LE(sourcePort, 4);
@@ -235,4 +235,56 @@ for (const count of [2, 4]) test(`room-scoped LDN broadcast aliases with ${count
     for (const p of [outside, ...peers]) {
         assert(!line.includes(p.name) && !line.includes(p.code) && !line.includes(String(p.ip)));
     }
+});
+
+
+test('unicast and broadcast delivery kinds are negotiated separately by each recipient', async t => {
+    const open = await launch(t);
+    const host = await open('Host'), tagged = await open('Tagged');
+    const old = await open('Earlier'), outsider = await open('Other');
+    const kind = 1 << 21;
+    host.send(11);
+    assert.equal((await host.frame(0x89)).readUInt32LE() & kind, kind);
+    await host.create(0n);
+    for (const guest of [tagged, old]) await guest.join(host.code, {game: 0n});
+    await outsider.create(0n);
+    await host.registerV2();
+    await tagged.registerV2(12 | kind);
+    await old.registerV2();
+    await outsider.registerV2(12 | kind);
+
+    const small = 'same message';
+    async function receiveSmall(peer, type) {
+        const data = await peer.receive(peer.datagrams, b => b[4] === type, 'small UDP type ' + type);
+        assert.equal(data.readUInt32LE(5), host.ip);
+        assert.equal(data.subarray(13).toString(), small);
+    }
+    for (const destination of [tagged.ip, host.ip | 255, 0x0a0dffff, 0xffffffff]) {
+        await host.sendGameData(destination, small);
+        if (destination === tagged.ip) await receiveSmall(tagged, 0x82);
+        else await Promise.all([receiveSmall(tagged, 0x87), receiveSmall(old, 0x82)]);
+    }
+    const data = Buffer.alloc(1472);
+    for (let i = 0; i < data.length; i++) data[i] = i % 239;
+    async function receiveFragments(peer, type) {
+        const chunks = [];
+        for (let i = 0; i < 2; i++) {
+            const packet = await peer.receive(peer.datagrams, b => b[4] === type, 'fragment UDP type ' + type);
+            assert.equal(packet.readUInt32LE(5), host.ip);
+            assert.equal(packet.readUInt16LE(17), data.length);
+            chunks.push(packet);
+        }
+        chunks.sort((a,b) => a.readUInt16LE(19) - b.readUInt16LE(19));
+        assert.equal(chunks[0].readUInt32LE(13), chunks[1].readUInt32LE(13));
+        assert.deepEqual(chunks.map(c => c.readUInt16LE(19)), [0,1100]);
+        assert.deepEqual(Buffer.concat(chunks.map(c => c.subarray(21))), data);
+    }
+    await host.sendPayload(tagged.ip, 101, data, true);
+    await receiveFragments(tagged, 0x85);
+    await host.sendPayload(host.ip | 255, 102, data, true);
+    await Promise.all([receiveFragments(tagged, 0x88), receiveFragments(old, 0x85)]);
+    await tagged.registerV2(12);
+    await host.sendGameData(0xffffffff, small);
+    await Promise.all([receiveSmall(tagged, 0x82), receiveSmall(old, 0x82)]);
+    for (const peer of [host, tagged, old, outsider]) assert.equal(peer.datagrams.length, 0);
 });

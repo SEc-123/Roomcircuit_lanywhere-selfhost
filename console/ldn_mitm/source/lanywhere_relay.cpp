@@ -22,6 +22,7 @@
 #include "transport_recovery.hpp"
 #include "udp_send_policy.hpp"
 #include "relay_queue.hpp"
+#include "room_control_frame.hpp"
 #include "ldn_types.hpp"
 #include "device_nickname.hpp"
 #include "../../../common/relay_profile.h"
@@ -63,6 +64,7 @@ namespace ams::mitm::lanywhere {
         constexpr int ConnectTimeoutMs = 5000;
         constexpr int MatchIoTimeoutMs = 900;
         constexpr u8 Features = 1;
+        constexpr u32 CapabilityDelivery = 1u << 21;
         constexpr u32 CapabilityMatch = 1, CapabilityPages = 2, CapabilityFragment = 4, CapabilityHeartbeat = 8, CapabilityFilteredFind = 16, CapabilityProvider = 32, CapabilityMetadata = 64;
         constexpr size_t NetworkInfoSize = 0x480;
         constexpr size_t MatchTicketSize = 16, MatchFilterSize = 96;
@@ -85,7 +87,8 @@ namespace ams::mitm::lanywhere {
                     T_Reservation = 0x88, T_CapsReply = 0x89, T_Page = 0x8a };
         enum : u8 { U_Register = 0x01, U_Data = 0x02, U_KeepAlive = 0x03, U_RegisterV2 = 0x04,
                     U_DataFragment = 0x05, U_Heartbeat = 0x06, U_Registered = 0x81, U_DataIn = 0x82,
-                    U_RegisteredV2 = 0x84, U_DataFragmentIn = 0x85, U_HeartbeatAck = 0x86 };
+                    U_RegisteredV2 = 0x84, U_DataFragmentIn = 0x85, U_HeartbeatAck = 0x86,
+                    U_BroadcastIn = 0x87, U_BroadcastFragmentIn = 0x88 };
 
         struct Control { u8 from; LdnMsg msg; u16 size; u8 data[MaxControl]; };
         constexpr size_t ControlQueueSize = 16;
@@ -738,16 +741,16 @@ namespace ams::mitm::lanywhere {
             dst.nick[NickLength - 1] = '\0';
         }
 
-        void EnqueueDatagram(u32 src_ip, u16 src_port, u16 dst_port, const u8 *data, size_t size) {
+        void EnqueueDatagram(u32 src_ip, u16 src_port, u16 dst_port, const u8 *data, size_t size, udp::Delivery delivery) {
             if (size > MaxUdpPayload) return;
             std::scoped_lock lk(g_queue_lock);
-            if (g_queue.Push(src_ip, src_port, dst_port, data, size))
+            if (g_queue.Push(src_ip, src_port, dst_port, data, size, delivery))
                 g_last_delivery_ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
         }
 
-        void Enqueue(const u8 *msg, size_t size) {
+        void Enqueue(const u8 *msg, size_t size, udp::Delivery delivery) {
             if (size < 13 || size - 13 > MaxPayload) return;
-            EnqueueDatagram(le32(msg + 5), le16(msg + 9), le16(msg + 11), msg + 13, size - 13);
+            EnqueueDatagram(le32(msg + 5), le16(msg + 9), le16(msg + 11), msg + 13, size - 13, delivery);
         }
 
         void HandleFrame(u8 type, const u8 *body, size_t size, u64 read_epoch) {
@@ -1005,7 +1008,7 @@ namespace ams::mitm::lanywhere {
             const u32 token = le32(s->reply + 11);
             s->udp = ::socket(AF_INET, SOCK_DGRAM, 0);
             bool registered = false;
-            const u32 requested = capabilities & (CapabilityFragment | CapabilityHeartbeat);
+            const u32 requested = capabilities & (CapabilityFragment | CapabilityHeartbeat | CapabilityDelivery);
             u8 feature_bytes[4]; put32(feature_bytes, requested);
             for (int i = 0; i < 20 && s->udp >= 0 && !registered; i++) {
                 available = RemainingIoMs(150, deadline_ms);
@@ -1244,6 +1247,8 @@ namespace ams::mitm::lanywhere {
 
         void Worker(void *) {
             u8 buf[9 + 8 + MaxPayload + 64];
+            RoomControlFrame<sizeof(buf)> control_frame;
+            u64 control_epoch = 0;
             HeartbeatTracker heartbeat;
             TcpLiveness control;
             u64 registration_deadline = 0;
@@ -1271,6 +1276,11 @@ namespace ams::mitm::lanywhere {
                     read_epoch=g_stream_epoch.load();
                     p[0]={g_tcp,POLLIN,0};p[1]={g_udp,POLLIN,0};
                 }
+                if (read_epoch != control_epoch) {
+                    control_frame.Reset();
+                    control_epoch = read_epoch;
+                }
+                wait_ms = control_frame.PollTimeout(wait_ms, os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
                 const int rc = ::poll(p, 2, wait_ms);
                 if (rc < 0) {
                     if (errno == EINTR) continue;
@@ -1279,19 +1289,24 @@ namespace ams::mitm::lanywhere {
                     if ((p[0].revents | p[1].revents) & (POLLHUP | POLLERR | POLLNVAL)) lost = true;
                     if (p[1].revents & POLLIN) {
                         const ssize_t n = UdpReceiveFrom(g_udp, g_server, buf, sizeof(buf));
-                        if (n >= 13 && le32(buf) == UdpMagic && buf[4] == U_DataIn) {
-                            Enqueue(buf, n);
+                        const bool tagged = (g_udp_features & CapabilityDelivery) != 0;
+                        const bool broadcast = tagged && n >= 5 && (buf[4] == U_BroadcastIn || buf[4] == U_BroadcastFragmentIn);
+                        const auto delivery = !tagged ? udp::Delivery::Legacy :
+                            (broadcast ? udp::Delivery::Broadcast : udp::Delivery::Unicast);
+                        if (n >= 13 && le32(buf) == UdpMagic && (buf[4] == U_DataIn || (tagged && buf[4] == U_BroadcastIn))) {
+                            Enqueue(buf, n, delivery);
                             std::scoped_lock lk(g_lock);
                             g_received++;
-                        } else if (n > 21 && le32(buf) == UdpMagic && buf[4] == U_DataFragmentIn &&
+                        } else if (n > 21 && le32(buf) == UdpMagic &&
+                                   (buf[4] == U_DataFragmentIn || (tagged && buf[4] == U_BroadcastFragmentIn)) &&
                                    (g_udp_features & CapabilityFragment)) {
                             const u64 now = static_cast<u64>(os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
                             g_fragments.Push(le32(buf + 5), le16(buf + 9), le16(buf + 11), le32(buf + 13),
                                 le16(buf + 17), le16(buf + 19), buf + 21, static_cast<size_t>(n - 21), now,
-                                [](const u8 *data, size_t size, u32 source, u16 src, u16 dst) {
-                                    EnqueueDatagram(source, src, dst, data, size);
+                                [delivery](const u8 *data, size_t size, u32 source, u16 src, u16 dst) {
+                                    EnqueueDatagram(source, src, dst, data, size, delivery);
                                     std::scoped_lock lk(g_lock); g_received++;
-                                });
+                                }, broadcast);
                         } else if (registration_deadline && n == 9 && le32(buf) == UdpMagic &&
                                    buf[4] == U_RegisteredV2 && le32(buf + 5) == g_udp_features) {
                             std::scoped_lock lock(g_lock);
@@ -1312,18 +1327,22 @@ namespace ams::mitm::lanywhere {
                         }
                     }
                     if (!lost && (p[0].revents & POLLIN)) {
-                        u8 type;
-                        const ssize_t n = ReadFrame(p[0].fd, std::addressof(type), buf, sizeof(buf), 2000);
-                        if (n < 0) {
+                        const u64 now = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+                        const auto result = control_frame.Read(now, [&](u8 *out, size_t size) {
+                            return ::recv(p[0].fd, out, size, MSG_DONTWAIT);
+                        });
+                        if (result == decltype(control_frame)::Status::Failed) {
                             lost = true;
-                        } else {
-                            if (type == T_Pong && n == 0 && g_stream_epoch.load() == read_epoch && g_stream_ready.load())
+                        } else if (result == decltype(control_frame)::Status::Complete) {
+                            if (control_frame.Type() == T_Pong && !control_frame.BodySize() &&
+                                g_stream_epoch.load() == read_epoch && g_stream_ready.load())
                                 control.Acknowledge();
-                            HandleFrame(type, buf, n, read_epoch);
+                            HandleFrame(control_frame.Type(), control_frame.Body(), control_frame.BodySize(), read_epoch);
                         }
                     }
                 }
                 const u64 now_ms = static_cast<u64>(os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
+                if (control_frame.Expired(now_ms)) { lost = true; Log("TCP control frame timed out"); }
                 if (control.Expired(now_ms)) { lost = true; Log("TCP heartbeat reply timed out"); }
                 if (lost) {
                     registration_deadline = 0;
@@ -2945,12 +2964,21 @@ namespace ams::mitm::lanywhere {
         return -1;
     }
 
-    ssize_t ReceiveData(u16 port, void *buffer, size_t size, u32 *src_ip, u16 *src_port, bool peek, u32 peer_ip, u16 peer_port) {
-        if (g_direct_session.load()) return lanplay::ReceiveData(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
+    ssize_t ReceiveData(u16 port, void *buffer, size_t size, u32 *src_ip, u16 *src_port, bool peek, u32 peer_ip, u16 peer_port, u64 identity) {
+        if (g_direct_session.load()) return lanplay::ReceiveData(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port, identity);
         std::scoped_lock lk(g_queue_lock);
-        const auto n = g_queue.Take(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
+        const auto n = g_queue.Take(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port, identity);
         if (n >= 0 && !peek) g_last_game_read_ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
         return n;
+    }
+
+    void DiscardSocket(u64 identity) {
+        if (g_direct_session.load()) {
+            lanplay::DiscardSocket(identity);
+            return;
+        }
+        std::scoped_lock lock(g_queue_lock);
+        g_queue.DiscardSocket(identity);
     }
 
     void DiscardPort(u16 port, u64 through) {
@@ -2962,16 +2990,16 @@ namespace ams::mitm::lanywhere {
         g_queue.DiscardPort(port, through);
     }
 
-    long NextDataSize(u16 port, u32 peer_ip, u16 peer_port) {
-        if (g_direct_session.load()) return lanplay::NextDataSize(port, peer_ip, peer_port);
+    long NextDataSize(u16 port, u32 peer_ip, u16 peer_port, u64 identity) {
+        if (g_direct_session.load()) return lanplay::NextDataSize(port, peer_ip, peer_port, identity);
         std::scoped_lock lock(g_queue_lock);
-        return g_queue.NextSize(port, peer_ip, peer_port);
+        return g_queue.NextSize(port, peer_ip, peer_port, identity);
     }
 
-    bool HasData(u16 port, u32 peer_ip, u16 peer_port) {
-        if (g_direct_session.load()) return lanplay::HasData(port, peer_ip, peer_port);
+    bool HasData(u16 port, u32 peer_ip, u16 peer_port, u64 identity) {
+        if (g_direct_session.load()) return lanplay::HasData(port, peer_ip, peer_port, identity);
         std::scoped_lock lk(g_queue_lock);
-        return g_queue.Has(port, peer_ip, peer_port);
+        return g_queue.Has(port, peer_ip, peer_port, identity);
     }
 
     namespace {

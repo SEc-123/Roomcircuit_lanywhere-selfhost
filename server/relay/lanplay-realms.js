@@ -2,6 +2,7 @@
 const { fork } = require('node:child_process');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const catalog = require('./lanplay-providers');
+const { DELIVERY_KIND } = require('./udp-fragments');
 
 // Each external LAN owns its own member/IP maps and LDN TCP state. Dormant
 // realms live longer than the gateway's 55-second resume-token window.
@@ -113,7 +114,7 @@ function create({ count = () => {}, paused = () => false, log = () => {}, onEven
     const timer = setInterval(() => { if (paused()) for (const r of realms.values()) stop(r); }, 250).unref();
     return {
         providers: providers.map(p => ({ id: p.id, maxConnections: 8, acquire: ({ discoveryOnly = false } = {}) => acquire(p, discoveryOnly),
-            connectTimeoutMs: startupMs + 2000, localTransport: true, lanplay: true, udpCaps: 12, capabilities: 78 | 128 | 256 })),
+            connectTimeoutMs: startupMs + 2000, localTransport: true, lanplay: true, udpCaps: 12 | DELIVERY_KIND, capabilities: 78 | 128 | 256 | DELIVERY_KIND })),
         snapshot: () => [...realms].map(([id, r]) => ({ id, pid: r.child.pid, refs: r.refs, stopping: r.stopping, ready: !!r.endpoint })),
         shutdown: () => { stopping = true; clearInterval(timer); return Promise.all([...realms.values()].map(r => stop(r))); },
     };

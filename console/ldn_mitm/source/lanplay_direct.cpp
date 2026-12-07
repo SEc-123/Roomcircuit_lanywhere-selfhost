@@ -1,6 +1,6 @@
 /* Direct client for the documented LAN Play wire protocol. GPL-2.0-only. */
 #include "lanplay_direct.hpp"
-#include "udp_inbox.hpp"
+#include "relay_queue.hpp"
 #if defined(__SWITCH__)
 #include "storage_migration.hpp"
 #include "../../../common/roomcircuit_paths.h"
@@ -123,7 +123,7 @@ struct FragmentPacket {
     uint16_t size = 0;
     uint8_t data[1201]{};
 };
-using udp::Datagram;
+
 struct Peer {
     uint32_t address = 0, real = 0;
     bool fork = false, admitted = false;
@@ -181,6 +181,7 @@ struct Impl {
     uint32_t node = 0, self = 0, sent = 0, received = 0, next_id = 1;
     uint64_t epoch = 0, game = 0, last_ping = 0, last_pong = 0, last_beacon = 0;
     uint16_t relay_fragment_id = 0, wire_id = 0, sequence = 0;
+    uint32_t wire_route = 0;
     uint8_t own_member = 0, host_flavor = NodeFlavorNone;
     uint8_t pending_join[NodeBytes + 6]{};
     uint64_t join_retry_at = 0;
@@ -206,8 +207,7 @@ struct Impl {
     std::array<ForkMapping, 64> fork_mappings{};
     std::array<Control, 24> controls{};
     size_t control_head = 0, control_count = 0;
-    std::array<Datagram, 24> packets{};
-    size_t packet_head = 0, packet_count = 0, packet_bytes = 0;
+    lanywhere::BasicRelayQueue<24, 128 * 1024, false> packets;
     std::array<Assembly, 8> assemblies{};
     std::array<FragmentPacket, 128> outgoing_fragments{};
     size_t fragment_head = 0, fragment_count = 0;
@@ -283,7 +283,7 @@ struct Impl {
             data[11] = data[12] = 0;
             PutBe16(data + 11, Fold(Sum(data + 1, (data[1] & 15) * 4)));
         }
-        return self->SendIp(data + 1, packet->tot_len) ? ERR_OK : ERR_IF;
+        return self->SendIp(data + 1, packet->tot_len, self->wire_route) ? ERR_OK : ERR_IF;
     }
     bool SendRaw(const void *data, size_t size) {
         if (socket < 0)
@@ -295,10 +295,10 @@ struct Impl {
         const ssize_t count = ::sendto(socket, data, size, 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
         return count == static_cast<ssize_t>(size);
     }
-    bool SendIp(const uint8_t *packet, size_t size) {
+    bool SendIp(const uint8_t *packet, size_t size, uint32_t route = 0) {
         if (size < 20 || size > 65535)
             return false;
-        if (size <= 1200) {
+        if (size <= 1200 && !route) {
             if (packet[9] == IP_PROTO_UDP && (Be16(packet + 6) & 0x3fff)) {
                 if (fragment_count == outgoing_fragments.size())
                     return false;
@@ -323,6 +323,9 @@ struct Impl {
             uint8_t data[17 + part_bytes]{};
             data[0] = 3;
             std::memcpy(data + 1, packet + 12, 8);
+            // Existing LAN Play fragment envelopes route to one room member.
+            // Their reconstructed IP packet retains the game's broadcast address.
+            if (route) PutBe32(data + 5, route);
             PutBe16(data + 9, id);
             data[11] = part;
             data[12] = count;
@@ -330,8 +333,14 @@ struct Impl {
             PutBe16(data + 13, bytes);
             PutBe16(data + 15, part_bytes);
             std::memcpy(data + 17, packet + part * part_bytes, bytes);
-            if (!SendRaw(data, 17 + bytes))
+            if (route && packet[9] == IP_PROTO_UDP && (Be16(packet + 6) & 0x3fff)) {
+                if (fragment_count == outgoing_fragments.size()) return false;
+                auto &queued = outgoing_fragments[(fragment_head + fragment_count++) % outgoing_fragments.size()];
+                queued.size = 17 + bytes;
+                std::memcpy(queued.data, data, queued.size);
+            } else if (!SendRaw(data, 17 + bytes)) {
                 return false;
+            }
         }
         return true;
     }
@@ -351,13 +360,13 @@ struct Impl {
         }
     }
     bool Udp(uint32_t destination, uint16_t source_port, uint16_t destination_port, const void *data,
-             size_t size, uint16_t marker = 0) {
+             size_t size, uint16_t marker = 0, uint32_t route = 0) {
         if (size > GameBytes || (size && !data))
             return false;
         if (!marker && size + 28 > interface.mtu) {
             const size_t payload = (interface.mtu - 20) & ~size_t(7);
             const size_t fragments = (size + 8 + payload - 1) / payload;
-            if (fragments > outgoing_fragments.size() - fragment_count)
+            if (fragments * (route ? 2u : 1u) > outgoing_fragments.size() - fragment_count)
                 return false;
         }
         pbuf *packet = pbuf_alloc(PBUF_IP, static_cast<u16_t>(size + 8), PBUF_RAM);
@@ -377,8 +386,10 @@ struct Impl {
         if (marker)
             interface.mtu = 65535;
         wire_id = marker;
+        wire_route = route;
         const err_t result = ip4_output_if(packet, &source, &target, 64, 0, IP_PROTO_UDP, &interface);
         wire_id = 0;
+        wire_route = 0;
         interface.mtu = mtu;
         pbuf_free(packet);
         return result == ERR_OK;
@@ -423,17 +434,9 @@ struct Impl {
         if (size)
             std::memcpy(entry.bytes, data, size);
     }
-    void Data(uint32_t source, uint16_t sport, uint16_t dport, const void *data, size_t size) {
-        if (packet_count == packets.size() || size > GameBytes || packet_bytes + size > 128 * 1024)
-            return;
-        auto *copy = static_cast<uint8_t *>(std::malloc(size ? size : 1));
-        if (!copy)
-            return;
-        if (size)
-            std::memcpy(copy, data, size);
-        packets[(packet_head + packet_count++) % packets.size()] = {source, sport, dport, size, copy, udp::arrival_generation.load(std::memory_order_relaxed)};
-        packet_bytes += size;
-        received++;
+    void Data(uint32_t source, uint16_t sport, uint16_t dport, const void *data, size_t size, bool broadcast) {
+        const auto delivery = broadcast ? udp::Delivery::Broadcast : udp::Delivery::Unicast;
+        if (packets.Push(source, sport, dport, static_cast<const uint8_t *>(data), size, delivery)) ++received;
     }
     static u8_t UdpInput(void *context, raw_pcb *, pbuf *packet, const ip_addr_t *) {
         auto *self = static_cast<Impl *>(context);
@@ -725,11 +728,13 @@ struct Impl {
             return;
         auto &peer = peers[member];
         peer.last = monotonic_ms();
+        bool broadcast = destination == Broadcast || destination == UINT32_MAX;
         if (peer.fork) {
             if (marker == ForkGame) {
                 if (size < 8 || Be32(data) != peer.real ||
                     (Be32(data + 4) != self && Be32(data + 4) != UINT32_MAX))
                     return;
+                broadcast = broadcast || Be32(data + 4) == UINT32_MAX;
                 data += 8;
                 size -= 8;
             } else if (marker != 0x474d)
@@ -741,7 +746,7 @@ struct Impl {
                 return;
             }
         }
-        Data(source, sport, dport, data, size);
+        Data(source, sport, dport, data, size, broadcast);
     }
     Flow *AllocateFlow(uint32_t peer, bool ldn, bool origin) {
         for (auto &flow : flows)
@@ -1077,13 +1082,13 @@ struct Impl {
         Flush(flow);
         return true;
     }
-    bool ForkData(uint32_t peer, uint16_t sport, uint16_t dport, const void *data, size_t size) {
+    bool ForkData(uint32_t peer, uint16_t sport, uint16_t dport, const void *data, size_t size, bool broadcast = false) {
         const int member = PeerFor(peer);
         if (member < 0 || size > 1472)
             return false;
         uint8_t bytes[1480];
         PutBe32(bytes, self);
-        PutBe32(bytes + 4, peers[member].real);
+        PutBe32(bytes + 4, broadcast ? UINT32_MAX : peers[member].real);
         if (size)
             std::memcpy(bytes + 8, data, size);
         return Udp(peer, sport, dport, bytes, size + 8, ForkGame);
@@ -1346,16 +1351,13 @@ struct Impl {
                 tcp_close(listener.pcb);
                 listener = {};
             }
-        for (auto &packet : packets) {
-            std::free(packet.data);
-            packet = {};
-        }
+        packets.Clear();
         peers = {};
         assemblies = {};
         fragment_head = fragment_count = 0;
         active = hosting = joined = published = false;
         collision = false;
-        packet_count = packet_head = packet_bytes = control_head = control_count = event_head = event_count =
+        control_head = control_count = event_head = event_count =
             0;
         std::memset(network_info, 0, sizeof(network_info));
         game = 0;
@@ -2046,8 +2048,10 @@ bool SendData(uint32_t destination, uint16_t sport, uint16_t dport, const void *
         if (!peer.address || peer.address == impl->self || !peer.admitted ||
             (destination != Broadcast && destination != UINT32_MAX && destination != peer.address))
             continue;
-        const bool ok = peer.fork ? impl->ForkData(peer.address, sport, dport, data, size)
-                                  : impl->Udp(peer.address, sport, dport, data, size);
+        const bool broadcast = destination == Broadcast || destination == UINT32_MAX;
+        const bool ok = peer.fork ? impl->ForkData(peer.address, sport, dport, data, size, broadcast)
+                                  : impl->Udp(broadcast ? Broadcast : peer.address, sport, dport, data, size,
+                                              0, broadcast ? peer.address : 0);
         if (!ok)
             return false;
         sent = true;
@@ -2056,55 +2060,35 @@ bool SendData(uint32_t destination, uint16_t sport, uint16_t dport, const void *
         impl->sent++;
     return sent;
 }
-ssize_t ReceiveData(uint16_t port, void *out, size_t capacity, uint32_t *source, uint16_t *sport, bool peek, uint32_t peer_ip, uint16_t peer_port) {
+ssize_t ReceiveData(uint16_t port, void *out, size_t capacity, uint32_t *source, uint16_t *sport,
+                    bool peek, uint32_t peer_ip, uint16_t peer_port, uint64_t identity) {
     auto *impl = Peek();
-    if (!impl)
-        return -1;
+    if (!impl) return -1;
     std::scoped_lock lock(impl->mutex);
-    for (size_t i = 0; i < impl->packet_count; i++) {
-        const size_t at = (impl->packet_head + i) % impl->packets.size();
-        auto &entry = impl->packets[at];
-        if (entry.destination_port != port || (peer_ip && (entry.source != peer_ip || entry.source_port != peer_port)))
-            continue;
-        const size_t size = std::min(capacity, entry.size);
-        if (size)
-            std::memcpy(out, entry.data, size);
-        *source = entry.source;
-        *sport = entry.source_port;
-        if (!peek) {
-            impl->packet_bytes -= entry.size;
-            std::free(entry.data);
-            for (size_t j = i; j + 1 < impl->packet_count; j++)
-                impl->packets[(impl->packet_head + j) % impl->packets.size()] =
-                    impl->packets[(impl->packet_head + j + 1) % impl->packets.size()];
-            impl->packets[(impl->packet_head + --impl->packet_count) % impl->packets.size()] = {};
-        }
-        return size;
-    }
-    errno = EAGAIN;
-    return -1;
+    const auto n = impl->packets.Take(port, out, capacity, source, sport, peek, peer_ip, peer_port, identity);
+    if (n < 0) errno = EAGAIN;
+    return n;
+}
+void DiscardSocket(uint64_t identity) {
+    auto *impl = Peek();
+    if (!impl) return;
+    std::scoped_lock lock(impl->mutex);
+    impl->packets.DiscardSocket(identity);
 }
 void DiscardPort(uint16_t port, uint64_t through) {
     auto *impl = Peek();
     if (!impl) return;
     std::scoped_lock lock(impl->mutex);
-    udp::DiscardClosedPort(impl->packets.data(), impl->packets.size(), impl->packet_head,
-                           impl->packet_count, impl->packet_bytes, port, through);
+    impl->packets.DiscardPort(port, through);
 }
-long NextDataSize(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
+long NextDataSize(uint16_t port, uint32_t peer_ip, uint16_t peer_port, uint64_t identity) {
     auto *impl = Peek();
-    if (!impl)
-        return -1;
+    if (!impl) return -1;
     std::scoped_lock lock(impl->mutex);
-    for (size_t i = 0; i < impl->packet_count; i++) {
-        const auto &packet = impl->packets[(impl->packet_head + i) % impl->packets.size()];
-        if (packet.destination_port == port && (!peer_ip || (packet.source == peer_ip && packet.source_port == peer_port)))
-            return static_cast<long>(packet.size);
-    }
-    return -1;
+    return impl->packets.NextSize(port, peer_ip, peer_port, identity);
 }
-bool HasData(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
-    return NextDataSize(port, peer_ip, peer_port) >= 0;
+bool HasData(uint16_t port, uint32_t peer_ip, uint16_t peer_port, uint64_t identity) {
+    return NextDataSize(port, peer_ip, peer_port, identity) >= 0;
 }
 bool SendStream(uint64_t epoch, const void *body, size_t size) {
     auto *impl = Peek();
