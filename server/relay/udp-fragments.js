@@ -66,9 +66,14 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
             if (state && state.recent.size + state.pending.size >= maxRecentPerMember) return null;
             let victim;
             if (state && state.pending.size >= perMember) {
-                if (offset !== 0) return null;
                 for (const [oldId, old] of state.pending) {
-                    if (time - old.progress >= STALLED_MS && (!victim || old.progress < victim.progress))
+                    if (time - old.progress < STALLED_MS) {
+                        // A reordered tail may start a new message only when
+                        // every slot has stopped making progress.
+                        if (offset !== 0) return null;
+                        continue;
+                    }
+                    if (!victim || old.progress < victim.progress)
                         victim = { id: oldId, progress: old.progress, total: old.total };
                 }
                 if (!victim) return null;

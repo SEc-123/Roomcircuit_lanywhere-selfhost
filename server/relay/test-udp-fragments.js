@@ -100,6 +100,21 @@ const payload = Buffer.alloc(2205); for (let i = 0; i < payload.length; i++) pay
     assert.equal(r.bytes, 0, 'the retired ID cannot allocate or deliver again');
 }
 {
+    // When every slot is stalled, the next complete datagram may arrive tail first.
+    const r = create({ now: clock });
+    const send = (id, offset) => r.push(owner, id, meta, payload.length, offset, payload.subarray(offset, offset + 1100));
+    send(1, 0); send(2, 0);
+    time += 150;
+    assert.equal(send(3, 2200), null);
+    assert.equal(send(3, 1100), null);
+    assert.deepEqual(send(3, 0), payload);
+    assert.equal(r.bytes, payload.length);
+    for (const off of [0, 1100, 2200]) assert.equal(send(1, off), null);
+    send(2, 1100);
+    assert.deepEqual(send(2, 2200), payload);
+    assert.equal(r.bytes, 0);
+}
+{
     // Check the new memory and replay reservation before sacrificing a slot.
     for (const limits of [{ maxRecentPerMember: 2 }, { maxRecentTotal: 2 }, { maxTotal: 64 }]) {
         const r = create({ now: clock, ...limits });

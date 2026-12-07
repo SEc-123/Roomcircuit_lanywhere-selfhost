@@ -52,7 +52,6 @@ namespace ams::mitm::lanywhere {
                 // stalled ID we retire to admit this packet.
                 if (available <= pending) return false;
                 if (!empty) {
-                    if (offset != 0) return false;
                     Slot *oldest = nullptr, *same = nullptr;
                     bool all_stalled = true;
                     for (auto &s : slots) {
@@ -60,6 +59,9 @@ namespace ams::mitm::lanywhere {
                         if (!oldest || s.progress < oldest->progress) oldest = &s;
                         if (s.source == source && (!same || s.progress < same->progress)) same = &s;
                     }
+                    // Admit a reordered tail under pressure only if the entire
+                    // pool stalled. Never displace a message making progress.
+                    if (offset != 0 && !all_stalled) return false;
                     // Slots are shared by all stations. Prefer our own stale
                     // slot and only cross sources if the whole pool stalled.
                     empty = same ? same : (all_stalled ? oldest : nullptr);

@@ -67,7 +67,7 @@ int main() {
         for (unsigned id : {1u, 2u})
             assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,deliver));
         assert(!assembly.Push(1,2,3,3,1472,0,original.data(),1100,149,deliver));
-        assert(!assembly.Push(1,2,3,3,1472,1100,original.data()+1100,372,150,deliver));
+        assert(!assembly.Push(1,2,3,3,1472,1100,original.data()+1100,372,149,deliver));
         for (unsigned n : {1472u,4096u}) {
             for (unsigned off=0; off<n; off+=1100)
                 assert(assembly.Push(1,2,3,n,n,off,original.data()+off,std::min(1100u,n-off),151,deliver));
@@ -76,6 +76,21 @@ int main() {
         assert(delivered==2);
         assert(!assembly.Push(stalled,2,3,1,1472,1100,original.data()+1100,372,152,deliver));
         assert(!assembly.Push(stalled,2,3,1,1472,0,original.data(),1100,153,deliver));
+    }
+
+    // The first chunk after loss can be a tail. Protect the new message
+    // against an unrelated tail while it is making progress.
+    for (uint32_t stalled : {1u, 7u}) {
+        assembly.Reset(); delivered = 0;
+        for (unsigned id : {1u, 2u})
+            assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,discard));
+        assert(assembly.Push(1,2,3,3,2205,2200,original.data()+2200,5,150,deliver));
+        assert(!assembly.Push(stalled,2,3,4,1472,1100,original.data()+1100,372,151,discard));
+        assert(assembly.Push(1,2,3,3,2205,1100,original.data()+1100,1100,152,deliver));
+        assert(assembly.Push(1,2,3,3,2205,0,original.data(),1100,153,deliver));
+        assert(delivered==1 && actual.size()==2205 && !std::memcmp(original.data(),actual.data(),2205));
+        assert(!assembly.Push(stalled,2,3,1,1472,1100,original.data()+1100,372,154,discard));
+        assert(assembly.Push(stalled,2,3,2,1472,1100,original.data()+1100,372,155,discard));
     }
 
     // Stalling is measured from new progress, not first arrival or duplicates.

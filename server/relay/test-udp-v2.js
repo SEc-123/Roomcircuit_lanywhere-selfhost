@@ -120,7 +120,7 @@ test('a public game keeps forwarding complete datagrams after two missing tails'
     await delay(200);
     for (const [id, size] of [[3, 1472], [4, 4096]]) {
         const data = Buffer.alloc(size, id);
-        await a.sendPayload(b.ip, id, data);
+        await a.sendPayload(b.ip, id, data, id === 3);
         await b.payload(a, data);
     }
     await a.sendPayload(b.ip, 1, Buffer.alloc(1472, 1));
