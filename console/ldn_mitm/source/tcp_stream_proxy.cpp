@@ -208,13 +208,29 @@ struct Proxy::Impl {
         if(wire_credit<PrefixBytes+HeaderBytes+MaxChunk+55)return false;
         *ticket=0;
         for(auto &r:rejections)if(r.used){*size=Encode(wire,PrefixBytes+HeaderBytes+MaxChunk,r.frame);*epoch=r.epoch;r.used=false;wire_credit-=*size+55;return *size!=0;}
+        // The relay rejects an OPEN below this sender's high-water mark.
+        // Keep round-robin scheduling for other frames when slots are reused.
+        uint32_t first_open = UINT32_MAX;
+        for (const auto &stream : streams) {
+            if (stream.used && stream.open_pending && !stream.reset_pending)
+                first_open = std::min(first_open, stream.id);
+        }
         for(size_t iteration=0;iteration<MaxStreams;iteration++){
             const size_t index=(next_stream+iteration)%MaxStreams;auto &s=streams[index];if(!s.used)continue;
             if(s.deadline&&Now()>=s.deadline&&!s.reset_pending)ResetStream(s,s.game_closed?Reason::Closed:Reason::Timeout);
             if(!s.used)continue;
             Frame f;uint8_t payload[MaxChunk];bool have=true,release=false;
             if(s.reset_pending){f=Base(s,Op::Reset);f.aux=static_cast<uint16_t>(s.reason);release=true;}
-            else if(s.open_pending){f=Base(s,Op::Open);f.source_port=s.local_port;f.destination_port=s.peer_port;f.aux=LocalWindow;f.size=32;f.data=s.network_id;s.open_pending=false;}
+            else if (s.open_pending) {
+                if (s.id != first_open) continue;
+                f = Base(s, Op::Open);
+                f.source_port = s.local_port;
+                f.destination_port = s.peer_port;
+                f.aux = LocalWindow;
+                f.size = 32;
+                f.data = s.network_id;
+                s.open_pending = false;
+            }
             else if(s.ack_pending){f=Base(s,Op::OpenOk);f.aux=LocalWindow;s.ack_pending=false;}
             else if(s.window_pending){f=Base(s,Op::Window);f.seq=s.rx_consumed;f.aux=LocalWindow;s.window_pending=false;}
             else if(s.opened&&s.tx.size&&s.peer_consumed+s.peer_window>s.tx_sent){
@@ -394,7 +410,21 @@ bool Proxy::ExpectLocalPeer(uint64_t ticket,uint16_t port){if(!impl||!port)retur
 void Proxy::Cancel(uint64_t ticket,Reason reason){if(!impl)return;std::scoped_lock lock(impl->mutex);if(auto *s=impl->Ticket(ticket))impl->ResetStream(*s,reason);}
 Status Proxy::GetStatus(Owner owner,int fd)const{if(!impl)return {};std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);return o?Status{o->state,o->error,o->legacy}:Status{};}
 int Proxy::TakeSocketError(Owner owner,int fd){if(!impl)return Buffers;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);if(!o)return 0;const int error=o->pending_error;o->pending_error=0;return error;}
-bool Proxy::Addresses(Owner owner,int fd,Endpoint *local,Endpoint *peer)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);if(!o)return false;if(!o->managed&&(peer||!local||!o->listening||!impl->Active(owner)))return false;if(local)*local=o->local;if(peer)*peer=o->peer;return true;}
+bool Proxy::Addresses(Owner owner, int fd, Endpoint *local, Endpoint *peer) const {
+    if (!impl) return false;
+    std::scoped_lock lock(impl->mutex);
+    const auto *socket = impl->Find(owner, fd);
+    if (!socket) return false;
+    if (!socket->managed) {
+        if (peer || !local || !impl->Active(owner)) return false;
+        // Bind substitutes INADDR_ANY in the kernel for the virtual interface.
+        // Expose the requested local endpoint even before listen or connect.
+        if (!socket->listening && (!socket->local.ip || socket->local.ip != impl->session.self_ip)) return false;
+    }
+    if (local) *local = socket->local;
+    if (peer) *peer = socket->peer;
+    return true;
+}
 bool Proxy::PendingAccept(Owner owner,int fd)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);if(!o||!o->listening)return false;for(auto &s:impl->streams)if(s.used&&!s.initiator&&!s.accepted&&!s.reset_pending&&s.listener_object==o->id)return true;return false;}
 bool Proxy::IsVirtualListener(Owner owner,int fd)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);return o&&o->listening&&impl->Active(owner)&&(!o->local.ip||o->local.ip==impl->session.self_ip);}
 bool Proxy::HasLegacyStream()const{if(!impl)return false;std::scoped_lock lock(impl->mutex);for(const auto &s:impl->streams)if(s.used&&s.legacy)return true;return false;}

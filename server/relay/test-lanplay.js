@@ -265,6 +265,12 @@ async function main() {
         host.sendData((0x0a0d0000 | 0xffff) >>> 0, 12345, 12345, 'broadcast de consola');
         const d2b = await until(() => emu.udpIn.find((x) => x.text === 'broadcast de consola'), 3000, 'broadcast en el emulador');
         assert.ok(d2b.src === host13 && d2b.dst === L.BCAST);
+        host.sendData(host13 | 255, 12345, 12345, 'directed to emulator');
+        const routed = await until(() => emu.udpIn.find(x => x.text === 'directed to emulator'), 3000, 'directed broadcast');
+        assert.equal(routed.dst, emu.ip);
+        emu.udp(emu.ip | 255, 12345, 12345, Buffer.from('directed to console'));
+        const fromEmu = await until(() => host.data.shift(), 3000, 'directed reply');
+        assert.equal(fromEmu.subarray(13).toString(), 'directed to console');
         ok('los paquetes del juego van y vuelven (también el broadcast de la consola)');
 
         // Paquetes grandes: Ryujinx parte en fragmentos IP los de más de 1480 bytes; la consola recibe el entero.
@@ -303,7 +309,7 @@ async function main() {
         // ---------- B: grupo de un emulador, una consola se une ----------
         const emu2 = new Emu(0x0a0d0909, 'ryu-dos');
         await emu2.start();
-        const prior = new Emu(0x0a0d0808, 'ryu-previo');
+        const prior = new Emu(0x0a0d09ff, 'ryu-previo');
         await prior.start();
         prior.udp(L.BCAST, 8000, 8000, Buffer.from('anuncio del emulador'));
         await until(() => emu2.udpIn.find((p) => p.src === prior.ip), 2000, 'IP de la estación conocida');
@@ -352,12 +358,18 @@ async function main() {
         assert.strictEqual(emu2.stations.length, 1);
         ok('la consola se une al grupo del emulador (TCP abierto por la pasarela)');
 
+        // An assigned .255 endpoint is a unicast even on the host's /24.
+        finder.sendData(prior.ip, 12345, 12345, 'only prior');
+        const exact = await until(() => prior.udpIn.find(x => x.text === 'only prior'), 3000, 'assigned .255 endpoint');
+        assert.equal(exact.dst, prior.ip);
         finder.sendData(hostRoomIp, 12345, 12345, 'ping desde consola');
         const d3 = await until(() => emu2.udpIn.find((x) => x.text === 'ping desde consola'), 3000, 'datos en el emulador anfitrión');
         assert.strictEqual(d3.src, emu2.stations[0]);
         emu2.udp(d3.src, 12345, 12345, Buffer.from('pong desde emulador'));
         const d4 = await until(() => finder.data.find((m) => m.subarray(13).toString() === 'pong desde emulador'), 3000, 'datos en la consola');
         assert.strictEqual(d4.readUInt32LE(5), hostRoomIp);
+        assert(!emu2.udpIn.some(x => x.text === 'only prior'));
+        assert(!emu.udpIn.some(x => x.text === 'only prior'));
         ok('paquetes del juego entre la consola y el emulador anfitrión');
 
         // ---------- C: entre emuladores, reenvío normal de LAN Play ----------

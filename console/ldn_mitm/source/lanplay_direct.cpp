@@ -2091,17 +2091,20 @@ void DiscardPort(uint16_t port, uint64_t through) {
     udp::DiscardClosedPort(impl->packets.data(), impl->packets.size(), impl->packet_head,
                            impl->packet_count, impl->packet_bytes, port, through);
 }
-bool HasData(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
+long NextDataSize(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
     auto *impl = Peek();
     if (!impl)
-        return false;
+        return -1;
     std::scoped_lock lock(impl->mutex);
     for (size_t i = 0; i < impl->packet_count; i++) {
         const auto &packet = impl->packets[(impl->packet_head + i) % impl->packets.size()];
         if (packet.destination_port == port && (!peer_ip || (packet.source == peer_ip && packet.source_port == peer_port)))
-            return true;
+            return static_cast<long>(packet.size);
     }
-    return false;
+    return -1;
+}
+bool HasData(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
+    return NextDataSize(port, peer_ip, peer_port) >= 0;
 }
 bool SendStream(uint64_t epoch, const void *body, size_t size) {
     auto *impl = Peek();

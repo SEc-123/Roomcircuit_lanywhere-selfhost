@@ -3,8 +3,9 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const { spawn } = require('node:child_process'), { once } = require('node:events');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path'), dgram = require('node:dgram');
 const { setTimeout: delay } = require('node:timers/promises');
-const { ConsolePeer, networkInfo, until } = require('./test-public-e2e');
+const { ConsolePeer, networkInfo, u64, until } = require('./test-public-e2e');
 const { create: reassembler } = require('./udp-fragments');
+const stream = require('./tcp-stream-protocol');
 
 class Peer extends ConsolePeer {
     async open() {
@@ -71,7 +72,9 @@ async function launch(t) {
     t.after(async () => { for (const p of peers) p.close(); if (child.exitCode === null) { const exited = once(child,'exit'); child.kill(); await exited; }
         await fs.rm(state,{recursive:true,force:true}); });
     const port = await until(() => { if (child.exitCode !== null) throw Error(output); return Number(/datos UDP en (\d+)/.exec(output)?.[1]); }, 'V2 relay');
-    return async name => { const p = new Peer(name, port); peers.push(p); await p.open(); return p; };
+    const open = async name => { const p = new Peer(name, port); peers.push(p); await p.open(); return p; };
+    open.output = () => output;
+    return open;
 }
 
 test('negotiated datagrams survive an MTU1500 proxy in both directions up to 65507 bytes, with nonce ACKs', async t => {
@@ -135,4 +138,101 @@ test('mixed rooms deliver small legacy datagrams and report unsupported large le
     const small=Buffer.alloc(1000,0x32); await modern.sendPayload(legacy.ip,1,small); await legacy.payload(modern,small);
     await modern.sendPayload(legacy.ip,2,Buffer.alloc(3000,0x44));
     assert.equal((await modern.frame(0x85))[0],10); await delay(60); assert.equal(legacy.datagrams.length,0);
+});
+
+
+for (const count of [2, 4]) test(`room-scoped LDN broadcast aliases with ${count} players and a separate lobby`, async t => {
+    const open = await launch(t), game = 0x0100559011740000n;
+    const host = await open('Host'), outside = await open('Other');
+    const peers = [host], features = Buffer.from([1 | stream.MEMBER_FEATURE]);
+    host.send(1, u64(game), host.nickname(), features);
+    assert.equal(await host.room(game), 1);
+    await host.publish(networkInfo(peers, 4, game));
+    await outside.create(game);
+    await outside.publish(networkInfo([outside], 4, game));
+    await outside.registerV2();
+    await host.registerV2();
+    for (let i = 1; i < count; i++) {
+        const guest = await open('Guest' + i);
+        guest.send(2, Buffer.from(host.code), guest.nickname(), u64(game), features);
+        assert.equal(await guest.room(game), i + 1);
+        await guest.registerV2();
+        guest.relay(0, 3, networkInfo([guest], 4, game).subarray(0x68, 0xa8));
+        await host.ldn(guest, 3);
+        peers.push(guest);
+        const info = networkInfo(peers, 4, game);
+        await host.publish(info);
+        for (const station of peers.slice(1)) {
+            host.relay(station.index, 4, info);
+            assert.equal((await station.ldn(host, 4))[0x67], peers.length);
+        }
+    }
+    // The host closes the lobby to new joiners while loading a quest.
+    const locked = networkInfo(peers, 4, game);
+    locked[0x62] = 1;
+    await host.publish(locked);
+    for (const station of peers.slice(1)) {
+        host.relay(station.index, 4, locked);
+        assert.equal((await station.ldn(host, 4))[0x62], 1);
+    }
+    for (const sender of peers) {
+        const receivers = peers.filter(p => p !== sender);
+        const wrongSubnet = [1,2,3].map(x => 0x0a0d00ff + (x << 8))
+            .find(ip => ip !== (sender.ip | 255) && ip !== (host.ip | 255));
+        await sender.sendGameData(wrongSubnet, 'unrelated');
+        await sender.sendGameData(outside.ip, 'outside');
+        await sender.sendGameData(receivers[0].ip, 'unicast');
+        await receivers[0].gameData(sender, 'unicast');
+        for (const dst of [sender.ip | 255, host.ip | 255, 0x0a0dffff, 0xffffffff]) {
+            await sender.sendGameData(dst, 'broadcast');
+            await Promise.all(receivers.map(peer => peer.gameData(sender, 'broadcast')));
+        }
+        const large = Buffer.alloc(1472, 0x31);
+        await sender.sendPayload(host.ip | 255, 1, large, true);
+        await Promise.all(receivers.map(peer => peer.payload(sender, large)));
+    }
+    assert.equal(outside.datagrams.length, 0);
+    for (const peer of peers) assert.equal(peer.datagrams.length, 0);
+    const guest = peers.at(-1);
+    // Neither heartbeat nor rejected TCP streams count as delivered game data.
+    await host.sendUdp(6, Buffer.alloc(4, 2));
+    await host.receive(host.datagrams, packet => packet[4] === 0x86, 'heartbeat');
+    const fields = { op: stream.OP.OPEN, owner: 0, id: 1, nonce: 1n, srcPort: 1234, dstPort: 2345, aux: 32768 };
+    host.send(stream.COMMAND, stream.encode(outside.ip, fields, locked.subarray(0, 32)));
+    assert.equal(stream.parse(await host.frame(stream.RESPONSE)).op, stream.OP.RST);
+    host.send(stream.COMMAND, stream.encode(guest.ip, fields, locked.subarray(0, 32)));
+    assert.equal(stream.parse(await guest.frame(stream.RESPONSE)).op, stream.OP.OPEN);
+    const reply = { op: stream.OP.OPEN_OK, owner: 1, id: 1, nonce: 1n, aux: 32768 };
+    guest.send(stream.COMMAND, stream.encode(host.ip, reply));
+    assert.equal(stream.parse(await host.frame(stream.RESPONSE)).op, stream.OP.OPEN_OK);
+    const data = { op: stream.OP.DATA, owner: 0, id: 1, nonce: 1n };
+    host.send(stream.COMMAND, stream.encode(guest.ip, data, Buffer.from('quest-data')));
+    assert.equal(stream.parse(await guest.frame(stream.RESPONSE)).payload.toString(), 'quest-data');
+    guest.send(3);
+    await guest.barrier();
+    const line = await until(() => open.output().split('\n').find(l => l.includes('rise.flow ')), 'session summary');
+    const summary = JSON.parse(line.split('rise.flow ')[1]);
+    assert(!line.includes('quest-data'));
+    assert.equal(summary.leaving, guest.index);
+    assert.equal(summary.peers.length, count);
+    for (const [index, flow] of summary.peers.entries()) {
+        assert.equal(flow.seat, index);
+        assert.equal(flow.udpIn, 8);
+        assert.equal(flow.unmatched, 2);
+        assert.equal(flow.directed, 3);
+        assert.equal(flow.fragments, 2);
+        assert.equal(flow.assembled, 1);
+        assert.equal(flow.tcpRejected, index === 0 ? 1 : 0);
+        assert.equal(flow.tcpIn, index === 0 ? 1 : 0);
+        assert.equal(flow.tcpQueued, index === guest.index ? 1 : 0);
+        assert.equal(Number.isFinite(flow.tcpInAgeMs), index === 0);
+        assert.equal(Number.isFinite(flow.tcpOutAgeMs), index === guest.index);
+        if (index === 0) assert(Number.isFinite(flow.heartbeatAgeMs));
+        else assert.equal(flow.heartbeatAgeMs, null);
+        assert(flow.udpQueued >= 5 * (count - 1));
+        assert(Number.isFinite(flow.inAgeMs) && Number.isFinite(flow.outAgeMs));
+    }
+    for (const p of [outside, ...peers]) {
+        assert(!line.includes(p.name) && !line.includes(p.code) && !line.includes(String(p.ip)));
+    }
 });

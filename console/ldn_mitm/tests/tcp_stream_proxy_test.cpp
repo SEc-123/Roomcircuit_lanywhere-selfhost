@@ -74,7 +74,93 @@ struct Pair {
     int Accept(int listener){Plan plan;int error=0;Until([&]{return b->PendingAccept(ob,listener);},"pending virtual accept");assert(b->PrepareAccept(ob,listener,&plan,&error)&&!error);uint16_t source;const int fd=GameSocket(&source);assert(b->AttachAccepted(ob,fd,plan.ticket,source));ConnectProxy(fd,plan.proxy_port);return fd;}
     void CloseA(int fd){::close(fd);a->Closed(oa,fd);}void CloseB(int fd){::close(fd);b->Closed(ob,fd);}
 };
+static void TestOpenOrderAfterReuse() {
+    struct Capture {
+        std::mutex lock;
+        std::vector<uint32_t> ids;
+        std::atomic<bool> resume{false};
+
+        static bool Send(void *context, uint64_t, const uint8_t *data, size_t length) {
+            auto &capture = *static_cast<Capture *>(context);
+            Frame frame{};
+            assert(Parse(data, length, &frame) && frame.op == Op::Open);
+            {
+                std::scoped_lock guard(capture.lock);
+                capture.ids.push_back(frame.id);
+            }
+            if (frame.id == 1) Until([&] { return capture.resume.load(); }, "queue replacement connections");
+            return true;
+        }
+        size_t Count() {
+            std::scoped_lock guard(lock);
+            return ids.size();
+        }
+    } capture;
+    Proxy proxy(Capture::Send, &capture);
+    GameSession session{};
+    session.owner = {333, 0x0100559011740000};
+    session.transport_epoch = 1;
+    session.session_nonce = 71;
+    session.active = true;
+    session.capabilities = Capability;
+    session.self_ip = 0x0a0d0102;
+    session.peers[0] = 0x0a0d0201;
+    session.peers[1] = 0x0a0d0303;
+    session.network_id[0] = 42;
+    proxy.SetSession(session);
+    auto open = [&](int fd, uint32_t peer) {
+        Plan plan{};
+        int error = 0;
+        assert(proxy.SocketCreated(session.owner, fd, SOCK_STREAM));
+        assert(proxy.BeginConnect(session.owner, fd, {peer, 3200}, 50000 + fd, &plan, &error) && !error);
+    };
+    open(1, session.peers[0]);
+    Until([&] { return capture.Count() == 1; }, "initial OPEN");
+    // A remote refusal frees slot zero while the send worker is still busy.
+    // The relay tracks OPEN ids per origin, even across different destinations.
+    Frame refusal{};
+    refusal.peer = session.peers[0];
+    refusal.op = Op::Reset;
+    refusal.owner = 1;
+    refusal.id = 1;
+    refusal.nonce = session.session_nonce;
+    refusal.aux = static_cast<uint16_t>(Reason::Refused);
+    uint8_t wire[PrefixBytes + HeaderBytes]{};
+    const auto size = Encode(wire, sizeof(wire), refusal);
+    assert(size && proxy.OnFrame(session.transport_epoch, wire, size));
+    assert(proxy.GetMetrics().streams == 0);
+    open(2, session.peers[0]);
+    open(3, session.peers[1]);
+    open(4, session.peers[0]);
+    capture.resume = true;
+    Until([&] { return capture.Count() == 4; }, "replacement OPENs");
+    std::scoped_lock guard(capture.lock);
+    assert((capture.ids == std::vector<uint32_t>{1, 2, 3, 4}));
+}
+
+static void TestAddressBeforeListen() {
+    Pair p;
+    const int fd = 41;
+    Endpoint local{}, peer{};
+    assert(p.a->SocketCreated(p.oa, fd, SOCK_STREAM));
+    for (uint32_t address : {0u, 0x7f000001u, 0xc0a80101u}) {
+        p.a->Bound(p.oa, fd, {address, 3200});
+        assert(!p.a->Addresses(p.oa, fd, &local, nullptr));
+    }
+    p.a->Bound(p.oa, fd, {p.sa.self_ip, 3200});
+    assert(p.a->Addresses(p.oa, fd, &local, nullptr));
+    assert(local.ip == p.sa.self_ip && local.port == 3200);
+    assert(!p.a->Addresses(p.oa, fd, nullptr, &peer));
+    assert(p.a->Duplicated(p.oa, fd, 42));
+    p.a->Closed(p.oa, fd);
+    assert(p.a->Addresses(p.oa, 42, &local, nullptr) && local.ip == p.sa.self_ip);
+    p.a->TransportClosed(p.sa.transport_epoch);
+    assert(!p.a->Addresses(p.oa, 42, &local, nullptr));
+}
+
 int main(){
+    TestOpenOrderAfterReuse();
+    TestAddressBeforeListen();
     {Pair p;uint16_t port;const int listener=p.Listen(&port);Plan plan;const int client=p.Connect(port,&plan);
         Until([&]{return p.a->GetStatus(p.oa,client).state==State::Connected;},"remote OPEN_OK");
         // OPEN_OK represents a reserved virtual backlog, not an unsafe dial to a local port.

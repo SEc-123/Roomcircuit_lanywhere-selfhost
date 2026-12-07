@@ -33,6 +33,7 @@ function sameNetwork(a, b) {
 }
 
 function create({ rooms, frame, forwardData, isOpen, allocateIp, memberAt, paused = () => false,
+    directedBroadcast = () => false,
     count = () => {}, maxPeers = 1024, maxPerAddress = 12, maxControlPerSecond = 100,
     maxGamePayload = 65507, log = () => {} }) {
     const peers = new Map(), byAddress = new Map();
@@ -236,7 +237,7 @@ function create({ rooms, frame, forwardData, isOpen, allocateIp, memberAt, pause
                     !Number.isInteger(sport) || sport < 1 || sport > 65535 ||
                     !Number.isInteger(dport) || dport < 1 || dport > 65535 ||
                     !Buffer.isBuffer(payload) || payload.length > maxGamePayload) return false;
-                if (dst !== BCAST && dst !== 0xffffffff &&
+                if (dst !== BCAST && dst !== 0xffffffff && !directedBroadcast(member, dst) &&
                     !member.room.members.some(other => other !== member && other?.ip === dst &&
                         member.room.published.connected.has(other))) return false;
                 const ports = Buffer.alloc(4);

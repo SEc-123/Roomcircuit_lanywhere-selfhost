@@ -132,7 +132,9 @@ const ACCEPT_POLICY = 0x62, ALWAYS_REJECT = 1;
 const SESSION_ID_START = 16, SESSION_ID_END = 32;
 const NODE_MAX = 0x66, NODE_COUNT = 0x67, ADVERTISE_SIZE = 0x26a;
 const MAX_GROUPS = 6;  // por respuesta a FIND
-const BROADCASTS = new Set([(NET_BASE | 255) >>> 0, (NET13 | 0xffff) >>> 0, 0xffffffff]);
+const NET13_BROADCAST = (NET13 | 0xffff) >>> 0;
+const BROADCASTS = new Set([(NET_BASE | 255) >>> 0, NET13_BROADCAST, 0xffffffff]);
+const RISE_LCID = 0x0100559011740000n;
 
 // Límites contra abusos (por IP pública: una casa con varias consolas comparte IP).
 const LIMITS = {
@@ -497,7 +499,14 @@ function sendError(socket, code, text) {
 }
 
 const streams = require('./tcp-streams').create({
-    send: (member, body) => send(member.socket, T.TCP_STREAM_IN, body),
+    send: (member, body) => {
+        const queued = send(member.socket, T.TCP_STREAM_IN, body);
+        if (queued && member.flow && body[streamProtocol.PREFIX_BYTES + 1] === streamProtocol.OP.DATA) {
+            member.flow.tcpQueued++;
+            member.flow.lastTcpOut = performance.now();
+        }
+        return queued;
+    },
     event: (name) => stats.count(`tcpStream:${name}`),
 });
 const streamSweep = setInterval(() => streams.sweep(), 100).unref();
@@ -508,6 +517,32 @@ function others(room, member) {
 
 function active(member) {
     return member && member.socket && !member.socket.destroyed;
+}
+
+// Some LDN games form a /24 broadcast from their own or the host's address.
+// Real endpoints, including LAN Play addresses ending in .255, always win.
+function directedBroadcast(member, dst) {
+    if ((dst & 255) !== 255 || !member?.room.net13 || BROADCASTS.has(dst)) return false;
+    const host = member.room.members[0];
+    if (dst !== (member.ip | 255) && (!host || dst !== (host.ip | 255))) return false;
+    return !byIp13.has(dst) && !lanplay?.taken(dst) && !emulatorBridge?.taken(dst);
+}
+
+// One private journal entry per departure, with a shared clock for both directions.
+// Counts are complete game datagrams received/queued by the relay, not radio delivery.
+function logRiseFlow(member) {
+    const seats = member.room.members;
+    if (!member.flow || !seats[0] || !seats.some((m, i) => i && m)) return;
+    const now = performance.now();
+    const age = tick => tick === null ? null : Math.round(now - tick);
+    const peers = seats.filter(Boolean).map(m => {
+        const { lastIn, lastOut, lastHeartbeat, lastTcpIn, lastTcpOut, ...totals } = m.flow;
+        return {
+            seat: m.index, ...totals, inAgeMs: age(lastIn), outAgeMs: age(lastOut),
+            heartbeatAgeMs: age(lastHeartbeat), tcpInAgeMs: age(lastTcpIn), tcpOutAgeMs: age(lastTcpOut),
+        };
+    });
+    console.log('rise.flow ' + JSON.stringify({ leaving: member.index, peers }));
 }
 
 function openCapacity(room) {
@@ -669,6 +704,12 @@ function join(socket, room, nickname, onJoined, features = 0) {
     const token = newToken();
     const member = { index, ip, nick: cleanNick(nickname, token), token, socket, room, udp: null, udpFeatures: 0, grace: null, admission: null,
                      publicIp: plainIp(socket.remoteAddress), features };
+    if (room.gameId === RISE_LCID) member.flow = {
+        udpIn: 0, udpQueued: 0, fragments: 0, assembled: 0, directed: 0, unmatched: 0,
+        blocked: 0, unavailable: 0, limited: 0, unsupported: 0, queueDrops: 0, sendErrors: 0,
+        tcpIn: 0, tcpQueued: 0, tcpRejected: 0, sourceMismatch: 0,
+        lastIn: null, lastOut: null, lastHeartbeat: null, lastTcpIn: null, lastTcpOut: null,
+    };
     room.members[index] = member;
     byToken.set(member.token, member);
     if (room.net13) byIp13.set(ip, member);
@@ -746,6 +787,7 @@ function leave(member, why) {
     const { room } = member;
     if (!room || room.members[member.index] !== member) return;
     streams.closeMember(member);
+    logRiseFlow(member);
     room.members[member.index] = null;
     matches.memberLeft(member);
     byToken.delete(member.token);
@@ -1150,6 +1192,13 @@ function onFrame(socket, type, body) {
                 return sendError(socket, E.BUSY, 'game stream traffic limit reached');
             }
             const result = streams.handle(member, body);
+            if (member.flow) {
+                if (!result.ok) member.flow.tcpRejected++;
+                else if (body[streamProtocol.PREFIX_BYTES + 1] === streamProtocol.OP.DATA) {
+                    member.flow.tcpIn++;
+                    member.flow.lastTcpIn = performance.now();
+                }
+            }
             if (!result.ok && result.reason === 'invalid') sendError(socket, E.BAD_REQUEST, 'invalid game stream frame');
             return;
         }
@@ -1217,10 +1266,16 @@ const tcp = net.createServer((socket) => {
 });
 
 const udp = dgram.createSocket('udp4');
-function udpSend(buf, port, address) {
-    if (udp.getSendQueueSize() + buf.length > MAX_UDP_QUEUE) return;
-    udp.send(buf, port, address, (err) => { if (err) stats.count('udpSendErrors'); });
+function udpSend(buf, port, address, flow) {
+    if (udp.getSendQueueSize() + buf.length > MAX_UDP_QUEUE) return false;
+    udp.send(buf, port, address, err => {
+        if (err) {
+            if (flow) flow.sendErrors++;
+            stats.count('udpSendErrors');
+        }
+    });
     count(buf.length + UDP_OVERHEAD);
+    return true;
 }
 
 function allowDatagram(member, bytes, overhead = UDP_OVERHEAD) {
@@ -1229,7 +1284,9 @@ function allowDatagram(member, bytes, overhead = UDP_OVERHEAD) {
     const rate = member.dataRate;
     rate.bytes += bytes + overhead;
     rate.packets++;
-    return rate.bytes <= LIMITS.dataBytes && rate.packets <= LIMITS.dataPackets;
+    const allowed = rate.bytes <= LIMITS.dataBytes && rate.packets <= LIMITS.dataPackets;
+    if (!allowed && member.flow) member.flow.limited++;
+    return allowed;
 }
 
 udp.on('message', (msg, rinfo) => {
@@ -1239,7 +1296,11 @@ udp.on('message', (msg, rinfo) => {
     const member = byToken.get(msg.readUInt32LE(5));
     // Solo se acepta UDP desde la misma IP pública que la conexión de control: así nadie puede, con un token
     // adivinado o capturado, hacer que el servidor envíe tráfico a la dirección de otro (ataque de reflexión).
-    if (!active(member) || rinfo.address !== member.publicIp || paused) return;
+    if (!active(member) || paused) return;
+    if (rinfo.address !== member.publicIp) {
+        if (member.flow) member.flow.sourceMismatch++;
+        return;
+    }
     if (type === U.REGISTER || type === U.KEEPALIVE) {
         if (msg.length !== 9 || (type === U.KEEPALIVE && !member.udp)) return;
     } else if (type === U.REGISTER_V2) {
@@ -1265,6 +1326,7 @@ udp.on('message', (msg, rinfo) => {
         if (type === U.REGISTER_V2) reply.writeUInt32LE(member.udpFeatures, 5);
         udpSend(reply, rinfo.port, rinfo.address);
     } else if (type === U.HEARTBEAT) {
+        if (member.flow) member.flow.lastHeartbeat = performance.now();
         const reply = Buffer.alloc(9);
         reply.writeUInt32LE(UDP_MAGIC); reply[4] = U.HEARTBEAT_ACK;
         msg.copy(reply, 5, 9, 13);
@@ -1272,6 +1334,10 @@ udp.on('message', (msg, rinfo) => {
     } else if (type === U.FRAGMENT) {
         const payload = fragments.push(member, msg.readUInt32LE(17), msg.subarray(9, 17).toString('hex'),
             msg.readUInt16LE(21), msg.readUInt16LE(23), msg.subarray(25));
+        if (member.flow) {
+            member.flow.fragments++;
+            if (payload) member.flow.assembled++;
+        }
         if (payload) forwardData(member, msg.readUInt32LE(9), Buffer.concat([msg.subarray(13, 17), payload]), true);
     } else if (type === U.DATA) {
         forwardData(member, msg.readUInt32LE(9), msg.subarray(13), true);
@@ -1292,10 +1358,21 @@ function unsupportedDatagram(member, reason = 'el destinatario necesita actualiz
 
 function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPeers = false) {
     if (paused || !active(member) || portsPayload.length < 4 || portsPayload.length - 4 > MAX_GAME_PAYLOAD) return;
-    const { room } = member;
+    const { room, flow } = member;
     const published = room.published;
-    if (room.gameId && (!published || !active(room.members[0]) || !published.connected.has(member))) return;
+    if (room.gameId && (!published || !active(room.members[0]) || !published.connected.has(member))) {
+        if (flow) flow.blocked++;
+        return;
+    }
     if (!rateChecked && !allowDatagram(member, portsPayload.length + 13)) return;
+    const directed = directedBroadcast(member, dst);
+    if (flow) {
+        flow.udpIn++;
+        flow.lastIn = performance.now();
+        if (directed) flow.directed++;
+    }
+    const broadcast = directed || BROADCASTS.has(dst);
+    let matched = false;
     const out = Buffer.alloc(portsPayload.length + 9);
     out.writeUInt32LE(UDP_MAGIC, 0);
     out.writeUInt8(U.DATA_IN, 4);
@@ -1303,10 +1380,18 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
     portsPayload.copy(out, 9);
     for (const m of others(room, member)) {
         if (paused) break;
-        if (!active(m) || (room.gameId && !published.connected.has(m))) continue;
-        if (!(BROADCASTS.has(dst) || m.ip === dst)) continue;
-        if (m.socket.virtual) m.socket.data(member, dst, portsPayload, routeLanPeers);
-        else if (m.udp) {
+        if (!broadcast && m.ip !== dst) continue;
+        matched = true;
+        if (!active(m) || (room.gameId && !published.connected.has(m)) || (!m.socket.virtual && !m.udp)) {
+            if (flow) flow.unavailable++;
+            continue;
+        }
+        let queued = true;
+        if (m.socket.virtual) {
+            // LAN Play may multiplex distinct rooms on one endpoint. Route
+            // aliases to admitted devices individually, never to the raw LAN.
+            queued = m.socket.data(member, directed ? NET13_BROADCAST : dst, portsPayload, routeLanPeers || directed);
+        } else {
             const payload = portsPayload.subarray(4);
             if ((m.udpFeatures & 4) && payload.length > FRAGMENT_CHUNK) {
                 const id = outboundMessageId = (outboundMessageId + 1) >>> 0;
@@ -1316,12 +1401,23 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
                     packet.writeUInt32LE(UDP_MAGIC); packet[4] = U.FRAGMENT_IN;
                     packet.writeUInt32LE(member.ip, 5); portsPayload.copy(packet, 9, 0, 4);
                     packet.writeUInt32LE(id, 13); packet.writeUInt16LE(payload.length, 17); packet.writeUInt16LE(offset, 19);
-                    chunk.copy(packet, 21); udpSend(packet, m.udp.port, m.udp.address);
+                    chunk.copy(packet, 21);
+                    if (!udpSend(packet, m.udp.port, m.udp.address, m.flow)) { queued = false; break; }
                 }
-            } else if (payload.length <= LEGACY_DOWNLINK_PAYLOAD) udpSend(out, m.udp.port, m.udp.address);
-            else unsupportedDatagram(member);
+            } else if (payload.length <= LEGACY_DOWNLINK_PAYLOAD) {
+                queued = udpSend(out, m.udp.port, m.udp.address, m.flow);
+            } else {
+                if (flow) flow.unsupported++;
+                unsupportedDatagram(member);
+                continue;
+            }
         }
+        if (m.flow && queued) {
+            m.flow.udpQueued++;
+            m.flow.lastOut = performance.now();
+        } else if (m.flow && queued === false) m.flow.queueDrops++;
     }
+    if (flow && !matched) flow.unmatched++;
 }
 
 checkMonth();
@@ -1401,7 +1497,7 @@ const lanplay = require('./lanplay').create({
     log, rooms, count: bytes => { count(bytes); if (realmId) realmTraffic += bytes; }, paused: () => paused, memberAt, isOpen,
     reservedIp: ip => Boolean(emulatorBridge?.taken(ip)),
     frame: (socket, type, body) => onFrame(socket, type, body),
-    forwardData,
+    forwardData, directedBroadcast,
     dataUnsupported: (member, reason) => {
         if (member && active(member)) unsupportedDatagram(member, reason);
     },
@@ -1409,7 +1505,7 @@ const lanplay = require('./lanplay').create({
 const emulatorServices = [];
 if (!realmId && (EDEN_PORT || YUZU_PORT || RYULDN_PORT)) {
     emulatorBridge = require('./emulator-bridge').create({
-        rooms, frame: onFrame, forwardData, isOpen, allocateIp: allocIp13, memberAt,
+        rooms, frame: onFrame, forwardData, directedBroadcast, isOpen, allocateIp: allocIp13, memberAt,
         paused: () => paused || draining, count, streams, log,
     });
     const { createEden, createRyuLdn } = require('./emulator-services');

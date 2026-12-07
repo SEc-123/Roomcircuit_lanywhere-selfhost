@@ -45,6 +45,7 @@ bool SendData(uint32_t destination, uint16_t source_port, uint16_t destination_p
               size_t size);
 ssize_t ReceiveData(uint16_t port, void *out, size_t capacity, uint32_t *source, uint16_t *source_port,
                     bool peek, uint32_t peer_ip = 0, uint16_t peer_port = 0);
+long NextDataSize(uint16_t port, uint32_t peer_ip = 0, uint16_t peer_port = 0);
 bool HasData(uint16_t port, uint32_t peer_ip = 0, uint16_t peer_port = 0);
 void DiscardPort(uint16_t port, uint64_t through);
 bool SendStream(uint64_t epoch, const void *body, size_t size);

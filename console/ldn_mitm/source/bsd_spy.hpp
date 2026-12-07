@@ -29,6 +29,12 @@
     AMS_SF_METHOD_INFO(C, H,  9, Result, RecvFrom,(ams::sf::Out<s32> out_ret, ams::sf::Out<s32> out_errno, ams::sf::Out<u32> out_addrlen, s32 fd,       \
                                                    s32 flags, const ams::sf::OutAutoSelectBuffer &data, const ams::sf::OutAutoSelectBuffer &addr),      \
                                                   (out_ret, out_errno, out_addrlen, fd, flags, data, addr))                                             \
+    AMS_SF_METHOD_INFO(C, H, 19, Result, Ioctl, (ams::sf::Out<s32> ret, ams::sf::Out<s32> error, s32 fd, u32 request, s32 count, \
+        const ams::sf::InAutoSelectBuffer &in0, const ams::sf::InAutoSelectBuffer &in1, \
+        const ams::sf::InAutoSelectBuffer &in2, const ams::sf::InAutoSelectBuffer &in3, \
+        const ams::sf::OutAutoSelectBuffer &out0, const ams::sf::OutAutoSelectBuffer &out1, \
+        const ams::sf::OutAutoSelectBuffer &out2, const ams::sf::OutAutoSelectBuffer &out3), \
+        (ret, error, fd, request, count, in0, in1, in2, in3, out0, out1, out2, out3)) \
     AMS_SF_METHOD_INFO(C, H, 20, Result, Fcntl,   (ams::sf::Out<s32> out_ret, ams::sf::Out<s32> out_errno, s32 fd, s32 cmd, s32 arg),                    \
                                                   (out_ret, out_errno, fd, cmd, arg))                                                                   \
     AMS_SF_METHOD_INFO(C, H, 21, Result, SetSockOpt, (ams::sf::Out<s32> out_ret, ams::sf::Out<s32> out_errno, s32 fd, s32 level, s32 optname,           \
@@ -88,7 +94,10 @@ namespace ams::mitm::bsd {
             Result Recv(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 flags, const sf::OutAutoSelectBuffer &data);
             Result RecvFrom(sf::Out<s32> out_ret, sf::Out<s32> out_errno, sf::Out<u32> out_addrlen, s32 fd, s32 flags,
                             const sf::OutAutoSelectBuffer &data, const sf::OutAutoSelectBuffer &addr);
-            Result Fcntl(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 cmd, s32 arg);
+            Result Ioctl(sf::Out<s32> ret, sf::Out<s32> error, s32 fd, u32 request, s32 count,
+                     const sf::InAutoSelectBuffer &in0, const sf::InAutoSelectBuffer &in1, const sf::InAutoSelectBuffer &in2, const sf::InAutoSelectBuffer &in3,
+                     const sf::OutAutoSelectBuffer &out0, const sf::OutAutoSelectBuffer &out1, const sf::OutAutoSelectBuffer &out2, const sf::OutAutoSelectBuffer &out3);
+        Result Fcntl(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 cmd, s32 arg);
             Result SetSockOpt(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 level, s32 optname, const sf::InAutoSelectBuffer &optval);
             Result Send(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 flags, const sf::InAutoSelectBuffer &data);
             Result SendTo(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 flags, const sf::InAutoSelectBuffer &data,

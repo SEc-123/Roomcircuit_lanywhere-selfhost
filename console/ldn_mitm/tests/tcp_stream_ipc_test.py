@@ -9,6 +9,11 @@ source=(root/'console/ldn_mitm/source/bsd_spy.cpp').read_text()
 signatures=['tcpstream::Owner TcpOwner(','u32 TcpDispatch(','void TcpAddress(','BsdSpyService::BsdSpyService(','BsdSpyService::~BsdSpyService(']+['Result BsdSpyService::'+name+'(' for name in ['SetSockOpt','Connect','Close','Fcntl','Poll','Select','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']]
 functions='\n'.join(slices.function(source,s) for s in signatures)
 template=Path(__file__).with_name('tcp_stream_ipc_harness.cpp.in').read_text();assert template.count('/* ACTUAL_SOURCE */')==1
+template = '#include "udp_mmsg.hpp"\n#include "bsd_ipc_abi.hpp"\n#define R_FAILED(x) ((x)!=0)\n' + template
+template = template.replace(' Result EnsureUdpPort(', '''
+ Result RecvFrom(sf::Out<s32>,sf::Out<s32>,sf::Out<u32>,s32,s32,const sf::OutAutoSelectBuffer&,const sf::OutAutoSelectBuffer&){assert(false);return 0;}
+ Result SendTo(sf::Out<s32>,sf::Out<s32>,s32,s32,const sf::InAutoSelectBuffer&,const sf::InAutoSelectBuffer&){assert(false);return 0;}
+ Result EnsureUdpPort(''',1)
 header=(root/'console/ldn_mitm/source/bsd_spy.hpp').read_text()
 sdk=(root/'console/Atmosphere-libs/libstratosphere/include/stratosphere/ncm/ncm_content_meta_id.hpp').read_text()
 sdk_predicate='\n'.join(re.findall(r'inline constexpr const ApplicationId ApplicationId::(?:Start|End)\s*=\s*\{[^}]+\};',sdk))+'\n'+slices.function(sdk,'inline constexpr bool IsApplicationId(const ProgramId &program_id)')

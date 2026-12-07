@@ -215,6 +215,7 @@ namespace ams::mitm::lanywhere {
     // Saca de la cola el primer paquete para ese puerto: devuelve su tamaño (truncado a `size`) o -1 si no hay.
     ssize_t ReceiveData(u16 port, void *buffer, size_t size, u32 *src_ip, u16 *src_port, bool peek = false, u32 peer_ip = 0, u16 peer_port = 0);
     // Hay algún paquete esperando para ese puerto.
+    long NextDataSize(u16 port, u32 peer_ip = 0, u16 peer_port = 0);
     bool HasData(u16 port, u32 peer_ip = 0, u16 peer_port = 0);
     void DiscardPort(u16 port, u64 through);
 

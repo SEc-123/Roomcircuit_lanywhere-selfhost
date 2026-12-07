@@ -6,6 +6,10 @@
 #include <cstdlib>
 
 namespace ams::mitm::udp {
+    // Snapshot at room teardown. IPC threads never write individual packets to disk.
+    inline std::atomic<uint32_t> message_reads{0}, message_writes{0}, message_failures{0};
+    inline std::atomic<uint32_t> size_queries{0}, local_address_queries{0};
+
     // A close can race a delivery on another thread. Only retire packets
     // already queued at the beginning of that close, never newer traffic.
     inline std::atomic<uint64_t> arrival_generation{1};

@@ -14,6 +14,10 @@ slices = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(slices)
 source = (ROOT/'console/ldn_mitm/source/bsd_spy.cpp').read_text()
 base = (Path(__file__).with_name('tcp_stream_ipc_harness.cpp.in')).read_text().split('using ams::mitm::bsd::BsdSpyService;')[0]
+base = '#include "udp_mmsg.hpp"\n' + base
+base = base.replace('case 29:case 30:assert(false);break;', '''case 29:case 30:
+    assert(count==1 && buffers[0].output && input_size==(command==29?32u:12u));
+    out.ret=ints[1];break;''')
 base = base.replace('#include "tcp_stream_hooks.hpp"', '#include "tcp_stream_hooks.hpp"\n#include "virtual_receive.hpp"\n#include "udp_port_policy.hpp"\n#include "bsd_ipc_abi.hpp"\n#include "relay_queue.hpp"')
 base = base.replace('&&ints[1]==1);const int real=::socket(AF_INET,SOCK_STREAM,0)', '&&(ints[1]==1||ints[1]==2));const int real=::socket(AF_INET,ints[1],0)')
 base = base.replace('const auto e=endpoint(0);if(command==14', '''tcpstream::Endpoint e{};
@@ -75,8 +79,11 @@ base=base.replace('struct Tick{std::chrono::steady_clock::time_point at;}', 'str
 base=base.replace('#define R_SUCCEED() return 0','#define R_SUCCEED() return 0\n#define R_FAILED(x) ((x)!=0)')
 a=base.index('namespace mitm::lanywhere {');b=base.index('namespace mitm::tcpstream {',a)
 base=base[:a]+r'''
+namespace sm::mitm { static constexpr int ResultShouldForwardToSession(){return 9001;} }
 namespace mitm::lanywhere {
+static u32 MyIp(){return 0x0a0d0102;}
 static bool room=true;static RelayQueue queue;static int unavailable=0;static u32 sent_ip;static u16 sent_port,sent_source;static std::vector<u8> sent_data;
+static long NextDataSize(u16 port,u32 peer,u16 source){return queue.NextSize(port,peer,source);}
 static void DiscardPort(u16 port,u64 through){queue.DiscardPort(port,through);}
 static bool InRoom(){return room;}static bool IsVirtual(u32 ip){return (ip>>16)==0x0a0d;}
 static bool HasData(u16 port,u32 peer=0,u16 source=0){return queue.Has(port,peer,source);}
@@ -87,6 +94,9 @@ static void ReportTcpUnavailable(){unavailable++;}
 ''' +base[b:]
 a=base.index(' Result EnsureUdpPort(');b=base.index('\n};\n#define Global',a)
 base=base[:a]+'''
+Result Ioctl(sf::Out<s32> ret, sf::Out<s32> error, s32 fd, u32 request, s32 count,
+                     const sf::InAutoSelectBuffer &in0, const sf::InAutoSelectBuffer &in1, const sf::InAutoSelectBuffer &in2, const sf::InAutoSelectBuffer &in3,
+                     const sf::OutAutoSelectBuffer &out0, const sf::OutAutoSelectBuffer &out1, const sf::OutAutoSelectBuffer &out2, const sf::OutAutoSelectBuffer &out3);
  Result EnsureUdpPort(s32,u16*,s32*,bool);
  Result ReceiveVirtual(s32,s32,const sf::OutAutoSelectBuffer&,const sf::OutAutoSelectBuffer*,bool*,s32*,s32*,u32*);
  Result Socket(sf::Out<s32>,sf::Out<s32>,s32,s32,s32);
@@ -100,13 +110,14 @@ base=base[:a]+'''
 fields=source[source.index('        struct Destination {'):source.index('        os::Tick g_last_summary;')]
 helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'void OpenSocketOwner(', 'void RetireSocket(', 'void CloseSocketOwner(', 'template<class Update> void UpdateAliases(', 'void ForgetReusedDescriptor(', 'bool TrackDuplicate(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
 base=base.replace('/* UDP_TABLE_SOURCE */',fields+'\n'+helpers)
-methods=['EnsureUdpPort','Socket','Poll','Select','Recv','RecvFrom','ReceiveVirtual','Fcntl','SetSockOpt','Send','SendTo','Bind','Connect','Listen','Close','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']
+methods=['Ioctl','EnsureUdpPort','Socket','Poll','Select','Recv','RecvFrom','ReceiveVirtual','Fcntl','SetSockOpt','Send','SendTo','Bind','Connect','Listen','Close','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']
 base=base.replace(' Result Socket(', ' Result Listen(sf::Out<s32>,sf::Out<s32>,s32,s32);\n Result Socket(',1)
 functions='\n'.join(slices.function(source,s) for s in ['tcpstream::Owner TcpOwner(','u32 TcpDispatch(','void TcpAddress(','ssize_t TakeRoomPacket(s32 fd, tcpstream::Owner owner, void *buffer, size_t size, sockaddr_in *from, s32 flags) {','BsdSpyService::BsdSpyService(','BsdSpyService::~BsdSpyService(']+['Result BsdSpyService::'+name+'(' for name in methods])
 base=base.replace('/* ACTUAL_SOURCE */',functions).replace('/* BSD_PREDICATE */','static bool ShouldMitm(const sm::MitmProcessInfo&){return true;}')
 sdk=(ROOT/'console/Atmosphere-libs/libstratosphere/include/stratosphere/ncm/ncm_content_meta_id.hpp').read_text()
 base=base.replace('/* SDK_PREDICATE */','')
 main=Path(__file__).with_name('udp_bsd_ipc_harness.cpp.in').read_text()
+main=main.replace('/* UDP_MMSG_TESTS */', Path(__file__).with_name('udp_mmsg_harness.cpp.in').read_text())
 with tempfile.TemporaryDirectory(prefix='udp-actual-ipc-') as td:
  td=Path(td);cpp=td/'udp.cpp';exe=td/'udp';cpp.write_text(base+main)
  subprocess.run(shlex.split(os.environ.get('CXX','c++'))+['-std=c++20','-Wall','-Wextra','-Werror','-Wno-unused-function','-pthread','-I'+str(ROOT/'console/ldn_mitm/source'),str(cpp),str(ROOT/'console/ldn_mitm/source/tcp_stream_proxy.cpp'),str(ROOT/'console/ldn_mitm/source/tcp_stream_hooks.cpp'),'-o',str(exe)],check=True,timeout=45)

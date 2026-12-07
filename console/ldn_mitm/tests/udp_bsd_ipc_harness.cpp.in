@@ -312,12 +312,62 @@ static void testRecycledDescriptors(BsdSpyService &first, BsdSpyService &second,
     }
     std::cout << "PASS concurrent fd recycling across TCP, UDP and both duplicate operations" << std::endl;
 }
+static void testVirtualSocketQueries(BsdSpyService &service) {
+    const auto host = tcpstream::MakeAddress({0x0a0d1234, 41001});
+    const auto any = tcpstream::MakeAddress({0, 0});
+    int ret = -1, err = -1;
+    u32 length = 0;
+    for (bool wildcard : {false, true}) {
+        assert(!service.Socket({&ret}, {&err}, AF_INET, SOCK_DGRAM, 0) && ret >= 0);
+        const int fd = ret;
+        if (wildcard) assert(!service.Bind({&ret}, {&err}, fd, Input(&any, sizeof(any))) && !ret);
+        auto name = [&](int id) {
+            u8 data[16]{};
+            tcpstream::Endpoint address{};
+            assert(!service.GetSockName({&ret}, {&err}, {&length}, id, Output(data, sizeof(data))) && !ret);
+            assert(tcpstream::ReadAddress(data, length, &address));
+            return address;
+        };
+        const auto before = name(fd);
+        assert(!before.ip);
+        int available = -1;
+        const auto query = [&](u32 request, size_t size) {
+            return service.Ioctl({&ret}, {&err}, fd, request, 1, {}, {}, {}, {},
+                                 Output(&available, size), {}, {}, {});
+        };
+        constexpr u32 readable = 0x4004667f;
+        assert(query(readable, 4) == sm::mitm::ResultShouldForwardToSession());
+        assert(!service.Connect({&ret}, {&err}, fd, Input(&host, sizeof(host))) && !ret);
+        const auto local = name(fd);
+        assert(local.ip == lanywhere::MyIp() && local.port && (!wildcard || before.port == local.port));
+        assert(!service.DuplicateSocket({&ret}, {&err}, {fd, 0, 0}) && ret >= 0);
+        const int copy = ret;
+        assert(name(copy).ip == local.ip && name(copy).port == local.port);
+        const u8 bytes[] = {10, 20, 30};
+        assert(lanywhere::queue.Push(0x0a0d4567, 41001, local.port, bytes, 2));
+        assert(!query(readable, 4) && !ret && !err && available == 0);
+        assert(lanywhere::queue.Push(0x0a0d1234, 41001, local.port, bytes, 3));
+        assert(query(0x8004667e, 4) == sm::mitm::ResultShouldForwardToSession());
+        assert(!query(readable, 2) && ret == -1 && err == 22);
+        assert(!query(readable, 4) && !ret && available == 3);
+        assert(!query(readable, 4) && !ret && available == 3);
+        u8 result[4]{};
+        assert(!service.Recv({&ret}, {&err}, copy, 0x80, Output(result, 4)) && ret == 3);
+        assert(!std::memcmp(result, bytes, 3));
+        assert(!query(readable, 4) && !ret && available == 0);
+        assert(!service.Close({&ret}, {&err}, copy) && !ret);
+        assert(!service.Close({&ret}, {&err}, fd) && !ret);
+    }
+    std::cout << "PASS virtual UDP connected local address, dup, FIONREAD and native fallback" << std::endl;
+}
+/* UDP_MMSG_TESTS */
 int main(){
  tcpstream::Proxy proxy(nullptr,nullptr);tcpstream::selected=&proxy;
  GameNamespace kernel;
  const sm::MitmProcessInfo owner{{333},{0x0100000000011111}};
  auto make=[&](const sm::MitmProcessInfo &id){return std::make_unique<BsdSpyService>(std::make_shared<Service>(Service{&kernel}),id);};
  auto service=make(owner),another=make(owner);
+ testVirtualSocketQueries(*service);
  testRoomEntryDuringWait(*service, kernel);
  testReusablePoll(*service, kernel);
  testExplicitUdpBind(*service, kernel);
@@ -347,8 +397,7 @@ int main(){
  assert(service->Read({&ret},{&error},copy,Output(read,sizeof(read)))==0&&ret==3&&!memcmp(payload,read,3));
  assert(lanywhere::queue.Has(port)); // Nonmatching peers were not consumed.
  assert(service->Recv({&ret},{&error},copy,0x80,Output(read,sizeof(read)))==0&&ret==-1&&error==11);
- assert(service->RecvMMsg({&ret},{&error},{copy,1,0,0,0,0},Output(read,sizeof(read)))==0&&ret==-1&&error==95);
- assert(service->SendMMsg({&ret},{&error},{copy,1,0},Output(read,sizeof(read)))==0&&ret==-1&&error==95);
+ testUdpMmsg(*service, kernel, copy, port);
  // Logical UDP bind identity is retained independently of transport availability.
  assert(service->Socket({&ret},{&error},AF_INET,SOCK_DGRAM,0)==0&&ret>=0);const int bound=ret;
  const auto virtual_local=tcpstream::MakeAddress({0x0a0d1111,0});

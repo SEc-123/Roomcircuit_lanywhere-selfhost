@@ -12,14 +12,19 @@ int main() {
     assert(q.Take(8, out, sizeof(out), &ip, &port, false, 43, 7) == -1 && q.Has(8));
     assert(q.Take(8, out, 2, &ip, &port, true) == 2 && ip == 42 && port == 7 && out[1] == 2);
     assert(q.Has(8));
+    assert(q.NextSize(8,42,7)==4 && q.NextSize(8,43,7)==-1 && q.Consumed()==0);
     assert(q.Take(8, out, sizeof(out), &ip, &port, false) == 4 && out[3] == 4);
-    assert(!q.Has(8));
+    assert(!q.Has(8) && q.Consumed()==1);
+    assert(q.Push(42,7,8,nullptr,0));
+    assert(q.NextSize(8,42,7)==0 && q.Has(8));
+    assert(q.Take(8,out,sizeof(out),&ip,&port,false)==0 && q.Consumed()==2);
     std::vector<uint8_t> large(65507, 0x5a);
     for (int i=0;i<5;i++) assert(q.Push(i, 7, 8, large.data(), large.size()));
     // 5 * 65507 exceeds the byte budget: the oldest datagram is evicted.
     assert(q.Take(8, out, sizeof(out), &ip, &port, false) == 4 && ip == 1);
+    assert(q.Dropped()==1);
     q.Clear();
-    assert(!q.Has(8));
+    assert(!q.Has(8) && !q.Consumed() && !q.Dropped());
     for (int i=0;i<129;i++) assert(q.Push(i, 7, 8, data, sizeof(data)));
     assert(q.Take(8, out, sizeof(out), &ip, &port, false) == 4 && ip == 1);
     // The ring is wrapped. A later packet on the same port must survive

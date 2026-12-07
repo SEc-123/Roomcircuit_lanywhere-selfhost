@@ -341,6 +341,7 @@ class Tcp {
 
 // --- La pasarela -------------------------------------------------------------------------------------------------
 function create({ port, log, rooms, count, paused, frame, forwardData, memberAt, isOpen,
+                  directedBroadcast = () => false,
                   dataBytes = 512 * 1024, dataPackets = 1000, upstream = null, onReady = () => {}, onFailure = () => {},
                   dataUnsupported = () => {}, onFirstScanSent = () => {}, onEndpoint = () => {},
                   reservedIp = () => false, bindAddress = '0.0.0.0' }) {
@@ -416,8 +417,8 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         if (!client || paused()) return false;
         if (type === P.IPV4 && !relayed && payload.length > MAX_WIRE_IPV4) {
             // Do not recurse forever if a packet has DF set or was already fragmented.
-            for (const f of fragmentIpv4(payload)) sendTo(client, type, f, true);
-            return;
+            for (const f of fragmentIpv4(payload)) if (!sendTo(client, type, f, true)) return false;
+            return true;
         }
         const b = Buffer.concat([Buffer.from([type]), payload]);
         if (!allowTraffic(client.address, 'out', b.length + 28) ||
@@ -493,9 +494,11 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                 if (real) {
                     const payload = Fork.wrap(from.ip, to === BCAST ? 0xffffffff : real, portsPayload.subarray(4));
                     if (!payload) { dataUnsupported(from, 'Fork network supports UDP payloads up to 1472 bytes'); return; }
-                    if (!sendForkIp(byIp.get(ip13), Fork.addIpId(udpPacket(from.ip, sport, to, dport, payload), Fork.GAME_V2)))
-                        dataUnsupported(from, 'Fork network data queue is full');
-                } else sendTo(byIp.get(ip13), P.IPV4, udpPacket(from.ip, sport, to, dport, portsPayload.subarray(4)));
+                    const queued = sendForkIp(byIp.get(ip13), Fork.addIpId(udpPacket(from.ip, sport, to, dport, payload), Fork.GAME_V2));
+                    if (!queued) dataUnsupported(from, 'Fork network data queue is full');
+                    return queued;
+                }
+                return sendTo(byIp.get(ip13), P.IPV4, udpPacket(from.ip, sport, to, dport, portsPayload.subarray(4)));
             },
         };
         return vs;
@@ -1087,9 +1090,10 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                         ((dst13 === BCAST || dst13 === 0xffffffff) && wrapped.realDst !== 0xffffffff)))) continue;
                 body = wrapped.data;
             }
+            const directed = directedBroadcast(vs.member, dst13);
             const broadcast = dst13 === BCAST || dst13 === 0xffffffff;
-            const m = broadcast ? null : consoleAt(dst13);
-            if (!broadcast && !(m && m.room === vs.member.room)) {
+            const m = broadcast || directed ? null : consoleAt(dst13);
+            if (!broadcast && !directed && !(m && m.room === vs.member.room)) {
                 if (!byIp.has(dst13)) { traffic.miss++; traffic.missDst = dst13; }
                 continue;
             }
@@ -1178,7 +1182,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             if (!upstream && !toConsole && dst !== gatewayIp) {
                 rawGame(client, src, dst, P.IPV4_FRAG, payload);
             }
-            if (toConsole || broadcast || (!upstream && dst === gatewayIp)) {
+            if (toConsole || broadcast || directedBroadcast(lanMember(src), dst) || (!upstream && dst === gatewayIp)) {
                 const whole = relayReassemble(client, payload, fragment);
                 const p = whole && parseIpv4(whole);
                 if (p && p.src === src && p.dst === dst && !p.mf && !p.off)

@@ -1,0 +1,151 @@
+// libnx 7+ wire fixtures. Build and decode independently of the production codec.
+struct Messages {
+    std::vector<u8> bytes{8};
+    size_t offset = 1;
+
+    template<typename T> void put(T value) {
+        const size_t at = bytes.size();
+        bytes.resize(at + sizeof(T));
+        std::memcpy(bytes.data() + at, &value, sizeof(T));
+    }
+    template<typename T> T get() {
+        T value;
+        assert(offset + sizeof(value) <= bytes.size());
+        std::memcpy(&value, bytes.data() + offset, sizeof(value));
+        offset += sizeof(value);
+        return value;
+    }
+    void add(const std::vector<u8> &data, const tcpstream::NativeAddress *name = nullptr, u32 control = 0) {
+        put<u32>(name ? 16 : 0);
+        if (name) bytes.insert(bytes.end(), name->bytes, name->bytes + 16);
+        put<u32>(2);
+        const size_t first = data.size() / 2;
+        put<u64>(first);
+        bytes.insert(bytes.end(), data.begin(), data.begin() + first);
+        put<u64>(data.size() - first);
+        bytes.insert(bytes.end(), data.begin() + first, data.end());
+        put<u32>(control);
+        bytes.resize(bytes.size() + control);
+        put<u32>(0);
+        put<u32>(0);
+    }
+    void check(const std::vector<u8> &expected, const tcpstream::NativeAddress *name = nullptr, u32 flags = 0) {
+        assert(get<u32>() == (name ? 16 : 0));
+        if (name) {
+            assert(!std::memcmp(bytes.data() + offset, name->bytes, 16));
+            offset += 16;
+        }
+        assert(get<u32>() == 2);
+        std::vector<u8> result;
+        for (int i = 0; i < 2; ++i) {
+            const auto n = get<u64>();
+            assert(n <= bytes.size() - offset);
+            result.insert(result.end(), bytes.begin() + offset, bytes.begin() + offset + n);
+            offset += n;
+        }
+        assert(result == expected && get<u32>() == 0 && get<u32>() == flags && get<u32>() == expected.size());
+    }
+    auto buffer() { return Output(bytes.data(), bytes.size()); }
+};
+
+static void testUdpMmsg(BsdSpyService &service, GameNamespace &kernel, int fd, u16 port) {
+    const auto peer = tcpstream::MakeAddress({0x0a0d4321, 45601});
+    const auto loopback = tcpstream::MakeAddress({0x7f000001, 40001});
+    const std::vector<u8> payload{0xab, 0xcd, 0xef};
+    int ret, err;
+    auto queue = [&](const std::vector<u8> &data) {
+        assert(lanywhere::queue.Push(0x0a0d4321,45601,port,data.data(),data.size()));
+    };
+    auto send = [&](Messages &m, int count) {
+        assert(!service.SendMMsg({&ret},{&err},{fd,count,0},m.buffer()));
+    };
+    auto recv = [&](Messages &m, int count, int flags = 0x80, s64 ns = 0) {
+        assert(!service.RecvMMsg({&ret},{&err},{fd,count,flags,0,0,ns},m.buffer()));
+    };
+    const auto reads = udp::message_reads.load(), writes = udp::message_writes.load();
+    const auto failures = udp::message_failures.load();
+    for (int count : {1, 2, 32}) {
+        Messages outgoing, incoming;
+        for (int j = 0; j < count; ++j) {
+            outgoing.add(payload, j % 2 ? &peer : nullptr);
+            incoming.add(std::vector<u8>(4 + j), &peer, 8);
+            queue(payload);
+        }
+        send(outgoing, count);
+        assert(ret == count && !err && lanywhere::sent_data == payload && lanywhere::sent_ip == 0x0a0d4321);
+        recv(incoming, count);
+        assert(ret == count && !err);
+        for (int j = 0; j < count; ++j) {
+            outgoing.check(payload, j % 2 ? &peer : nullptr);
+            incoming.check(payload, &peer);
+        }
+    }
+    assert(udp::message_reads == reads + 3 && udp::message_writes == writes + 3);
+    Messages peek, truncated, partial, empty;
+    queue(payload);
+    peek.add({0,0,0});
+    recv(peek, 1, 0x82);
+    assert(ret == 1 && !err);
+    peek.check(payload);
+    truncated.add({0,0});
+    recv(truncated, 1);
+    assert(ret == 1 && !err);
+    truncated.check({0xab,0xcd}, nullptr, 0x10);
+    queue({});
+    partial.add({}); partial.add(payload);
+    recv(partial, 2, 0x80000);
+    assert(ret == 1 && !err);
+    partial.check({});
+    empty.add(payload);
+    recv(empty, 1);
+    assert(ret == -1 && err == 11);
+    recv(empty, 1, 0, 5000000);
+    assert(ret == 0 && !err);
+    assert(udp::message_failures == failures);
+
+    Messages malformed;
+    malformed.add(payload); malformed.add(payload);
+    malformed.bytes.pop_back();
+    lanywhere::sent_ip = 0;
+    send(malformed, 2);
+    assert(ret == -1 && err == 22 && !lanywhere::sent_ip);
+    queue(payload);
+    recv(malformed, 2);
+    assert(ret == -1 && err == 22);
+    std::memset(malformed.bytes.data() + 9, 0xff, 8);
+    send(malformed, 1);
+    assert(ret == -1 && err == 22 && !lanywhere::sent_ip);
+    recv(empty, 1);
+    assert(ret == 1 && !err);
+    empty.check(payload);
+    recv(empty, 33);
+    assert(ret == -1 && err == 22);
+    recv(empty, 1, 0, 1000000000);
+    assert(ret == -1 && err == 22);
+    Messages large;
+    large.add(payload); large.add(std::vector<u8>(65508));
+    send(large, 2);
+    assert(ret == 1 && !err);
+    large.check(payload);
+    Messages control;
+    control.add(payload, nullptr, 8);
+    send(control, 1);
+    assert(ret == -1 && err == 95 && udp::message_failures > failures);
+
+    // Purely physical batches retain native handling, including ancillary data.
+    assert(!service.Socket({&ret},{&err},AF_INET,SOCK_DGRAM,0) && ret >= 0);
+    const int physical = ret;
+    const int sends = kernel.command_count[30], receives = kernel.command_count[29];
+    Messages local;
+    local.add(payload, &loopback, 8);
+    assert(!service.SendMMsg({&ret},{&err},{physical,1,0},local.buffer()) && ret == 1);
+    assert(!service.RecvMMsg({&ret},{&err},{physical,1,0,0,0,0},local.buffer()) && ret == 1);
+    assert(kernel.command_count[30] == sends + 1 && kernel.command_count[29] == receives + 1);
+    Messages explicit_peer;
+    explicit_peer.add(payload, &peer);
+    lanywhere::sent_ip = 0;
+    assert(!service.SendMMsg({&ret},{&err},{physical,1,0},explicit_peer.buffer()) && ret == 1);
+    assert(kernel.command_count[30] == sends + 1 && lanywhere::sent_ip == 0x0a0d4321);
+    assert(!service.Close({&ret},{&err},physical) && !ret);
+    std::cout << "PASS UDP mmsg scatter/gather, partial batches, truncation, deadlines, malformed and physical routing" << std::endl;
+}

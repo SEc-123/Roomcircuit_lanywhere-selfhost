@@ -239,6 +239,8 @@ namespace ams::mitm::lanywhere {
         bool g_public = true;  // The saved visibility preference applies to external networks.
 
         RelayQueue g_queue;
+        u64 g_last_game_read_ms = 0;
+        u64 g_last_delivery_ms = 0;
         FragmentAssembly g_fragments;
         Control g_controls[ControlQueueSize];
         size_t g_control_head, g_control_count;
@@ -739,7 +741,8 @@ namespace ams::mitm::lanywhere {
         void EnqueueDatagram(u32 src_ip, u16 src_port, u16 dst_port, const u8 *data, size_t size) {
             if (size > MaxUdpPayload) return;
             std::scoped_lock lk(g_queue_lock);
-            static_cast<void>(g_queue.Push(src_ip, src_port, dst_port, data, size));
+            if (g_queue.Push(src_ip, src_port, dst_port, data, size))
+                g_last_delivery_ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
         }
 
         void Enqueue(const u8 *msg, size_t size) {
@@ -1404,6 +1407,27 @@ namespace ams::mitm::lanywhere {
                 os::WaitThread(&g_thread);
                 os::DestroyThread(&g_thread);
                 g_thread_started = false;
+                // After the worker stops, compare delivery to actual game reads.
+                // Keep disk I/O outside the hot path and outside both locks.
+                if (g_game_id == 0x0100559011740000ULL) {
+                    u32 consumed, dropped;
+                    u64 last_read, last_delivery;
+                    {
+                        std::scoped_lock queue_lock(g_queue_lock);
+                        consumed = g_queue.Consumed();
+                        dropped = g_queue.Dropped();
+                        last_read = g_last_game_read_ms;
+                        last_delivery = g_last_delivery_ms;
+                    }
+                    const u64 now = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+                    Log("rise.flow v=%s seat=%u tx=%u rx=%u read=%u drop=%u rxAgeMs=%lld readAgeMs=%lld",
+                        GITDESCVER, static_cast<unsigned>(g_my_index), g_sent, g_received, consumed, dropped,
+                        last_delivery ? static_cast<long long>(now - last_delivery) : -1LL,
+                        last_read ? static_cast<long long>(now - last_read) : -1LL);
+                    Log("rise.io recvmsg=%u sendmsg=%u failed=%u fionread=%u local=%u",
+                        udp::message_reads.load(), udp::message_writes.load(), udp::message_failures.load(),
+                        udp::size_queries.load(), udp::local_address_queries.load());
+                }
             }
             std::scoped_lock lk(g_lock);
             CloseSockets();
@@ -1516,9 +1540,12 @@ namespace ams::mitm::lanywhere {
             if (R_FAILED(PrepareRelayWorker(s, lk))) return ResultRelayFailed();
             std::memset(g_members, 0, sizeof(g_members));
             g_sent = g_received = 0;
+            udp::message_reads = udp::message_writes = udp::message_failures = 0;
+            udp::size_queries = udp::local_address_queries = 0;
             {
                 std::scoped_lock qlk(g_queue_lock);
                 g_queue.Clear();
+                g_last_delivery_ms = g_last_game_read_ms = 0;
                 g_control_head = g_control_count = 0;
             }
             g_server = server;
@@ -2921,7 +2948,9 @@ namespace ams::mitm::lanywhere {
     ssize_t ReceiveData(u16 port, void *buffer, size_t size, u32 *src_ip, u16 *src_port, bool peek, u32 peer_ip, u16 peer_port) {
         if (g_direct_session.load()) return lanplay::ReceiveData(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
         std::scoped_lock lk(g_queue_lock);
-        return g_queue.Take(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
+        const auto n = g_queue.Take(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
+        if (n >= 0 && !peek) g_last_game_read_ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+        return n;
     }
 
     void DiscardPort(u16 port, u64 through) {
@@ -2931,6 +2960,12 @@ namespace ams::mitm::lanywhere {
         }
         std::scoped_lock lock(g_queue_lock);
         g_queue.DiscardPort(port, through);
+    }
+
+    long NextDataSize(u16 port, u32 peer_ip, u16 peer_port) {
+        if (g_direct_session.load()) return lanplay::NextDataSize(port, peer_ip, peer_port);
+        std::scoped_lock lock(g_queue_lock);
+        return g_queue.NextSize(port, peer_ip, peer_port);
     }
 
     bool HasData(u16 port, u32 peer_ip, u16 peer_port) {

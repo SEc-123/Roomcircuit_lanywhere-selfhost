@@ -12,6 +12,7 @@
 #include "virtual_receive.hpp"
 #include "udp_port_policy.hpp"
 #include "udp_inbox.hpp"
+#include "udp_mmsg.hpp"
 #include "bsd_ipc_abi.hpp"
 #include <cstdio>
 #include <cstring>
@@ -37,7 +38,7 @@ namespace ams::mitm::bsd {
             u64 identity; // Shared by aliases of one socket.
             u64 descriptor_serial; // Unique even when dup reuses a just-closed fd.
             s32 domain, type, protocol;
-            u32 bound_ip;
+            u32 bound_ip, connected_local_ip;
             bool virtual_bound, physical_peer, read_shutdown, write_shutdown, shutdown_exempt;
             u16 bound_port;  // el de bind(): los paquetes de la sala para ese puerto son de este socket
             u32 peer_ip;     // connect() a otro miembro de la sala (UDP): send() va por el servidor
@@ -691,6 +692,38 @@ namespace ams::mitm::bsd {
         R_SUCCEED();
     }
 
+    Result BsdSpyService::Ioctl(sf::Out<s32> ret, sf::Out<s32> error, s32 fd, u32 request, s32 count,
+                                const sf::InAutoSelectBuffer &, const sf::InAutoSelectBuffer &,
+                                const sf::InAutoSelectBuffer &, const sf::InAutoSelectBuffer &,
+                                const sf::OutAutoSelectBuffer &output, const sf::OutAutoSelectBuffer &,
+                                const sf::OutAutoSelectBuffer &, const sf::OutAutoSelectBuffer &) {
+        // Horizon bsd:u command 19 carries four input and four output buffers.
+        constexpr u32 ReadableBytes = 0x4004667f; // FIONREAD, _IOR('f', 127, int)
+        if (request != ReadableBytes || count != 1)
+            return sm::mitm::ResultShouldForwardToSession();
+        const auto socket = UdpSocket(TcpOwner(m_client_info), fd);
+        if (!socket.watchesRoomPort() || !lanywhere::InRoom())
+            return sm::mitm::ResultShouldForwardToSession();
+
+        // Mirror ReceiveVirtual: prefer the next matching room datagram, even
+        // when it is empty. Wildcard sockets can also receive physical traffic.
+        const long next = socket.read_shutdown ? 0 :
+            lanywhere::NextDataSize(socket.bound_port, socket.peer_ip, socket.peer_port);
+        if (next < 0 && !socket.roomReadsOnly())
+            return sm::mitm::ResultShouldForwardToSession();
+        if (output.GetSize() < sizeof(s32)) {
+            ret.SetValue(-1);
+            error.SetValue(22);
+            R_SUCCEED();
+        }
+        udp::size_queries.fetch_add(1, std::memory_order_relaxed);
+        const s32 bytes = next < 0 ? 0 : static_cast<s32>(next);
+        std::memcpy(output.GetPointer(), &bytes, sizeof(bytes));
+        ret.SetValue(0);
+        error.SetValue(0);
+        R_SUCCEED();
+    }
+
     Result BsdSpyService::Fcntl(sf::Out<s32> out_ret, sf::Out<s32> out_errno, s32 fd, s32 cmd, s32 arg) {
         const struct { s32 fd, cmd, arg; } in = { fd, cmd, arg };
         Out out = {};
@@ -1005,10 +1038,12 @@ namespace ams::mitm::bsd {
                 R_TRY(EnsureUdpPort(fd, &port, &err, true));
                 if (!port) { out_ret.SetValue(-1); out_errno.SetValue(err ? err : ErrnoAddr); R_SUCCEED(); }
             }
+            const u32 room_ip = udp && lanywhere::IsVirtual(dst) ? lanywhere::MyIp() : 0;
             std::scoped_lock lk(g_lock);
             auto *s = Find(fd, TcpOwner(m_client_info), false);
-            if (s != nullptr && s->type == 2 && lanywhere::IsVirtual(dst)) {
+            if (s != nullptr && s->type == 2 && room_ip) {
                 UpdateAliases(*s, [&](SocketStats &alias) {
+                    alias.connected_local_ip = room_ip;
                     alias.peer_ip = dst;
                     alias.peer_port = ntohs(a->sin_port);
                     alias.physical_peer = false;
@@ -1034,6 +1069,7 @@ namespace ams::mitm::bsd {
         WriteLine("[%016lx] connect(fd %d, %s) = %d (errno %d)", m_client_info.program_id.value, fd, FormatAddr(a, sizeof(a), addr.GetPointer(), addr.GetSize()), out.ret, out.err);
         if (out.ret == 0) {
             if (auto *socket = Find(fd, TcpOwner(m_client_info), false)) UpdateAliases(*socket, [&](SocketStats &alias) {
+                alias.connected_local_ip = 0;
                 alias.peer_ip = 0;
                 alias.peer_port = 0;
                 alias.physical_peer = addr.GetSize() >= 2 && static_cast<const u8 *>(addr.GetPointer())[1] != AF_UNSPEC;
@@ -1124,8 +1160,9 @@ namespace ams::mitm::bsd {
         tcpstream::Endpoint local{};
         if(tcpstream::Global().Addresses(TcpOwner(m_client_info),fd,&local,nullptr)){TcpAddress(addr,local);ret.SetValue(0);error.SetValue(0);length.SetValue(16);R_SUCCEED();}
         const auto udp = UdpSocket(TcpOwner(m_client_info), fd);
-        if (udp.used && udp.virtual_bound) {
-            TcpAddress(addr, {udp.bound_ip, udp.bound_port});
+        if (udp.used && (udp.virtual_bound || (udp.peer_ip && udp.connected_local_ip && !udp.bound_ip))) {
+            ::ams::mitm::udp::local_address_queries.fetch_add(1, std::memory_order_relaxed);
+            TcpAddress(addr, {udp.virtual_bound ? udp.bound_ip : udp.connected_local_ip, udp.bound_port});
             ret.SetValue(0); error.SetValue(0); length.SetValue(16); R_SUCCEED();
         }
         tcpstream::Forward forward(m_forward_service.get(),TcpDispatch);const tcpstream::IpcBuffer b{addr.GetPointer(),addr.GetSize(),true};const auto r=forward.Call(16,&fd,sizeof(fd),&b,1,true);R_TRY(r.ipc);ret.SetValue(r.ret);error.SetValue(r.error);length.SetValue(r.length);R_SUCCEED();
@@ -1185,37 +1222,154 @@ namespace ams::mitm::bsd {
         if(gate.handled){R_TRY(gate.result.ipc);ret.SetValue(gate.result.ret);error.SetValue(gate.result.error);R_SUCCEED();}
         const tcpstream::IpcBuffer b{const_cast<u8*>(data.GetPointer()),data.GetSize(),false};const auto r=forward.Call(24,&fd,sizeof(fd),&b,1);R_TRY(r.ipc);ret.SetValue(r.ret);error.SetValue(r.error);R_SUCCEED();
     }
-    Result BsdSpyService::RecvMMsg(sf::Out<s32> ret,sf::Out<s32> error,tcpstream::NativeRecvMmsgData input,const sf::OutMapAliasBuffer &buffer) {
+    Result BsdSpyService::RecvMMsg(sf::Out<s32> ret, sf::Out<s32> error, tcpstream::NativeRecvMmsgData input,
+                                   const sf::OutMapAliasBuffer &buffer) {
         const auto owner = TcpOwner(m_client_info);
-        const auto udp = UdpSocket(owner, input.fd);
-        if (udp.roomReadsOnly() && !lanywhere::InRoom()) {
-            ret.SetValue(-1);
-            error.SetValue(ErrnoHost);
-            R_SUCCEED();
+        const auto socket = UdpSocket(owner, input.fd);
+        if (tcpstream::Global().GetStatus(owner, input.fd).state != tcpstream::State::Unmanaged) {
+            ret.SetValue(-1); error.SetValue(95); R_SUCCEED();
         }
-        if (tcpstream::Global().GetStatus(owner, input.fd).state != tcpstream::State::Unmanaged ||
-            (udp.used && lanywhere::InRoom())) {
-            ret.SetValue(-1);
-            error.SetValue(95);
-            R_SUCCEED();
+        if (!socket.roomReadsOnly() && (!socket.watchesRoomPort() || !lanywhere::InRoom())) {
+            Out out{};
+            R_TRY(serviceDispatchInOut(m_forward_service.get(), 29, input, out,
+                .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                .buffers = {{buffer.GetPointer(), buffer.GetSize()}}));
+            ret.SetValue(out.ret); error.SetValue(out.err); R_SUCCEED();
         }
-        Out out{};R_TRY(serviceDispatchInOut(m_forward_service.get(),29,input,out,.buffer_attrs={SfBufferAttr_HipcMapAlias|SfBufferAttr_Out},.buffers={{buffer.GetPointer(),buffer.GetSize()}}));ret.SetValue(out.ret);error.SetValue(out.err);R_SUCCEED();
+
+        udp::message_reads.fetch_add(1, std::memory_order_relaxed);
+        s32 done = 0;
+        auto finish = [&](s32 err) {
+            if (err && err != NativeAgain) udp::message_failures.fetch_add(1, std::memory_order_relaxed);
+            ret.SetValue(!done && err ? -1 : done);
+            error.SetValue(done ? 0 : err);
+        };
+        if (!lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+        mmsg::Cursor in{buffer.GetPointer(), buffer.GetSize()};
+        size_t largest;
+        if (input.seconds < 0 || input.seconds > 86400 || input.nanoseconds < 0 || input.nanoseconds >= 1000000000 ||
+            !mmsg::Validate(in, input.vlen, largest, [](const mmsg::Message &) {})) {
+            finish(22); R_SUCCEED();
+        }
+        auto payload = mmsg::Scratch(largest);
+        if (!payload) { finish(105); R_SUCCEED(); }
+        in.Skip(1);
+        auto *out = in.data;
+        const auto start = os::GetSystemTick();
+        const s64 deadline = input.seconds * 1000 + (input.nanoseconds + 999999) / 1000000;
+        bool immediate = (input.flags & NativeDontWait) != 0;
+        s64 socket_timeout = 0;
+        if (deadline && !immediate) {
+            tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
+            const auto flags = forward.Flags(input.fd);
+            R_TRY(flags.ipc);
+            if (flags.ret < 0) { finish(flags.error); R_SUCCEED(); }
+            immediate = (flags.ret & NativeNonblock) != 0;
+            if (!immediate) {
+                const auto timeout = forward.Timeout(input.fd, false, &socket_timeout);
+                R_TRY(timeout.ipc);
+                if (timeout.ret < 0) { finish(timeout.error); R_SUCCEED(); }
+            }
+        }
+        while (done < input.vlen) {
+            mmsg::Message msg;
+            if (!msg.Parse(in) || msg.capacity > largest) { finish(22); R_SUCCEED(); }
+            const size_t size = std::min(msg.capacity + 1, mmsg::MaxPayload);
+            tcpstream::NativeAddress address{};
+            u32 length = 0;
+            s32 bytes = -1, err = 0;
+            const auto record_start = os::GetSystemTick();
+            for (;;) {
+                if (UdpSocket(owner, input.fd).descriptor_serial != socket.descriptor_serial) {
+                    finish(9); R_SUCCEED();
+                }
+                if (!lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+                // Only an explicit batch timeout needs extra deadline accounting.
+                // The ordinary receive path already handles SO_RCVTIMEO and O_NONBLOCK.
+                const s32 flags = (input.flags & ~mmsg::WaitForOne) | ((deadline || immediate) ? NativeDontWait : 0);
+                const Result rc = RecvFrom({&bytes}, {&err}, {&length}, input.fd, flags,
+                    {payload.get(), size}, {address.bytes, sizeof(address)});
+                if (R_FAILED(rc)) { if (!done) return rc; finish(5); R_SUCCEED(); }
+                if (bytes >= 0 || err != NativeAgain || immediate || !deadline) break;
+                const auto now = os::GetSystemTick();
+                if ((now - start).ToTimeSpan().GetMilliSeconds() >= deadline) { finish(0); R_SUCCEED(); }
+                if (socket_timeout && (now - record_start).ToTimeSpan().GetMilliSeconds() >= socket_timeout) break;
+                os::SleepThread(TimeSpan::FromMilliSeconds(1));
+            }
+            if (bytes < 0) { finish(err); R_SUCCEED(); }
+            if (static_cast<size_t>(bytes) > size || length > sizeof(address) ||
+                !msg.Scatter(out, address.bytes, length, payload.get(), bytes)) { finish(22); R_SUCCEED(); }
+            ++done;
+            if (input.flags & mmsg::WaitForOne) immediate = true;
+            if (socket.read_shutdown || (deadline && (os::GetSystemTick() - start).ToTimeSpan().GetMilliSeconds() >= deadline)) break;
+        }
+        finish(0);
+        R_SUCCEED();
     }
-    Result BsdSpyService::SendMMsg(sf::Out<s32> ret,sf::Out<s32> error,tcpstream::NativeSendMmsgData input,const sf::OutMapAliasBuffer &buffer) {
+
+    Result BsdSpyService::SendMMsg(sf::Out<s32> ret, sf::Out<s32> error, tcpstream::NativeSendMmsgData input,
+                                   const sf::OutMapAliasBuffer &buffer) {
         const auto owner = TcpOwner(m_client_info);
-        const auto udp = UdpSocket(owner, input.fd);
-        if (udp.roomReadsOnly() && !lanywhere::InRoom()) {
-            ret.SetValue(-1);
-            error.SetValue(ErrnoHost);
-            R_SUCCEED();
+        const auto socket = UdpSocket(owner, input.fd);
+        if (tcpstream::Global().GetStatus(owner, input.fd).state != tcpstream::State::Unmanaged) {
+            ret.SetValue(-1); error.SetValue(95); R_SUCCEED();
         }
-        if (tcpstream::Global().GetStatus(owner, input.fd).state != tcpstream::State::Unmanaged ||
-            (udp.used && lanywhere::InRoom())) {
-            ret.SetValue(-1);
-            error.SetValue(95);
-            R_SUCCEED();
+        mmsg::Cursor in{buffer.GetPointer(), buffer.GetSize()};
+        bool virtual_batch = socket.roomReadsOnly();
+        size_t largest = 0;
+        const bool inspect = socket.used && lanywhere::InRoom();
+        const bool valid = inspect && mmsg::Validate(in, input.vlen, largest, [&](const mmsg::Message &msg) {
+            tcpstream::Endpoint endpoint{};
+            if (tcpstream::ReadAddress(msg.name, msg.name_size, &endpoint) && lanywhere::IsVirtual(endpoint.ip))
+                virtual_batch = true;
+        });
+        if (!virtual_batch && (!inspect || valid)) {
+            Out out{};
+            R_TRY(serviceDispatchInOut(m_forward_service.get(), 30, input, out,
+                .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                .buffers = {{buffer.GetPointer(), buffer.GetSize()}}));
+            ret.SetValue(out.ret); error.SetValue(out.err); R_SUCCEED();
         }
-        Out out{};R_TRY(serviceDispatchInOut(m_forward_service.get(),30,input,out,.buffer_attrs={SfBufferAttr_HipcMapAlias|SfBufferAttr_Out},.buffers={{buffer.GetPointer(),buffer.GetSize()}}));ret.SetValue(out.ret);error.SetValue(out.err);R_SUCCEED();
+
+        udp::message_writes.fetch_add(1, std::memory_order_relaxed);
+        s32 done = 0;
+        auto finish = [&](s32 err) {
+            if (err && err != NativeAgain) udp::message_failures.fetch_add(1, std::memory_order_relaxed);
+            ret.SetValue(!done && err ? -1 : done);
+            error.SetValue(done ? 0 : err);
+        };
+        if (!inspect) { finish(ErrnoHost); R_SUCCEED(); }
+        if (!valid) { finish(22); R_SUCCEED(); }
+        auto payload = mmsg::Scratch(largest);
+        if (!payload) { finish(105); R_SUCCEED(); }
+        in.Skip(1);
+        while (done < input.vlen) {
+            mmsg::Message msg;
+            if (!msg.Parse(in) || msg.capacity > largest) { finish(22); R_SUCCEED(); }
+            if (msg.control_size) { finish(95); R_SUCCEED(); }
+            if (msg.capacity > mmsg::MaxPayload) { finish(NativeMessageSize); R_SUCCEED(); }
+            tcpstream::NativeAddress address{};
+            if (msg.name_size) {
+                if (msg.name_size < sizeof(address) || msg.name[1] != AF_INET) { finish(22); R_SUCCEED(); }
+                std::memcpy(address.bytes, msg.name, sizeof(address));
+            } else if (!socket.peer_ip && !socket.physical_peer) {
+                finish(89); R_SUCCEED();
+            }
+            if (!msg.Gather(payload.get(), msg.capacity)) { finish(22); R_SUCCEED(); }
+            if (UdpSocket(owner, input.fd).descriptor_serial != socket.descriptor_serial) {
+                finish(9); R_SUCCEED();
+            }
+            if (!lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+            s32 bytes = -1, err = 0;
+            const Result rc = SendTo({&bytes}, {&err}, input.fd, input.flags, {payload.get(), msg.capacity},
+                                     {address.bytes, msg.name_size ? sizeof(address) : 0});
+            if (R_FAILED(rc)) { if (!done) return rc; finish(5); R_SUCCEED(); }
+            if (bytes < 0) { finish(err); R_SUCCEED(); }
+            std::memcpy(msg.length, &bytes, sizeof(bytes));
+            ++done;
+        }
+        finish(0);
+        R_SUCCEED();
     }
 
 }
