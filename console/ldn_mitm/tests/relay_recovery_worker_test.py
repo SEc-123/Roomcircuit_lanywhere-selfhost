@@ -46,19 +46,31 @@ static bool SendFrame(int,const u8*,size_t){ping_count++;return true;}static voi
 static RecoveryResult Reconnect(){reconnect_calls++;g_recovering=true;if(scenario==8){g_state=RelayState::Idle;g_recovering=false;return RecoveryResult::Cancelled;}if(scenario==9)return RecoveryResult::Expired;return RecoveryResult::TimedOut;}
 static void SetError(const char*s){std::snprintf(stored_error,sizeof(stored_error),"%s",s);g_state=RelayState::Error;}
 static void CloseSockets(){close_calls++;}
-static int poll(pollfd*p,int nfds,int wait){for(int i=0;i<nfds;i++)p[i].revents=0;if(nfds==1){clock_ms+=std::max(1,wait);if(scenario==4){p[0].revents=POLLIN;return 1;}return 0;}
- clock_ms+=1000;outer_polls++;
- if(scenario==7&&outer_polls==1){errno=EINTR;return -1;}
- if((scenario==3&&clock_ms>40000)||(scenario==4&&registration_count)||(scenario==7&&outer_polls>1)){g_state=RelayState::Idle;return 0;}
- if(scenario==3&&ping_count){p[0].revents=POLLIN;return 1;}
- if(scenario==5||scenario==8||scenario==9||scenario==10){p[0].revents=POLLNVAL;return 1;}
- if(scenario==6){p[1].revents=POLLERR;return 1;}
- return 0;}
+static int poll(pollfd *p, int nfds, int wait) {
+ if (nfds != 2 || wait < 0 || wait > 1000) std::abort();
+ p[0].revents = p[1].revents = 0;
+ clock_ms += wait;
+ ++outer_polls;
+ if (scenario == 4 && registration_count && g_recovering) {
+    p[1].revents = POLLIN;
+    return 1;
+ }
+ if (scenario == 7 && outer_polls == 1) { errno = EINTR; return -1; }
+ if ((scenario == 3 && clock_ms > 40000) || (scenario == 4 && registration_count) ||
+     (scenario == 7 && outer_polls > 1)) { g_state = RelayState::Idle; return 0; }
+ if (scenario == 3 && ping_count) { p[0].revents = POLLIN; return 1; }
+ if (scenario == 5 || scenario == 8 || scenario == 9 || scenario == 10) {
+    p[0].revents = POLLNVAL;
+    return 1;
+ }
+ if (scenario == 6) { p[1].revents = POLLERR; return 1; }
+ return 0;
+}
 '''
 post=r'''
 int main(int argc,char**argv){if(argc!=2)return 10;scenario=std::atoi(argv[1]);Worker(nullptr);if(close_calls!=1)return 11;
  switch(scenario){
- case 1:if(!registration_count||reconnect_calls!=1)return 12;puts("PASS: failed UDP re-registration invokes recovery");break;
+ case 1:if(registration_count!=20||clock_ms!=8000||reconnect_calls!=1)return 12;puts("PASS: failed UDP re-registration invokes recovery");break;
  case 2:if(clock_ms<20000||reconnect_calls!=1||ping_count<3)return 13;puts("PASS: absent PONG for 15 seconds from first PING invokes recovery");break;
  case 3:if(reconnect_calls||ping_count<6||clock_ms<40000)return 14;puts("PASS: timely PONGs avoid recovery");break;
  case 4:if(!registration_count||reconnect_calls||g_recovering||g_error[0])return 15;puts("PASS: UDP re-registration succeeds without TCP recovery and clears error");break;

@@ -1,4 +1,5 @@
 #pragma once
+#include "udp_inbox.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -8,9 +9,8 @@
 namespace ams::mitm::lanywhere {
     // Caller serializes access. Both message count and allocated bytes are bounded.
     class RelayQueue {
-        struct Packet { uint16_t dst{}, src{}, size{}; uint32_t ip{}; uint8_t *data{}; };
         static constexpr std::size_t MaxCount = 128, MaxBytes = 256 * 1024, MaxPayloadBytes = 65507;
-        Packet packets[MaxCount]{};
+        udp::Datagram packets[MaxCount]{};
         std::size_t head{}, count{}, bytes{};
     public:
         RelayQueue(const RelayQueue &) = delete;
@@ -32,18 +32,21 @@ namespace ams::mitm::lanywhere {
             auto *copy = static_cast<uint8_t *>(std::malloc(size ? size : 1));
             if (!copy) return false;
             if (size) std::memcpy(copy, data, size);
-            packets[(head + count) % MaxCount] = {dst, src, static_cast<uint16_t>(size), ip, copy};
+            packets[(head + count) % MaxCount] = {ip, src, dst, size, copy, udp::arrival_generation.load(std::memory_order_relaxed)};
             bytes += size; ++count;
             return true;
+        }
+        void DiscardPort(uint16_t port, uint64_t through) {
+            udp::DiscardClosedPort(packets, MaxCount, head, count, bytes, port, through);
         }
         // Returns -1 when empty, otherwise copied byte count. Peek does not consume.
         long Take(uint16_t port, void *buffer, std::size_t size, uint32_t *ip, uint16_t *src, bool peek, uint32_t peer_ip = 0, uint16_t peer_port = 0) {
             for (std::size_t i = 0; i < count; ++i) {
                 auto &p = packets[(head + i) % MaxCount];
-                if (p.dst != port || (peer_ip && (p.ip != peer_ip || p.src != peer_port))) continue;
+                if (p.destination_port != port || (peer_ip && (p.source != peer_ip || p.source_port != peer_port))) continue;
                 const std::size_t n = std::min<std::size_t>(p.size, size);
                 if (n) std::memcpy(buffer, p.data, n);
-                *ip = p.ip; *src = p.src;
+                *ip = p.source; *src = p.source_port;
                 if (peek) return static_cast<long>(n);
                 bytes -= p.size; std::free(p.data);
                 for (std::size_t j = i; j + 1 < count; ++j)
@@ -56,7 +59,7 @@ namespace ams::mitm::lanywhere {
         bool Has(uint16_t port, uint32_t peer_ip = 0, uint16_t peer_port = 0) const {
             for (std::size_t i = 0; i < count; ++i) {
                 const auto &packet = packets[(head + i) % MaxCount];
-                if (packet.dst == port && (!peer_ip || (packet.ip == peer_ip && packet.src == peer_port))) return true;
+                if (packet.destination_port == port && (!peer_ip || (packet.source == peer_ip && packet.source_port == peer_port))) return true;
             }
             return false;
         }

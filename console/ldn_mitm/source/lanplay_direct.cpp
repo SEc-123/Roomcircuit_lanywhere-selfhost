@@ -1,5 +1,6 @@
 /* Direct client for the documented LAN Play wire protocol. GPL-2.0-only. */
 #include "lanplay_direct.hpp"
+#include "udp_inbox.hpp"
 #if defined(__SWITCH__)
 #include "storage_migration.hpp"
 #include "../../../common/roomcircuit_paths.h"
@@ -122,12 +123,7 @@ struct FragmentPacket {
     uint16_t size = 0;
     uint8_t data[1201]{};
 };
-struct Datagram {
-    uint32_t source = 0;
-    uint16_t source_port = 0, destination_port = 0;
-    size_t size = 0;
-    uint8_t *data = nullptr;
-};
+using udp::Datagram;
 struct Peer {
     uint32_t address = 0, real = 0;
     bool fork = false, admitted = false;
@@ -435,7 +431,7 @@ struct Impl {
             return;
         if (size)
             std::memcpy(copy, data, size);
-        packets[(packet_head + packet_count++) % packets.size()] = {source, sport, dport, size, copy};
+        packets[(packet_head + packet_count++) % packets.size()] = {source, sport, dport, size, copy, udp::arrival_generation.load(std::memory_order_relaxed)};
         packet_bytes += size;
         received++;
     }
@@ -2087,6 +2083,13 @@ ssize_t ReceiveData(uint16_t port, void *out, size_t capacity, uint32_t *source,
     }
     errno = EAGAIN;
     return -1;
+}
+void DiscardPort(uint16_t port, uint64_t through) {
+    auto *impl = Peek();
+    if (!impl) return;
+    std::scoped_lock lock(impl->mutex);
+    udp::DiscardClosedPort(impl->packets.data(), impl->packets.size(), impl->packet_head,
+                           impl->packet_count, impl->packet_bytes, port, through);
 }
 bool HasData(uint16_t port, uint32_t peer_ip, uint16_t peer_port) {
     auto *impl = Peek();

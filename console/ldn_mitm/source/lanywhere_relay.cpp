@@ -1227,66 +1227,48 @@ namespace ams::mitm::lanywhere {
             }
         }
 
-        bool RegisterUdpAgain(HeartbeatTracker &heartbeat) {
-            u32 requested;
-            {
-                std::scoped_lock lock(g_lock);
-                if (g_state != RelayState::InRoom) return false;
-                requested = g_udp_features;
-                g_recovering = true;
-                util::Strlcpy(g_error, "Reconnecting to the room.", sizeof(g_error));
-            }
-            u8 features[4]; put32(features, requested);
-            u8 reply[16];
-            const os::Tick start = os::GetSystemTick();
-            s64 next_send = 0;
-            while (true) {
-                {
-                    std::scoped_lock lock(g_lock);
-                    if (g_state != RelayState::InRoom) return false;
-                }
-                const s64 elapsed = (os::GetSystemTick() - start).ToTimeSpan().GetMilliSeconds();
-                if (elapsed >= 3000) return false;
-                if (elapsed >= next_send) {
-                    if (!UdpSend(U_RegisterV2, features, sizeof(features))) return false;
-                    next_send = elapsed + 150;
-                }
-                pollfd p = {g_udp, POLLIN, 0};
-                const int wait_ms = static_cast<int>(std::min<s64>(3000 - elapsed, next_send - elapsed));
-                const int polled = ::poll(&p, 1, wait_ms);
-                if (polled < 0) { if (errno == EINTR) continue; return false; }
-                if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
-                if (p.revents & POLLIN) {
-                    const ssize_t n = UdpReceiveFrom(p.fd, g_server, reply, sizeof(reply));
-                    if (n == 9 && le32(reply) == UdpMagic && reply[4] == U_RegisteredV2 && le32(reply + 5) == requested) {
-                        std::scoped_lock lock(g_lock);
-                        if (g_state != RelayState::InRoom) return false;
-                        g_fragments.Reset(); heartbeat.Reset();
-                        g_recovering = false;
-                        g_error[0] = '\0';
-                        return true;
-                    }
-                }
-            }
+        // Refresh the current UDP route without taking the receive loop away
+        // from game data, fragments, or the TCP control connection.
+        bool RegisterUdpAgain() {
+            // A registration resets upstream reassembly. Serialize with the
+            // whole SendData operation, including every fragment of one send.
+            std::scoped_lock lock(g_lock);
+            if (g_state != RelayState::InRoom) return false;
+            u8 features[4];
+            put32(features, g_udp_features);
+            return UdpSend(U_RegisterV2, features, sizeof(features));
         }
 
         void Worker(void *) {
             u8 buf[9 + 8 + MaxPayload + 64];
             HeartbeatTracker heartbeat;
             TcpLiveness control;
+            u64 registration_deadline = 0;
+            u64 next_registration = 0;
             while (true) {
                 {
                     std::scoped_lock lk(g_lock);
                     if (g_state != RelayState::InRoom) break;
                 }
                 bool lost = false;
+                int wait_ms = 1000;
+                if (registration_deadline) {
+                    const u64 now = static_cast<u64>(os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
+                    if (now >= registration_deadline || (now >= next_registration && !RegisterUdpAgain())) {
+                        registration_deadline = 0;
+                        if (RecoverTransport(heartbeat, control)) continue;
+                        break;
+                    }
+                    if (now >= next_registration) next_registration = now + 150;
+                    wait_ms = static_cast<int>(std::min(registration_deadline, next_registration) - now);
+                }
                 pollfd p[2]{};u64 read_epoch;
                 {
                     std::scoped_lock send_lock(g_send_lock);
                     read_epoch=g_stream_epoch.load();
                     p[0]={g_tcp,POLLIN,0};p[1]={g_udp,POLLIN,0};
                 }
-                const int rc = ::poll(p, 2, 1000);
+                const int rc = ::poll(p, 2, wait_ms);
                 if (rc < 0) {
                     if (errno == EINTR) continue;
                     lost = true;
@@ -1307,6 +1289,16 @@ namespace ams::mitm::lanywhere {
                                     EnqueueDatagram(source, src, dst, data, size);
                                     std::scoped_lock lk(g_lock); g_received++;
                                 });
+                        } else if (registration_deadline && n == 9 && le32(buf) == UdpMagic &&
+                                   buf[4] == U_RegisteredV2 && le32(buf + 5) == g_udp_features) {
+                            std::scoped_lock lock(g_lock);
+                            if (g_state != RelayState::InRoom) break;
+                            // This is the same room and socket. A fragment started
+                            // before this ACK can still complete afterwards.
+                            registration_deadline = 0;
+                            heartbeat.Reset();
+                            g_recovering = false;
+                            g_error[0] = '\0';
                         } else if ((g_udp_features & CapabilityHeartbeat) && n == 9 &&
                                    le32(buf) == UdpMagic && buf[4] == U_HeartbeatAck) {
                             heartbeat.Acknowledge(le32(buf + 5));
@@ -1331,11 +1323,12 @@ namespace ams::mitm::lanywhere {
                 const u64 now_ms = static_cast<u64>(os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
                 if (control.Expired(now_ms)) { lost = true; Log("TCP heartbeat reply timed out"); }
                 if (lost) {
+                    registration_deadline = 0;
                     Log("conexión perdida (poll %d); reconectando", rc);
                     if (RecoverTransport(heartbeat, control)) continue;
                     break;
                 }
-                if ((os::GetSystemTick() - g_last_keepalive).ToTimeSpan() >= KeepAliveInterval) {
+                if (!registration_deadline && (os::GetSystemTick() - g_last_keepalive).ToTimeSpan() >= KeepAliveInterval) {
                     g_last_keepalive = os::GetSystemTick();
                     if (!SendFrame(T_Ping, nullptr, 0)) {
                         Log("no se pudo enviar PING; reconectando");
@@ -1345,10 +1338,13 @@ namespace ams::mitm::lanywhere {
                     control.Sent(now_ms);
                     if (g_udp_features & CapabilityHeartbeat) {
                         if (heartbeat.NeedsRegistration()) {
-                            if (!RegisterUdpAgain(heartbeat)) {
-                                if (RecoverTransport(heartbeat, control)) continue;
-                                break;
-                            }
+                            std::scoped_lock lock(g_lock);
+                            if (g_state != RelayState::InRoom) break;
+                            g_recovering = true;
+                            util::Strlcpy(g_error, "Reconnecting to the room.", sizeof(g_error));
+                            registration_deadline = now_ms + 3000;
+                            next_registration = now_ms;
+                            continue;
                         }
                         const u32 heartbeat_nonce = ++g_heartbeat_sequence;
                         u8 nonce[4]; put32(nonce, heartbeat_nonce);
@@ -2926,6 +2922,15 @@ namespace ams::mitm::lanywhere {
         if (g_direct_session.load()) return lanplay::ReceiveData(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
         std::scoped_lock lk(g_queue_lock);
         return g_queue.Take(port, buffer, size, src_ip, src_port, peek, peer_ip, peer_port);
+    }
+
+    void DiscardPort(u16 port, u64 through) {
+        if (g_direct_session.load()) {
+            lanplay::DiscardPort(port, through);
+            return;
+        }
+        std::scoped_lock lock(g_queue_lock);
+        g_queue.DiscardPort(port, through);
     }
 
     bool HasData(u16 port, u32 peer_ip, u16 peer_port) {

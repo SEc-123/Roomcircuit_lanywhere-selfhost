@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "udp_heartbeat.hpp"
+#include "udp_reassembly.hpp"
 #include "transport_recovery.hpp"
 using namespace ams::mitm::lanywhere;
 using u8 = uint8_t;
@@ -63,12 +64,13 @@ static u16 le16(const u8 *b) { return u16(b[0]) | (u16(b[1])<<8); }
 static void put32(u8 *b, u32 value) { for (unsigned i=0; i<4; ++i) b[i]=value>>(8*i); }
 static void Log(const char *, ...) {}
 static void Enqueue(const u8 *data, size_t size) { assert(size==14 && data[13]==0x5a); enqueued++; }
-static void EnqueueDatagram(u32, u16, u16, const u8 *, size_t) { assert(false); }
-struct Fragments {
-    template<class F> void Push(u32,u16,u16,u32,u16,u16,const u8*,size_t,u64,F) { assert(false); }
-    void Reset() {}
-};
-static Fragments g_fragments;
+static unsigned reassembled = 0;
+static void EnqueueDatagram(u32 ip, u16 src, u16 dst, const u8 *data, size_t size) {
+    assert(mode == 8 && ip == 1 && src == 2 && dst == 3 && size == 1472);
+    assert(std::all_of(data, data + size, [](u8 byte) { return byte == 0x78; }));
+    ++reassembled;
+}
+static FragmentAssembly g_fragments;
 namespace util { void Strlcpy(char *out, const char *in, size_t size) { std::snprintf(out,size,"%s",in); } }
 static void svcSleepThread(long) { std::this_thread::sleep_for(std::chrono::microseconds(10)); }
 static void SetError(const char *text) { util::Strlcpy(g_error,text,sizeof(g_error)); g_state=RelayState::Error; }
@@ -135,6 +137,42 @@ static void peerLoop() {
             const auto size=::recvfrom(peer_udp,packet,sizeof(packet),0,reinterpret_cast<sockaddr *>(&sender),&length);
             assert(size>=9 && le32(packet)==UdpMagic && le32(packet+5)==g_token);
             if(recovered) restored_port=sender.sin_port;
+            if (mode == 8) {
+                // Lose three heartbeat replies. Actual gameplay packets arrive
+                // while the same UDP socket waits for its registration reply.
+                if (packet[4] == U_Heartbeat) continue;
+                assert(packet[4] == U_RegisterV2 && size == 13);
+                const unsigned request = ++registrations;
+                auto emit = [&](const u8 *data, size_t bytes) {
+                    assert(::sendto(peer_udp, data, bytes, 0,
+                        reinterpret_cast<sockaddr *>(&sender), length) == static_cast<ssize_t>(bytes));
+                };
+                u8 small[14]{};
+                put32(small, UdpMagic);
+                small[4] = U_DataIn;
+                small[13] = 0x5a;
+                emit(small, sizeof(small));
+                u8 fragment[21 + 1100]{};
+                put32(fragment, UdpMagic);
+                fragment[4] = U_DataFragmentIn;
+                put32(fragment + 5, 1);
+                fragment[9] = 2;
+                fragment[11] = 3;
+                put32(fragment + 13, request);
+                fragment[17] = 1472 & 255;
+                fragment[18] = 1472 >> 8;
+                std::memset(fragment + 21, 0x78, 1100);
+                emit(fragment, sizeof(fragment));
+                u8 reply[9]{};
+                put32(reply, UdpMagic);
+                reply[4] = U_RegisteredV2;
+                put32(reply + 5, CapabilityHeartbeat | CapabilityFragment);
+                emit(reply, sizeof(reply));
+                fragment[19] = 1100 & 255;
+                fragment[20] = 1100 >> 8;
+                emit(fragment, 21 + 372);
+                continue;
+            }
             if(packet[4]==U_KeepAlive) { keepalives++; continue; }
             assert(packet[4]==U_Register && size==9);
             const unsigned request=++registrations;
@@ -157,7 +195,7 @@ static void peerLoop() {
             ::sendto(peer_udp,ack,5,0,reinterpret_cast<sockaddr *>(&sender),length);
         }
         const s64 elapsed=os::GetSystemTick().ms;
-        if(elapsed >= (mode==6 ? 12000 : 65000)) {
+        if(elapsed >= (mode==6 ? 12000 : mode==8 ? 56000 : 65000)) {
             std::scoped_lock lock(g_lock); g_state=RelayState::Idle;
             stop_peer=true;
         }
@@ -166,6 +204,7 @@ static void peerLoop() {
 int main(int argc,char **argv) {
     assert(argc==2); mode=std::atoi(argv[1]);
     if(mode==4) g_udp_features=CapabilityFragment;
+    if(mode==8) g_udp_features=CapabilityHeartbeat | CapabilityFragment;
     const int listener=::socket(AF_INET,SOCK_STREAM,0);
     assert(listener>=0);
     sockaddr_in control_address{}; control_address.sin_family=AF_INET;
@@ -194,6 +233,11 @@ int main(int argc,char **argv) {
     if(should_recover) assert(enqueued>=4 && restored_port && restored_port!=initial_port);
     if(mode==1 || mode==7) assert(registrations>=8 && enqueued>=8);
     if(mode==4) assert(registrations==0 && keepalives>=8);
+    if (mode == 8) {
+        std::fprintf(stderr, "V2 registrations=%u complete small=%u reassembled=%u\n",
+            registrations.load(), enqueued, reassembled);
+        assert(registrations >= 2 && enqueued == registrations && reassembled == registrations);
+    }
     assert(g_state==RelayState::Idle && !g_error[0]);
     std::printf("PASS real-socket mode %u: registers=%u, control=%u, game=%u, recovery=%u\n",
                 mode,registrations.load(),control_pings.load(),enqueued,reconnect_calls);

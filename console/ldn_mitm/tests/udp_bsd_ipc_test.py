@@ -23,7 +23,27 @@ base = base.replace('const auto e=endpoint(0);if(command==14', '''tcpstream::End
     if(command==14''')
 base = base.replace('a.sin_family=AF_INET;a.sin_addr', 'a.sin_family=disconnected?AF_UNSPEC:AF_INET;a.sin_addr',1)
 base = base.replace('self.virtual_connects++;sockaddr_in a{};', 'self.virtual_connects++;\n    sockaddr_in a{};',1)
-base = base.replace('out.ret=command==13?::bind(fd', '\n#ifdef __APPLE__\n a.sin_len=sizeof(a);\n#endif\n out.ret=command==13?::bind(fd',1)
+# Darwin's connect(AF_UNSPEC) clears a UDP peer but returns EAFNOSUPPORT.
+# Translate the Horizon disconnect request through Darwin's disconnectx and
+# check the real kernel peer, including repeated unconnects.
+base = base.replace('out.ret=command==13?::bind(fd', '''
+#ifdef __APPLE__
+    if (disconnected) {
+        out.ret = ::disconnectx(fd, 0, 0);
+        if (out.ret < 0 && errno == ENOTCONN) out.ret = 0;
+        socklen_t len = sizeof(a);
+        assert(::getpeername(fd, reinterpret_cast<sockaddr*>(&a), &len) < 0 && errno == ENOTCONN);
+        break;
+    }
+    a.sin_len = sizeof(a);
+#endif
+    out.ret=command==13?::bind(fd''',1)
+# Observe the timeout at the actual IPC boundary without depending on wall-clock scheduling.
+base=base.replace('std::map<int,int> sockets;', 'int last_poll_ms=-1; int64_t last_select_us=-1; std::map<int,int> sockets;',1)
+base=base.replace('out.ret=::poll(host,n,ints[1]);','self.last_poll_ms=ints[1];out.ret=::poll(host,n,ints[1]);',1)
+base=base.replace('out.ret=::select(maximum','self.last_select_us=d.null_timeout?-1:d.seconds*1000000+d.microseconds;out.ret=::select(maximum',1)
+base=base.replace('std::map<int,int> sockets;', 'std::function<void(int)> after_close; std::map<int,int> sockets;')
+base=base.replace('if(out.ret==0)self.sockets.erase(id);break;', 'if(out.ret==0){self.sockets.erase(id); if(self.after_close)self.after_close(id);}break;')
 anchor='   case 12:'
 base=base.replace(anchor, r'''
    case 8:case 9:{
@@ -44,7 +64,7 @@ base=base.replace(anchor, r'''
 ''' +anchor,1)
 # Match the full source fields and methods rather than the old TCP-only inert UDP seam.
 base=base.replace('static const char *FormatAddr(char *out,size_t,const void*,size_t){*out=0;return out;}', 'static const char *FormatAddr(char *out,size_t,const void*,size_t){*out=0;return out;}')
-base=base.replace('constexpr s32 ErrnoAddr=99;struct{int poll_calls=0,poll_ready=0;}g_recv;', '''constexpr s32 ErrnoAddr=99,ErrnoAgain=11,ErrnoIo=5,ErrnoFamily=97,ErrnoBuffers=105,ErrnoHost=113;
+base=base.replace('constexpr s32 ErrnoAddr=99;struct{int poll_calls=0,poll_ready=0;}g_recv;', '''constexpr s32 ErrnoAddr=99,ErrnoAgain=11,ErrnoIo=5,ErrnoFamily=97,ErrnoBuffers=105;
 constexpr s32 BsdGetFl=3,BsdPeek=2,BsdDontWait=0x80;
 struct{u32 recv_calls=0,recv_data=0,recv_eagain=0,recvfrom_calls=0,recvfrom_data=0,recvfrom_eagain=0,poll_calls=0,poll_ready=0;u64 bytes=0;}g_recv;
 static u32 g_overflow=0;
@@ -57,6 +77,7 @@ a=base.index('namespace mitm::lanywhere {');b=base.index('namespace mitm::tcpstr
 base=base[:a]+r'''
 namespace mitm::lanywhere {
 static bool room=true;static RelayQueue queue;static int unavailable=0;static u32 sent_ip;static u16 sent_port,sent_source;static std::vector<u8> sent_data;
+static void DiscardPort(u16 port,u64 through){queue.DiscardPort(port,through);}
 static bool InRoom(){return room;}static bool IsVirtual(u32 ip){return (ip>>16)==0x0a0d;}
 static bool HasData(u16 port,u32 peer=0,u16 source=0){return queue.Has(port,peer,source);}
 static ssize_t ReceiveData(u16 port,void *data,size_t size,u32 *ip,u16 *src,bool peek,u32 peer=0,u16 source=0){return queue.Take(port,data,size,ip,src,peek,peer,source);}
@@ -77,7 +98,7 @@ base=base[:a]+'''
  Result SendTo(sf::Out<s32>,sf::Out<s32>,s32,s32,const sf::InAutoSelectBuffer&,const sf::InAutoSelectBuffer&);
 ''' +base[b:]
 fields=source[source.index('        struct Destination {'):source.index('        os::Tick g_last_summary;')]
-helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'void OpenSocketOwner(', 'void CloseSocketOwner(', 'template<class Update> void UpdateAliases(', 'bool DuplicateUdp(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
+helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'void OpenSocketOwner(', 'void RetireSocket(', 'void CloseSocketOwner(', 'template<class Update> void UpdateAliases(', 'void ForgetReusedDescriptor(', 'bool TrackDuplicate(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
 base=base.replace('/* UDP_TABLE_SOURCE */',fields+'\n'+helpers)
 methods=['EnsureUdpPort','Socket','Poll','Select','Recv','RecvFrom','ReceiveVirtual','Fcntl','SetSockOpt','Send','SendTo','Bind','Connect','Listen','Close','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']
 base=base.replace(' Result Socket(', ' Result Listen(sf::Out<s32>,sf::Out<s32>,s32,s32);\n Result Socket(',1)

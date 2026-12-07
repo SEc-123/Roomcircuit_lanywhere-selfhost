@@ -95,7 +95,7 @@ struct Proxy::Impl {
     SendFunction send;void *user;
     GameSession session{};
     bool binding_claimed=false;
-    uint64_t next_ticket=1,next_object=1;
+    uint64_t next_ticket=1,next_object=1,next_alias=1;
     uint32_t next_id=1;size_t next_stream=0;
     uint64_t wire_credit=WireBurst,credit_at=Now(),credit_remainder=0;
     struct Object {
@@ -103,7 +103,7 @@ struct Proxy::Impl {
         uint64_t id=0,ticket=0;Owner owner{};int type=0,refs=0,backlog=1,error=0,pending_error=0;
         Endpoint local{},peer{};State state=State::Unmanaged;
     } objects[MaxSockets];
-    struct Alias {bool used=false;Owner owner{};int fd=-1;uint64_t object=0;} aliases[MaxSockets];
+    struct Alias {bool used=false;Owner owner{};int fd=-1;uint64_t object=0,serial=0;} aliases[MaxSockets];
     struct Client {Owner owner{};unsigned refs=0;} clients[16];
     struct Stream {
         bool used=false,initiator=false,opened=false,legacy=false,open_pending=false,ack_pending=false,
@@ -184,10 +184,11 @@ struct Proxy::Impl {
         for(auto &o:objects)if(!o.used){object=&o;break;}
         if(!slot||!object)return false;
         *object=Object{};object->used=true;object->id=next_object++;object->owner=owner;object->type=type&0xff;object->refs=1;
-        *slot={true,owner,fd,object->id};return true;
+        *slot={true,owner,fd,object->id,next_alias++};return true;
     }
-    void CloseAlias(Owner owner,int fd){
+    void CloseAlias(Owner owner,int fd,uint64_t expected_serial=0){
         for(auto &a:aliases)if(a.used&&a.fd==fd&&Same(a.owner,owner)){
+            if (expected_serial && expected_serial != a.serial) return;
             auto *o=ById(a.object);a.used=false;if(!o||--o->refs)return;
             for(auto &s:streams)if(s.used){
                 if(s.listener_object==o->id&&!s.accepted)ResetStream(s,Reason::Closed);
@@ -349,8 +350,19 @@ void Proxy::Bound(Owner owner,int fd,Endpoint address){if(!impl)return;std::scop
 void Proxy::AssignedPort(Owner owner,int fd,uint16_t port){if(!impl)return;std::scoped_lock lock(impl->mutex);if(auto *o=impl->Find(owner,fd);o&&!o->local.port)o->local.port=port;}
 void Proxy::ShutdownExempt(Owner owner,int fd,bool exempt){if(!impl)return;std::scoped_lock lock(impl->mutex);if(auto *o=impl->Find(owner,fd))o->shutdown_exempt=exempt;}
 void Proxy::Listening(Owner owner,int fd,int backlog){if(!impl)return;std::scoped_lock lock(impl->mutex);if(auto *o=impl->Find(owner,fd);o&&o->type==SOCK_STREAM){o->listening=true;o->backlog=std::clamp(backlog,1,int(MaxStreams));}}
-bool Proxy::Duplicated(Owner owner,int original,int duplicate){if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,original);if(!o)return false;if(original==duplicate)return true;if(impl->Find(owner,duplicate))impl->CloseAlias(owner,duplicate);for(auto &a:impl->aliases)if(!a.used){a={true,owner,duplicate,o->id};o->refs++;return true;}return false;}
-void Proxy::Closed(Owner owner,int fd){if(!impl)return;std::scoped_lock lock(impl->mutex);impl->CloseAlias(owner,fd);}
+bool Proxy::Duplicated(Owner owner,int original,int duplicate){if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,original);if(!o)return false;if(original==duplicate)return true;if(impl->Find(owner,duplicate))impl->CloseAlias(owner,duplicate);for(auto &a:impl->aliases)if(!a.used){a={true,owner,duplicate,o->id,impl->next_alias++};o->refs++;return true;}return false;}
+uint64_t Proxy::DescriptorSerial(Owner owner, int fd) const {
+    if (!impl) return 0;
+    std::scoped_lock lock(impl->mutex);
+    for (const auto &alias : impl->aliases)
+        if (alias.used && alias.fd == fd && Same(alias.owner, owner)) return alias.serial;
+    return 0;
+}
+void Proxy::Closed(Owner owner, int fd, uint64_t expected_serial) {
+    if (!impl) return;
+    std::scoped_lock lock(impl->mutex);
+    impl->CloseAlias(owner, fd, expected_serial);
+}
 bool Proxy::IsStreamSocket(Owner owner,int fd)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);return o&&o->type==SOCK_STREAM;}
 bool Proxy::IsListening(Owner owner,int fd)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);auto *o=impl->Find(owner,fd);return o&&o->listening;}
 bool Proxy::IsVirtualDestination(Owner owner,uint32_t ip)const{if(!impl)return false;std::scoped_lock lock(impl->mutex);return impl->Virtual(owner,ip);}

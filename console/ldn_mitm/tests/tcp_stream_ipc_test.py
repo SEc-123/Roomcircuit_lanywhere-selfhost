@@ -14,8 +14,8 @@ sdk=(root/'console/Atmosphere-libs/libstratosphere/include/stratosphere/ncm/ncm_
 sdk_predicate='\n'.join(re.findall(r'inline constexpr const ApplicationId ApplicationId::(?:Start|End)\s*=\s*\{[^}]+\};',sdk))+'\n'+slices.function(sdk,'inline constexpr bool IsApplicationId(const ProgramId &program_id)')
 table = source[source.index('        struct Destination {'):source.index('        os::Tick g_last_summary;')]
 helpers = '\n'.join(slices.function(source, signature) for signature in [
-    'SocketStats *Find(', 'void OpenSocketOwner(', 'void CloseSocketOwner(',
-    'template<class Update> void UpdateAliases(', 'bool DuplicateUdp(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
+    'SocketStats *Find(', 'void OpenSocketOwner(', 'void RetireSocket(', 'void CloseSocketOwner(',
+    'template<class Update> void UpdateAliases(', 'void ForgetReusedDescriptor(', 'bool TrackDuplicate(', 'SocketStats UdpSocket(', 'bool UdpReadable('])
 template = template.replace('/* UDP_TABLE_SOURCE */', table + '\n' + helpers)
 template=template.replace('/* SDK_PREDICATE */',sdk_predicate).replace('/* BSD_PREDICATE */',slices.function(header,'static bool ShouldMitm('))
 with tempfile.TemporaryDirectory(prefix='tcp-actual-ipc-') as tmp:

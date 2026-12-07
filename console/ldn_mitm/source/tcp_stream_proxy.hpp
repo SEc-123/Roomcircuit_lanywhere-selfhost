@@ -43,7 +43,8 @@ public:
     void ShutdownExempt(Owner owner,int fd,bool exempt);
     void Listening(Owner owner,int fd,int backlog);
     bool Duplicated(Owner owner,int original,int duplicate);
-    void Closed(Owner owner,int fd);
+    uint64_t DescriptorSerial(Owner owner, int fd) const;
+    void Closed(Owner owner, int fd, uint64_t expected_serial = 0);
     bool IsStreamSocket(Owner owner,int fd) const;
     bool IsListening(Owner owner,int fd) const;
     bool IsVirtualDestination(Owner owner,uint32_t ip) const;

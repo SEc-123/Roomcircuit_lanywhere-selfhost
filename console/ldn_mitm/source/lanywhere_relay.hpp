@@ -216,6 +216,7 @@ namespace ams::mitm::lanywhere {
     ssize_t ReceiveData(u16 port, void *buffer, size_t size, u32 *src_ip, u16 *src_port, bool peek = false, u32 peer_ip = 0, u16 peer_port = 0);
     // Hay algún paquete esperando para ese puerto.
     bool HasData(u16 port, u32 peer_ip = 0, u16 peer_port = 0);
+    void DiscardPort(u16 port, u64 through);
 
     // Control de ldn (búsqueda, unión y sincronización de grupos) entre miembros de la sala, por la conexión TCP
     // con el servidor: llega entero y en orden. Cada mensaje es [LdnMsg][datos].

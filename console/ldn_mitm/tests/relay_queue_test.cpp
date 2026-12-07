@@ -22,5 +22,14 @@ int main() {
     assert(!q.Has(8));
     for (int i=0;i<129;i++) assert(q.Push(i, 7, 8, data, sizeof(data)));
     assert(q.Take(8, out, sizeof(out), &ip, &port, false) == 4 && ip == 1);
+    // The ring is wrapped. A later packet on the same port must survive
+    // retirement along with the other destination's existing packet.
+    assert(q.Push(987, 7, 9, data, sizeof(data)));
+    const auto through = ams::mitm::udp::BeginClose();
+    assert(q.Push(321, 7, 8, data, sizeof(data)));
+    q.DiscardPort(8, through);
+    assert(q.Take(8, out, sizeof(out), &ip, &port, false) == 4 && ip == 321);
+    assert(!q.Has(8));
+    assert(q.Take(9, out, sizeof(out), &ip, &port, false) == 4 && ip == 987);
     q.Clear();
 }
