@@ -174,11 +174,26 @@ async function lanClient(port, ip) {
     const socket = dgram.createSocket('udp4');
     const answers = [], syncs = [], datagrams = [], destinations = [], fragments = [];
     let connection;
+    const relayFragments = new Map();
     function send(packet) {
         socket.send(Buffer.concat([Buffer.from([Lan.P.IPV4]), packet]), port, '127.0.0.1');
     }
     socket.on('message', message => {
-        if (message[0] === Lan.P.IPV4_FRAG) { fragments.push(message.subarray(1)); return; }
+        if (message[0] === Lan.P.IPV4_FRAG) {
+            const fragment = message.subarray(1);
+            assert(fragment.length >= 16);
+            assert.equal(fragment.readUInt32BE(4), ip);
+            const key = fragment.subarray(0, 10).toString('hex');
+            const part = fragment[10], total = fragment[11], size = fragment.readUInt16BE(12);
+            assert(total && part < total && size === fragment.length - 16);
+            let pending = relayFragments.get(key);
+            if (!pending) relayFragments.set(key, pending = Array(total));
+            assert.equal(pending.length, total);
+            pending[part] = Buffer.from(fragment.subarray(16));
+            if (pending.filter(Boolean).length < total) return;
+            relayFragments.delete(key);
+            message = Buffer.concat([Buffer.from([Lan.P.IPV4]), ...pending]);
+        }
         if (message[0] !== Lan.P.IPV4) return;
         const packet = Lan.parseIpv4(message.subarray(1));
         if (!packet) return;
@@ -413,7 +428,7 @@ test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native t
     assert.deepEqual(routed.subarray(Ryu.SIZE.PROXY_DATA), mobile);
     await host.waitData(mobile);
     await until(() => take(legacy2.datagrams, data => data.equals(mobile)), 'routed broadcast did not reach LAN peer');
-    assert.equal(legacy2.destinations.find(row => row.payload.equals(mobile)).dst, legacy2.ip);
+    assert.equal(legacy2.destinations.find(row => row.payload.equals(mobile)).dst, BCAST);
 
     lan.sendFragments(Lan.GATEWAY_IP);
     const fragments = await emu.wait(Ryu.TYPE.PROXY_DATA);
