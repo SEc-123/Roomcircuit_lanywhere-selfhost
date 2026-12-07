@@ -126,6 +126,16 @@ class Emu {
     sendIp(pkt) { this.raw(L.P.IPV4, pkt); }
     udp(dst, sport, dport, data) { this.sendIp(L.udpPacket(this.ip, sport, dst, dport, data)); }
     onMsg(m) {
+        if (m[0] === L.P.IPV4_FRAG) {
+            const p=m.subarray(1), id=p.readUInt16BE(8), part=p[10], total=p[11];
+            const len=p.readUInt16BE(12), key=p.subarray(0,10).toString('hex');
+            const store=(this.relayParts ||= new Map());
+            let pending=store.get(key);
+            if (!pending) store.set(key,pending=Array(total));
+            pending[part]=Buffer.from(p.subarray(16,16+len));
+            if (pending.filter(Boolean).length < total) return;
+            store.delete(key);m=Buffer.concat([Buffer.from([L.P.IPV4]),...pending]);
+        }
         if (m[0] !== L.P.IPV4) return;
         this.maxMsg = Math.max(this.maxMsg || 0, m.length);
         let p = L.parseIpv4(m.subarray(1));
@@ -267,7 +277,7 @@ async function main() {
         assert.ok(d2b.src === host13 && d2b.dst === L.BCAST);
         host.sendData(host13 | 255, 12345, 12345, 'directed to emulator');
         const routed = await until(() => emu.udpIn.find(x => x.text === 'directed to emulator'), 3000, 'directed broadcast');
-        assert.equal(routed.dst, emu.ip);
+        assert.equal(routed.dst, L.BCAST);
         emu.udp(emu.ip | 255, 12345, 12345, Buffer.from('directed to console'));
         const fromEmu = await until(() => host.data.shift(), 3000, 'directed reply');
         assert.equal(fromEmu.subarray(13).toString(), 'directed to console');

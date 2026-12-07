@@ -57,6 +57,25 @@ static void testRecipients() {
     assert(push(udp::Delivery::Broadcast));
     assert(take(0)==2); // Standalone transport consumer with no BSD listeners.
 }
+static void testEqualSpecificity() {
+    using namespace ams::mitm;
+    for (bool connected : {false, true}) {
+        lanywhere::RelayQueue queue;
+        const uint64_t first = udp::ListenerKey(40, 0), second = udp::ListenerKey(41, 1);
+        const uint8_t payload = 42;
+        uint8_t out; uint32_t source; uint16_t sport;
+        for (auto key : {first, second}) udp::listeners.Set(key, 5000, connected ? 12 : 0, connected ? 6000 : 0, false);
+        const auto read = [&](uint64_t key) { return queue.Take(5000, &out, 1, &source, &sport, false, 0, 0, key); };
+        // Equal matches have one stable unicast owner. Poll/read order cannot
+        // change that owner. A broadcast still belongs to both listeners.
+        assert(queue.Push(12, 6000, 5000, &payload, 1, udp::Delivery::Unicast));
+        assert(read(second) == -1 && read(first) == 1);
+        assert(queue.Push(12, 6000, 5000, &payload, 1, udp::Delivery::Broadcast));
+        assert(read(second) == 1 && read(first) == 1);
+        assert(read(second) == -1 && read(first) == -1);
+        for (auto key : {first, second}) udp::listeners.Set(key, 0, 0, 0, false);
+    }
+}
 static void testRecipientStorageBudget() {
     using namespace ams::mitm;
     lanywhere::BasicRelayQueue<2, 512, false> queue;
@@ -90,6 +109,7 @@ static void testRecipientStorageBudget() {
 int main() {
     testRecipients();
     testRecipientStorageBudget();
+    testEqualSpecificity();
     using ams::mitm::lanywhere::RelayQueue;
     RelayQueue q;
     const uint8_t data[] = {1,2,3,4};

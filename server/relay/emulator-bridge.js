@@ -130,10 +130,10 @@ function create({ rooms, frame, forwardData, isOpen, allocateIp, memberAt, pause
                 }
                 return true;
             },
-            data(from, dst, data) {
+            data(from, dst, data, _routeLanPeers = false, deliveryBroadcast = false) {
                 const payload = Buffer.from(data.subarray(4));
                 count(payload.length + 28);
-                return notify(onData, { src: from.ip, dst, sport: data.readUInt16LE(0),
+                return notify(onData, { src: from.ip, dst: deliveryBroadcast ? BCAST : dst, sport: data.readUInt16LE(0),
                     dport: data.readUInt16LE(2), payload });
             },
             onLeave(_reason, member) {

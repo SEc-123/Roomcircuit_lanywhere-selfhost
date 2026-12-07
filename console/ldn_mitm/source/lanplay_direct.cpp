@@ -2043,12 +2043,15 @@ bool SendData(uint32_t destination, uint16_t sport, uint16_t dport, const void *
     std::scoped_lock lock(impl->mutex);
     if (!impl->active || !impl->joined || size > GameBytes)
         return false;
+    const bool assigned = destination == impl->self || impl->PeerFor(destination) >= 0;
+    const uint32_t host = impl->peers[0].address;
+    const bool broadcast = destination == Broadcast || destination == UINT32_MAX ||
+        (!assigned && (destination == (impl->self | 255u) || (host && destination == (host | 255u))));
     bool sent = false;
     for (const auto &peer : impl->peers) {
         if (!peer.address || peer.address == impl->self || !peer.admitted ||
-            (destination != Broadcast && destination != UINT32_MAX && destination != peer.address))
+            (!broadcast && destination != peer.address))
             continue;
-        const bool broadcast = destination == Broadcast || destination == UINT32_MAX;
         const bool ok = peer.fork ? impl->ForkData(peer.address, sport, dport, data, size, broadcast)
                                   : impl->Udp(broadcast ? Broadcast : peer.address, sport, dport, data, size,
                                               0, broadcast ? peer.address : 0);

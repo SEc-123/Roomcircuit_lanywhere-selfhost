@@ -479,26 +479,33 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                 if (type === StreamWire.RESPONSE && vs.forkTcp) return vs.forkTcp.receiveControl(body);
                 return onFrame(vs, type, body);
             },
-            data: (from, dst, portsPayload, routeLanPeers = false) => {
+            data: (from, dst, portsPayload, routeLanPeers = false, deliveryBroadcast = false) => {
                 // Ordinary LAN-to-LAN packets already travel on the raw path.
                 // A mobile unicast addressed to the gateway only travels through its room.
                 if ((from.socket?.lanPlayPeer && !routeLanPeers) || byIp.get(ip13) !== vs.endpoint) return;
                 const sport = portsPayload.readUInt16LE(0), dport = portsPayload.readUInt16LE(2);
                 // One LAN Play endpoint may serve devices in different rooms.
                 // A routed fan-out addresses each admitted device individually.
-                const to = routeLanPeers || dst === ip13 ? ip13 : BCAST;
+                const to = ip13;
+                const broadcast = deliveryBroadcast || dst === BCAST || dst === 0xffffffff;
                 traffic.down++; traffic.downBytes += portsPayload.length - 4;
                 traffic.downMax = Math.max(traffic.downMax, portsPayload.length - 4);
                 const b = vs.member && bridges.get(vs.member.room.code);
                 const real = b?.fork?.realByVirtual.get(ip13);
                 if (real) {
-                    const payload = Fork.wrap(from.ip, to === BCAST ? 0xffffffff : real, portsPayload.subarray(4));
+                    const payload = Fork.wrap(from.ip, broadcast ? 0xffffffff : real, portsPayload.subarray(4));
                     if (!payload) { dataUnsupported(from, 'Fork network supports UDP payloads up to 1472 bytes'); return; }
                     const queued = sendForkIp(byIp.get(ip13), Fork.addIpId(udpPacket(from.ip, sport, to, dport, payload), Fork.GAME_V2));
                     if (!queued) dataUnsupported(from, 'Fork network data queue is full');
                     return queued;
                 }
-                return sendTo(byIp.get(ip13), P.IPV4, udpPacket(from.ip, sport, to, dport, portsPayload.subarray(4)));
+                const packet = udpPacket(from.ip, sport, broadcast ? BCAST : to, dport, portsPayload.subarray(4));
+                if (!broadcast) return sendTo(byIp.get(ip13), P.IPV4, packet);
+                // The transport envelope targets one admitted device while the
+                // inner IP destination retains the local broadcast semantics.
+                const parts = packet.length > MAX_WIRE_IPV4 ? fragmentIpv4(packet) : [packet];
+                for (const part of parts) if (!sendForkIp(byIp.get(ip13), part, ip13)) return false;
+                return true;
             },
         };
         return vs;
@@ -715,14 +722,15 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         }
     }
     let forkFragmentId = 0;
-    function sendForkIp(client, packet) {
-        if (packet.length <= MAX_WIRE_IPV4) return sendTo(client, P.IPV4, packet);
+    function sendForkIp(client, packet, route = 0) {
+        if (!route && packet.length <= MAX_WIRE_IPV4) return sendTo(client, P.IPV4, packet);
         const pmtu = 1024, total = Math.ceil(packet.length / pmtu);
         if (total > 8) return false;
         const id = forkFragmentId++ & 0xffff;
         for (let part = 0; part < total; part++) {
             const chunk = packet.subarray(part * pmtu, (part + 1) * pmtu);
             const header = Buffer.alloc(16); packet.copy(header,0,12,20);
+            if (route) header.writeUInt32BE(route, 4);
             header.writeUInt16BE(id,8); header[10]=part; header[11]=total;
             header.writeUInt16BE(chunk.length,12); header.writeUInt16BE(pmtu,14);
             if (!sendTo(client,P.IPV4_FRAG,Buffer.concat([header,chunk]))) return false;

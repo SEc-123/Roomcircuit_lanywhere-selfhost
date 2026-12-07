@@ -13,7 +13,7 @@ async function standard(t,{echo='node'}={}) {
  const sock=dgram.createSocket('udp4'),clients=new Map(),ips=new Map();let forwarded=0,maxWire=0;
  sock.on('message',(m,r)=>{ const key=r.address+':'+r.port;clients.set(key,r);
   if(m[0]===2) { if(echo==='rust' && m.length!==5)return; return sock.send(echo==='rust'?m:m.subarray(0,4),r.port,r.address); }
-  if(m[0]!==1)return;const p=L.parseIpv4(m.subarray(1));if(!p)return;
+  const p=m[0]===1?L.parseIpv4(m.subarray(1)):m[0]===3&&m.length>=17?{src:m.readUInt32BE(1),dst:m.readUInt32BE(5)}:null;if(!p)return;
   ips.set(p.src,r);maxWire=Math.max(maxWire,m.length);
   const targets=(p.dst===L.BCAST||p.dst===0xffffffff)?[...clients.values()]:(ips.has(p.dst)?[ips.get(p.dst)]:[...clients.values()]);
   for(const x of targets)if(x&&(x.port!==r.port||x.address!==r.address)){forwarded++;sock.send(m,x.port,x.address);}

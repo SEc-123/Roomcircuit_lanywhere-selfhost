@@ -1394,7 +1394,7 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
         if (m.socket.virtual) {
             // LAN Play may multiplex distinct rooms on one endpoint. Route
             // aliases to admitted devices individually, never to the raw LAN.
-            queued = m.socket.data(member, directed ? NET13_BROADCAST : dst, portsPayload, routeLanPeers || directed);
+            queued = m.socket.data(member, directed ? NET13_BROADCAST : dst, portsPayload, routeLanPeers || directed, broadcast || deliveryBroadcast);
         } else {
             const payload = portsPayload.subarray(4);
             const markBroadcast = (broadcast || deliveryBroadcast) && Boolean(m.udpFeatures & UDP_DELIVERY_KIND);

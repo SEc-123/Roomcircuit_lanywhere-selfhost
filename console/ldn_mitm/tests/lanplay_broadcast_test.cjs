@@ -20,10 +20,11 @@ async function check(driver, flavor) {
         const outside = await create(); outside.cmd('HOST 0x0100000000000001 2'); await outside.wait(()=>outside.last('host'),'outside');
         for (const peer of group) { peer.cmd('LISTENERS'); await peer.wait(()=>peer.last('listeners'),'listeners'); }
         packets.length = 0;
-        for (const size of [64,1472]) {
-            const id = size === 64 ? 710 : 711;
+        for (const [kind,size] of [['all',64],['self',64],['host',1472]]) {
+            const id = kind==='all'?710:kind==='self'?711:712;
             for (const sender of group) {
-                sender.cmd(`UDP 4294967295 ${id} ${size}`);
+                const destination=kind==='all'?0xffffffff:kind==='self'?sender.ip|255:host.ip|255;
+                sender.cmd(`UDP ${destination} ${id} ${size}`);
                 for (const receiver of group.filter(p=>p!==sender)) {
                     await receiver.wait(()=>receiver.events.filter(e=>e.event==='udp'&&e.peer===sender.ip&&e.id===id).length>=2,'both broadcast listeners');
                     const got=receiver.events.filter(e=>e.event==='udp'&&e.peer===sender.ip&&e.id===id);

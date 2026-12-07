@@ -111,7 +111,7 @@ class NativeLanPlayTransport(unittest.TestCase):
                     check=True, timeout=60,
                 )
                 if fixture == "lanplay_multi":
-                    for scenario in ["lanplay_broadcast", "lanplay_stale_heartbeat", "lanplay_membership_churn"]:
+                    for scenario in ["lanplay_broadcast", "lanplay_gateway_broadcast", "lanplay_stale_heartbeat", "lanplay_membership_churn"]:
                         subprocess.run(
                             ["node", str(ROOT / f"console/ldn_mitm/tests/{scenario}_test.cjs"), str(executable)],
                             check=True, timeout=30,
