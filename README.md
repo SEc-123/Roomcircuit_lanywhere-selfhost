@@ -1,11 +1,11 @@
-# RoomCircuit boot test for HOS 23.6.0
+# RoomCircuit compatibility build for HOS 23.6.0
 
-For Switch V1 running Atmosphère 1.12.3 on emuMMC. This ZIP contains the RoomCircuit 0.9.20 background module with the HOS 23.6.0 startup fix.
+This build includes the app, overlay and background module. On newer unsupported firmware, RoomCircuit pauses networking and checks for updates when you open the app.
 
-1. Power off the Switch. Extract the ZIP to the SD card root and merge the `atmosphere` folder.
-2. In `atmosphere/contents/4200000000000010/`, check for `exefs.nsp` and `flags/boot2.flag`.
-3. Boot the same emuMMC and report whether HOME appears in [Issue #10](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/issues/10).
+1. Power off the Switch. Extract the ZIP to the SD card root. Merge the `atmosphere` and `switch` folders and replace matching files.
+2. Boot Atmosphère 1.12.3 on the same HOS 23.6.0 emuMMC.
+3. Open RoomCircuit from the Homebrew Menu. Let me know in [Issue #10](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/issues/10) whether HOME and the RoomCircuit lobby both load.
 
-If startup fails, power off and move `atmosphere/contents/4200000000000010` off the SD card to boot again.
+If startup fails, power off and move `atmosphere/contents/4200000000000010` off the SD card before booting again.
 
-[Source code](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/tree/83e0d928c2d5f3bde8bc091b45fd7c906d693fd2) · [Build instructions](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/tree/83e0d928c2d5f3bde8bc091b45fd7c906d693fd2/scripts/toolchain) · [SDK sources](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/download/v0.9.20/switch-online-0.9.20-sdk-sources.tar)
+[Source code](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/tree/e8a9f22f811bd45250e295b3d955c012a304f58c) · [Build instructions](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/tree/e8a9f22f811bd45250e295b3d955c012a304f58c/scripts/toolchain) · [SDK sources](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/download/v0.9.20/switch-online-0.9.20-sdk-sources.tar)
