@@ -58,6 +58,16 @@
     },
     {
       "component": "console/Atmosphere-libs",
+      "upstream_commit": "5d2753001dca45e0847d2ec95b66cb6376b604eb",
+      "files": [
+        "libstratosphere/include/stratosphere/hos/hos_types.hpp",
+        "libvapours/include/vapours/ams/ams_api_version.h",
+        "libvapours/include/vapours/ams/ams_target_firmware.h"
+      ],
+      "reason": "Recognize HOS 23.6.0 and Atmosphère 1.12.3 during system module startup."
+    },
+    {
+      "component": "console/Atmosphere-libs",
       "files": [
         "libstratosphere/source/os/impl/os_thread_manager_impl.os.horizon.cpp",
         "libstratosphere/include/stratosphere/sf/hipc/sf_hipc_server_manager.hpp",

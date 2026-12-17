@@ -37,9 +37,13 @@ def guard(text):
     return match.group()
 
 
-def run(ref, max_version, accepts_23_5):
+def run(ref):
     target = source(ref, target_path)
     types = source(ref, types_path)
+    api = source(ref, "libvapours/include/vapours/ams/ams_api_version.h")
+    declared = re.search(r"^#define ATMOSPHERE_TARGET_FIRMWARE_CURRENT\s+ATMOSPHERE_TARGET_FIRMWARE_(\d+)_(\d+)_(\d+)$", target, re.M)
+    assert declared, "missing current firmware declaration"
+    max_version = ".".join(declared.groups())
     body = guard(source(ref, guard_path))
     launch = source(ref, shim_path)
     stratosphere = source(ref, shim_hos_path)
@@ -52,6 +56,7 @@ def run(ref, max_version, accepts_23_5):
         work = Path(temp)
         (work / "ams_target_firmware.h").write_text(target)
         (work / "hos_types.hpp").write_text(types)
+        (work / "ams_api_version.h").write_text(api)
         (work / "vapours.hpp").write_text(
             '#pragma once\n#include <cstdint>\nusing u32 = std::uint32_t;\n#include "ams_target_firmware.h"\n'
         )
@@ -67,8 +72,8 @@ def run(ref, max_version, accepts_23_5):
             check=True,
         )
         print(f"source {revision} max={max_version} guard_sha256={hashlib.sha256(body.encode()).hexdigest()}", flush=True)
-        subprocess.run([work / "test", max_version, str(int(accepts_23_5))], check=True)
-    return body
+        subprocess.run([work / "test", max_version], check=True)
+    return body, max_version
 
 
 MOCKS = r'''
@@ -77,6 +82,7 @@ MOCKS = r'''
 #include <mutex>
 #include <string_view>
 #include "hos_types.hpp"
+#include "ams_api_version.h"
 extern "C" {
 #include <switch/runtime/hosversion.h>
 }
@@ -123,27 +129,39 @@ static void check(u32 major, u32 minor, u32 micro, bool should_accept) {
 
 int main(int argc, char **argv) {
     using namespace ams::hos;
-    assert(argc == 3);
-    const bool refreshed = std::string_view(argv[2]) == "1";
-    assert(std::string_view(argv[1]) == (refreshed ? "23.5.0" : "23.0.1"));
-    assert(Version_Max == (refreshed ? ATMOSPHERE_TARGET_FIRMWARE(23, 5, 0)
-                                     : ATMOSPHERE_TARGET_FIRMWARE(23, 0, 1)));
+    assert(argc == 2);
+    const std::string_view maximum = argv[1];
+    assert(maximum == "23.0.1" || maximum == "23.5.0" || maximum == "23.6.0");
+    const bool supports_23_5 = maximum != "23.0.1";
+    const bool supports_23_6 = maximum == "23.6.0";
+    assert(Version_Max == ATMOSPHERE_TARGET_FIRMWARE(ATMOSPHERE_SUPPORTED_HOS_VERSION_MAJOR,
+                                                    ATMOSPHERE_SUPPORTED_HOS_VERSION_MINOR,
+                                                    ATMOSPHERE_SUPPORTED_HOS_VERSION_MICRO));
+    if (supports_23_6) {
+        assert(Version_Max == ATMOSPHERE_TARGET_FIRMWARE(23, 6, 0));
+        assert(ATMOSPHERE_RELEASE_VERSION_MAJOR == 1 && ATMOSPHERE_RELEASE_VERSION_MINOR == 12 &&
+               ATMOSPHERE_RELEASE_VERSION_MICRO == 3);
+    }
     check(19, 0, 1, true);
     check(22, 5, 0, true);
     check(23, 0, 0, true);
     check(23, 0, 1, true);
     check(23, 0, 2, true);
-    check(23, 5, 0, refreshed);
-    check(23, 5, 1, refreshed);
-    check(23, 6, 0, false);
+    check(23, 5, 0, supports_23_5);
+    check(23, 5, 1, supports_23_5);
+    check(23, 6, 0, supports_23_6);
+    check(23, 6, 1, supports_23_6);
+    check(23, 7, 0, false);
     check(24, 0, 0, false);
 }
 '''
 
 assert subprocess.check_output(["git", "-C", args.libnx, "rev-parse", "HEAD"], text=True).strip() == "b156b4774fb2df7b93402169509266da7547fc4c"
 assert not subprocess.check_output(["git", "-C", args.libnx, "status", "--porcelain", "--untracked-files=no"], text=True).strip()
-before = run(args.old_ref, "23.0.1", False)
-after = run(args.new_ref, "23.5.0", True)
+before, old_max = run(args.old_ref)
+after, new_max = run(args.new_ref)
+assert old_max in ("23.0.1", "23.5.0"), "expected a pre-23.6 baseline"
+assert new_max == "23.6.0" or (args.new_ref and old_max == "23.0.1" and new_max == "23.5.0")
 assert before == after, "startup guard implementation changed"
 print("PASS: upstream firmware ceiling changes acceptance; guard and launch order are intact.")
 print("Scope: host mocks the Exosphere response and fatal handling, and compiles the pinned libnx version API. Hardware boot and IPC require a physical Switch.")
