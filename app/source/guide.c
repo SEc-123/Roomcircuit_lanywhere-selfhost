@@ -43,7 +43,7 @@ static const GuidePage pages_zh[] = {
         "打开「更新」，查看当前版本、新版本和更新内容。",
         "关闭游戏后，按 A 下载并安装。",
         "更新完成后，重启回原来的大气层模式。"
-    }, "安装时请保持开机。" },
+    }, "安装时请保持开机。系统版本过新时，打开应用会自动检查兼容更新。" },
     { "自定义节点", {
         "在 config/RoomCircuit/nodes.ini 添加节点。",
         "保存文件后重新打开节点列表。",
@@ -90,7 +90,7 @@ static const GuidePage pages_en[] = {
         "Open Update to see both versions and what's new.",
         "Close the game and press A to download and install.",
         "Restart into the same Atmosphère mode when finished."
-    }, "Keep the console on while installing." },
+    }, "Keep power on. On unsupported firmware, the app checks for updates at launch." },
     { "Custom nodes", {
         "Add nodes to config/RoomCircuit/nodes.ini.",
         "Save the file and reopen the node list.",

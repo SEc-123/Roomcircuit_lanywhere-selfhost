@@ -17,6 +17,10 @@
 
 namespace ams::hos {
 
+    // Optional modules may release their process before constructors or service
+    // registration. The usual fatal check still applies if this hook returns.
+    WEAK_SYMBOL void OnUnsupportedFirmware();
+
     namespace {
 
         constinit os::SdkMutex g_hos_init_lock;
@@ -25,7 +29,11 @@ namespace ams::hos {
 
         Result GetExosphereApiInfo(exosphere::ApiInfo *out) {
             u64 exosphere_cfg;
-            R_TRY_CATCH(spl::impl::GetConfig(std::addressof(exosphere_cfg), spl::ConfigItem::ExosphereApiVersion)) {
+            const Result rc = spl::impl::GetConfig(std::addressof(exosphere_cfg), spl::ConfigItem::ExosphereApiVersion);
+            if (OnUnsupportedFirmware != nullptr && R_FAILED(rc)) {
+                R_RETURN(rc);
+            }
+            R_TRY_CATCH(rc) {
                 R_CATCH_RETHROW(spl::ResultSecureMonitorNotInitialized)
             } R_END_TRY_CATCH_WITH_ABORT_UNLESS;
 
@@ -49,6 +57,9 @@ namespace ams::hos {
         exosphere::ApiInfo GetExosphereApiInfo(bool allow_approximate) {
             exosphere::ApiInfo info = exosphere::ApiInfo{ util::BitPack64{0} };
             #if defined(ATMOSPHERE_OS_HORIZON)
+            // Optional clients cannot hold startup open if HOS cannot be read.
+            constexpr u32 MaxOptionalAttempts = 80;
+            u32 attempts = 0;
             while (true) {
                 if (R_SUCCEEDED(GetExosphereApiInfo(std::addressof(info)))) {
                     break;
@@ -58,6 +69,9 @@ namespace ams::hos {
                     break;
                 }
 
+                if (OnUnsupportedFirmware != nullptr && ++attempts >= MaxOptionalAttempts) {
+                    OnUnsupportedFirmware();
+                }
                 svc::SleepThread(TimeSpan::FromMilliSeconds(25).GetNanoSeconds());
             }
             #else
@@ -113,16 +127,21 @@ namespace ams::hos {
                 const u32 minor = (static_cast<u32>(current) >> 16) & 0xFF;
 
                 const bool is_safely_tryable_version = (current <= hos::Version_Max) || (major == MaxMajor && minor <= MaxMinor);
+                if ((!is_safely_tryable_version || !major) && OnUnsupportedFirmware != nullptr) {
+                    OnUnsupportedFirmware();
+                }
                 AMS_ABORT_UNLESS(is_safely_tryable_version);
             }
 
             /* Ensure that this is a hos version compatible with previous approximations. */
             if (has_prev) {
-                AMS_ABORT_UNLESS(current >= prev);
-
                 const u32 current_major = (static_cast<u32>(current) >> 24) & 0xFF;
                 const u32 prev_major    = (static_cast<u32>(prev) >> 24) & 0xFF;
 
+                if ((current < prev || current_major != prev_major) && OnUnsupportedFirmware != nullptr) {
+                    OnUnsupportedFirmware();
+                }
+                AMS_ABORT_UNLESS(current >= prev);
                 AMS_ABORT_UNLESS(current_major == prev_major);
             }
         }

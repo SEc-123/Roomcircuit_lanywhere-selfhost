@@ -62,8 +62,10 @@ int main(int argc,char **argv) {
     const char *mode=argv[1];int port=atoi(argv[2]);
     const char *destination=argv[3];unsigned size=(unsigned)atoi(argv[4]);
     UpdateNetworkResult result;
-    if(!strcmp(mode,"manifest")) {
-        uint8_t manifest[512];result=update_network_manifest("127.0.0.1",port,manifest,&cancel);
+    if(!strcmp(mode,"manifest") || !strcmp(mode,"hos")) {
+        uint8_t manifest[512];
+        result = !strcmp(mode, "hos") ? update_network_hos_manifest("127.0.0.1", port, manifest, &cancel)
+                                     : update_network_manifest("127.0.0.1", port, manifest, &cancel);
         if(result==UpdateNetworkOk)for(unsigned i=0;i<512;i++)assert(manifest[i]==(i&255));
     } else {
         uint8_t hash[32];memset(hash,0x5a,sizeof(hash));stop_download=!strcmp(mode,"cancel");
@@ -119,11 +121,16 @@ def exercise(binary, folder, name, mode, expected, behavior, size=65539):
                     if behavior == 'busy':
                         sock.sendall(frame(0x85, b'\7busy'))
                         return
-                    if mode == 'manifest':
-                        assert request == b'\x30'
-                        payload = frame(0xb0, bytes(range(256)) * 2)
+                    if mode in ('manifest', 'hos'):
+                        assert request == (b'\x3c' if mode == 'hos' else b'\x30')
+                        reply = 0xbc if mode == 'hos' else 0xb0
+                        payload = frame(reply, bytes(range(256)) * 2)
                         if behavior == 'oversize':
-                            payload = struct.pack('<HB', 514, 0xb0)
+                            payload = struct.pack('<HB', 514, reply)
+                        if behavior == 'short':
+                            payload = frame(reply, bytes(511))
+                        if behavior == 'wrong_opcode':
+                            payload = frame(0xb0, bytes(512))
                         for offset in range(0, len(payload), 11):
                             sock.sendall(payload[offset:offset + 11])
                         return
@@ -147,7 +154,7 @@ def exercise(binary, folder, name, mode, expected, behavior, size=65539):
     subprocess.run([str(binary), mode, str(listener.getsockname()[1]), str(target), str(size), str(expected)], check=True, timeout=10)
     thread.join(timeout=8)
     assert not thread.is_alive() and not errors, errors
-    if mode != 'manifest':
+    if mode not in ('manifest', 'hos'):
         if expected == 0:
             assert target.read_bytes() == bytes(i % 251 for i in range(size))
         else:
@@ -162,6 +169,11 @@ with tempfile.TemporaryDirectory(prefix='update-network-') as temporary:
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror',
                     '-I' + str(ROOT / 'source'), str(directory / 'driver.c'), '-o', str(binary)], check=True)
     exercise(binary, directory, 'partial manifest', 'manifest', 0, 'valid')
+    exercise(binary, directory, 'partial HOS descriptor', 'hos', 0, 'valid')
+    exercise(binary, directory, 'short HOS descriptor', 'hos', 4, 'short')
+    exercise(binary, directory, 'oversized HOS descriptor', 'hos', 4, 'oversize')
+    exercise(binary, directory, 'wrong HOS reply type', 'hos', 4, 'wrong_opcode')
+    exercise(binary, directory, 'unavailable HOS feed', 'hos', 2, 'eof')
     exercise(binary, directory, 'complete chunks', 'download', 0, 'valid')
     exercise(binary, directory, 'flush failure with all chunks received', 'flush_error', 5, 'valid')
     exercise(binary, directory, 'sync failure with all chunks received', 'sync_error', 5, 'valid')

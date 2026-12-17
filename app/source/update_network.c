@@ -122,17 +122,29 @@ static UpdateNetworkResult exchange(int socket_fd, uint8_t command, const uint8_
     return UpdateNetworkOk;
 }
 
-UpdateNetworkResult update_network_manifest(const char *host, uint16_t port, uint8_t manifest[512],
-                                            const atomic_bool *cancel)
+static UpdateNetworkResult request_manifest(const char *host, uint16_t port, uint8_t manifest[512],
+                                            const atomic_bool *cancel, uint8_t command, uint8_t reply)
 {
     int socket_fd;
     UpdateNetworkResult result = open_connection(host, port, cancel, &socket_fd);
     if (result != UpdateNetworkOk) return result;
     size_t received = 0;
-    result = exchange(socket_fd, 0x30, NULL, 0, 0xb0, manifest, 512, &received, cancel);
+    result = exchange(socket_fd, command, NULL, 0, reply, manifest, 512, &received, cancel);
     close(socket_fd);
     if (result == UpdateNetworkOk && received != 512) return UpdateNetworkInvalid;
     return result;
+}
+
+UpdateNetworkResult update_network_manifest(const char *host, uint16_t port, uint8_t manifest[512],
+                                            const atomic_bool *cancel)
+{
+    return request_manifest(host, port, manifest, cancel, 0x30, 0xb0);
+}
+
+UpdateNetworkResult update_network_hos_manifest(const char *host, uint16_t port, uint8_t manifest[512],
+                                                const atomic_bool *cancel)
+{
+    return request_manifest(host, port, manifest, cancel, 0x3c, 0xbc);
 }
 
 UpdateNetworkResult update_network_download(const char *host, uint16_t port, const uint8_t hash[32],

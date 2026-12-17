@@ -6,6 +6,7 @@
 #include "roomcircuit_ultra_thread.hpp"
 #include "../../../common/game_update_compatibility.h"
 #include "../../../common/list_status.h"
+#include "../../../common/roomcircuit_hos.h"
 #include "../../../common/system_language.h"
 #include "../../../common/roomcircuit_paths.h"
 #include <sys/stat.h>
@@ -1139,10 +1140,35 @@ namespace {
         }
     };
 
+    bool unsupportedFirmware() {
+        u32 version = hosversionGet();
+        if (!roomcircuit_hos_valid(version)) {
+            // Ultrahand initializes set:sys, but some overlay loaders omit the HOS version.
+            SetSysFirmwareVersion firmware{};
+            if (R_FAILED(setsysGetFirmwareVersion(&firmware))) return false;
+            version = MAKEHOSVERSION(firmware.major, firmware.minor, firmware.micro);
+        }
+        return roomcircuit_hos_valid(version) && !roomcircuit_hos_supported(version);
+    }
+
+    class FirmwareGui : public tsl::Gui {
+    public:
+        tsl::elm::Element *createUI() override {
+            auto *frame = new tsl::elm::OverlayFrame("RoomCircuit", GITDESCVER);
+            auto *list = new tsl::elm::List();
+            list->addItem(new tsl::elm::CategoryHeader(tr("Unsupported system version", "暂不支持当前系统版本")));
+            list->addItem(new tsl::elm::ListItem(tr("Open RoomCircuit to check for updates.", "打开 RoomCircuit 检查更新。")));
+            frame->setContent(list);
+            return frame;
+        }
+    };
+
     class Overlay : public tsl::Overlay {
+        bool m_unsupported = false;
     public:
         void initServices() override {
-            connectServices();
+            m_unsupported = unsupportedFirmware();
+            if (!m_unsupported) connectServices();
             refreshSystemLanguage();
         }
         void exitServices() override { closeServices(); }
@@ -1152,11 +1178,18 @@ namespace {
             if (roomJobRunning()) return;
             const bool previous = g_chinese;
             refreshSystemLanguage();
+            if (m_unsupported) {
+                if (previous != g_chinese) tsl::swapTo<FirmwareGui>(SwapDepth{UINT32_MAX});
+                return;
+            }
             if (previous != g_chinese) tsl::swapTo<MainGui>(SwapDepth{UINT32_MAX});
             refresh();
         }
         void onHide() override {} // Never leave a room or change settings when hidden.
-        std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MainGui>(); }
+        std::unique_ptr<tsl::Gui> loadInitialGui() override {
+            if (m_unsupported) return initially<FirmwareGui>();
+            return initially<MainGui>();
+        }
     };
 }
 int main(int argc, char **argv) { return tsl::loop<Overlay>(argc, argv); }

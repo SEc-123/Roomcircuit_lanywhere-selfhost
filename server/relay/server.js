@@ -868,7 +868,7 @@ const updates = updateDistribution.create({
 });
 
 function onFrame(socket, type, body) {
-    if (type === updateDistribution.MANIFEST_REQUEST || type === updateDistribution.CHUNK_REQUEST) {
+    if (updateDistribution.isManifestRequest(type) || type === updateDistribution.CHUNK_REQUEST) {
         if (realmId || socket.member || appointmentPush?.has(socket) || !upstreams.isSelf(socket))
             return sendError(socket, E.BAD_REQUEST, 'Update requires an idle connection.');
         if (paused) return sendError(socket, E.PAUSED, PAUSED_TEXT);

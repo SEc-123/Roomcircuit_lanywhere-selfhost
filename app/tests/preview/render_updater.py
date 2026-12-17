@@ -37,9 +37,11 @@ body='''#include <assert.h>
 #include "gfx.h"
 #include "ui_text.h"
 #include "update_core.h"
+#include "../../common/roomcircuit_hos.h"
 #define LANYWHERE_APP_VERSION @APP_VERSION@
 #define SAMPLE_UPDATE_VERSION @FIXTURE_VERSION@
-static bool rollback_pending;
+static bool rollback_pending, update_only;
+static uint32_t current_hos = ROOMCIRCUIT_HOS_MAX + 0x100u;
 '''+constants+'\n'+types+'\n'+function('static const char *screen_title(')+'\n'+function('static void draw_release_note(')+'\n'+function('static void draw_update(')+r'''
 int main(int argc,char **argv) {
     assert(argc==2 && gfx_init());
@@ -48,7 +50,9 @@ int main(int argc,char **argv) {
         ui_set_language(chinese,false);
         for(int screen=0;screen<=UpdateRecoveryBlocked;screen++) {
             UpdateView view={.screen=screen,.completed=37,.total=100};
-            strcpy(view.manifest.version, screen == UpdateCurrent ? LANYWHERE_APP_VERSION : SAMPLE_UPDATE_VERSION);
+            update_only = screen == UpdateNoCompatible || screen == UpdateFailed || screen == UpdateOffered;
+            if(screen == UpdateCurrent) strcpy(view.manifest.version, LANYWHERE_APP_VERSION);
+            if(screen >= UpdateOffered && screen <= UpdateRestart) strcpy(view.manifest.version, SAMPLE_UPDATE_VERSION);
             strcpy(view.manifest.notes_en,"See both versions and what's new before installing an update.");
             strcpy(view.manifest.notes_zh,"在线更新前可查看当前版本、目标版本和更新内容。");
             if(screen==UpdateFailed)view.error="Update server is unavailable. Try again.";

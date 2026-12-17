@@ -5,6 +5,8 @@
 #include "ui_text.h"
 #include "gfx.h"
 #include "relay_config.h"
+#include "module_service.h"
+#include "../../common/roomcircuit_hos.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -29,7 +31,7 @@ static const u32 Error = RGBA(0xEE, 0x8E, 0x88, 0xFF);
 
 typedef enum {
     UpdateChecking, UpdateCurrent, UpdateOffered, UpdateDownloading,
-    UpdateInstalling, UpdateRestart, UpdateFailed, UpdateRecoveryBlocked
+    UpdateInstalling, UpdateRestart, UpdateFailed, UpdateNoCompatible, UpdateRecoveryBlocked
 } UpdateScreen;
 
 typedef struct {
@@ -44,6 +46,8 @@ static Mutex lock;
 static UpdateView state;
 static Thread worker;
 static bool thread_created, socket_ready, canonical_path, canonical_install, initialized;
+static bool update_only;
+static uint32_t current_hos;
 static atomic_bool rollback_pending, must_exit;
 static atomic_bool worker_done, cancel_requested;
 static bool (*installation_allowed)(void *);
@@ -122,21 +126,42 @@ static void finish_worker(void)
 static void check_worker(void *unused)
 {
     (void)unused;
-    uint8_t raw[512];
-    const UpdateNetworkResult result = update_network_manifest(RELAY_PROFILE_IPV4, RELAY_PROFILE_PORT, raw, &cancel_requested);
-    if (result != UpdateNetworkOk) set_state(UpdateFailed, network_error(result));
-    else {
-        UpdateManifest manifest;
-        const UpdateResult valid = update_manifest_parse(raw, LANYWHERE_APP_VERSION, &manifest);
-        if (valid == UPDATE_OK || valid == UPDATE_NO_UPDATE || valid == UPDATE_OLDER) {
-            mutexLock(&lock);
-            state.manifest = valid == UPDATE_OLDER ? (UpdateManifest){0} : manifest;
-            state.screen = valid == UPDATE_OK ? UpdateOffered : UpdateCurrent;
-            state.error = NULL;
-            state.changed = true;
-            mutexUnlock(&lock);
-        } else set_state(UpdateFailed, core_error(valid));
+    uint8_t raw[UPDATE_MANIFEST_SIZE];
+    UpdateManifest manifest = {0};
+    UpdateNetworkResult result = update_network_manifest(RELAY_PROFILE_IPV4, RELAY_PROFILE_PORT, raw, &cancel_requested);
+    UpdateResult valid = UPDATE_INVALID;
+    if (result == UpdateNetworkOk) {
+        valid = update_manifest_parse(raw, LANYWHERE_APP_VERSION, &manifest);
+        if (update_only && valid == UPDATE_OK) {
+            // Both signatures bind the offer to the same version and bundle.
+            result = update_network_hos_manifest(RELAY_PROFILE_IPV4, RELAY_PROFILE_PORT, raw, &cancel_requested);
+            if (result == UpdateNetworkOk) {
+                valid = update_manifest_check_hos(raw, &manifest, current_hos);
+                if (valid == UPDATE_UNSUPPORTED) valid = UPDATE_NO_UPDATE;
+            }
+        }
     }
+    mutexLock(&lock);
+    state.manifest = (UpdateManifest){0};
+    state.error = NULL;
+    if (result != UpdateNetworkOk) {
+        state.screen = UpdateFailed;
+        state.error = network_error(result);
+    } else if (update_only && !roomcircuit_hos_valid(current_hos)) {
+        state.screen = UpdateFailed;
+        state.error = "Reopen RoomCircuit to check compatibility.";
+    } else if (valid == UPDATE_OK) {
+        state.manifest = manifest;
+        state.screen = UpdateOffered;
+    } else if (valid == UPDATE_NO_UPDATE || valid == UPDATE_OLDER) {
+        if (!update_only && valid == UPDATE_NO_UPDATE) state.manifest = manifest;
+        state.screen = update_only ? UpdateNoCompatible : UpdateCurrent;
+    } else {
+        state.screen = UpdateFailed;
+        state.error = core_error(valid);
+    }
+    state.changed = true;
+    mutexUnlock(&lock);
     finish_worker();
 }
 
@@ -147,7 +172,7 @@ static void install_worker(void *unused)
     const UpdateScreen offered = strcmp(manifest.version, LANYWHERE_APP_VERSION) ? UpdateOffered : UpdateCurrent;
     if (!installation_safe()) {
         set_state(UpdateFailed, canonical_path ? "Close the game from HOME, then try again." :
-                                                "Open switch/lanywhere.nro from Album to update.");
+                                                "Open switch/RoomCircuit/RoomCircuit.nro to continue.");
         finish_worker();
         return;
     }
@@ -251,10 +276,11 @@ static bool start_worker(bool install)
 
 static bool running_version_matches(const char *version)
 {
+    if (update_only) return false;
     if (strcmp(version, LANYWHERE_APP_VERSION)) return false;
     if (!roomcircuit_storage_available()) return false;
     Service module;
-    if (R_FAILED(smGetService(&module, "lanywhr"))) return false;
+    if (!roomcircuit_open_module(&module)) return false;
     char runtime[16] = {0};
     Result result = serviceDispatch(&module, UpdateBuildVersionIpc,
         .buffer_attrs = { SfBufferAttr_Out | SfBufferAttr_HipcMapAlias },
@@ -263,10 +289,14 @@ static bool running_version_matches(const char *version)
     return R_SUCCEEDED(result) && memchr(runtime, 0, sizeof(runtime)) && !strcmp(runtime, version);
 }
 
-bool update_ui_initialize(const char *running_path)
+bool update_ui_initialize(const char *running_path, uint32_t hos_version)
 {
     mutexInit(&lock);
     initialized = true;
+    state = (UpdateView){0};
+    rollback_pending = must_exit = false;
+    current_hos = hos_version;
+    update_only = !roomcircuit_hos_supported(current_hos);
     const bool renamed_path = running_path && (!strcmp(running_path, "sdmc:/switch/RoomCircuit/RoomCircuit.nro") ||
         !strcmp(running_path, "/switch/RoomCircuit/RoomCircuit.nro"));
     const bool legacy_path = running_path && (!strcmp(running_path, "sdmc:/switch/lanywhere.nro") ||
@@ -275,7 +305,7 @@ bool update_ui_initialize(const char *running_path)
     canonical_install = renamed_path;
     UpdateResult recovered = UPDATE_OK;
     if (game_closed()) {
-        recovered = update_recover(UpdateRoot);
+        recovered = update_recover_for_hos(UpdateRoot, current_hos);
     } else if (update_transaction_pending(UpdateRoot) != UPDATE_OK) {
         set_state(UpdateRecoveryBlocked, "Close the game from HOME, then try again.");
         return true;
@@ -290,16 +320,28 @@ bool update_ui_initialize(const char *running_path)
                 return true;
             }
         }
-        if ((pending == UPDATE_INSTALLED || pending == UPDATE_RECOVERED) && running_version_matches(version) &&
-            update_acknowledge(UpdateRoot) == UPDATE_OK) {
+        // The module deliberately stays offline on a newer HOS. A verified
+        // transaction for this running app can still finish without IPC.
+        const bool files_only = update_only || (pending == UPDATE_INSTALLED && !roomcircuit_storage_available() &&
+            roomcircuit_module_status() == RoomCircuitModuleAbsent);
+        const bool matches = pending == recovered && (files_only ?
+            canonical_path && !strcmp(version, LANYWHERE_APP_VERSION) : running_version_matches(version));
+        if (matches && update_acknowledge(UpdateRoot) == UPDATE_OK) {
             /* Reopen storage after acknowledging the legacy update journal.
              * The module chooses its data generation only during boot. */
-            if (pending == UPDATE_INSTALLED && (legacy_path || roomcircuit_storage_generation() != 3)) {
+            if (pending == UPDATE_INSTALLED && legacy_path && files_only) {
+                set_state(UpdateRecoveryBlocked, "Open switch/RoomCircuit/RoomCircuit.nro to continue.");
+                return true;
+            }
+            if (!files_only && pending == UPDATE_INSTALLED && (legacy_path || roomcircuit_storage_generation() != 3)) {
                 must_exit = true;
                 set_state(UpdateRestart, NULL);
                 return true;
             }
             state.screen = UpdateChecking;
+        } else if (update_only) {
+            set_state(UpdateRecoveryBlocked, "Move lanywhere/.update off the SD card, then install the complete SD package.");
+            return true;
         } else {
             rollback_pending = recovered == UPDATE_RECOVERED && pending == UPDATE_RECOVERED &&
                 canonical_path && !strcmp(version, LANYWHERE_APP_VERSION);
@@ -307,6 +349,9 @@ bool update_ui_initialize(const char *running_path)
             set_state(UpdateRestart, recovered == UPDATE_RECOVERED ? "Previous files restored. Restart the console." : NULL);
             return true;
         }
+    } else if (recovered == UPDATE_UNSAFE_ROLLBACK || recovered == UPDATE_RECOVERY_REQUIRED) {
+        set_state(UpdateRecoveryBlocked, "Move lanywhere/.update off the SD card, then install the complete SD package.");
+        return true;
     } else if (recovered != UPDATE_OK) {
         set_state(UpdateRecoveryBlocked, "Update recovery needs the complete SD package.");
         return true;
@@ -317,7 +362,7 @@ bool update_ui_initialize(const char *running_path)
         update_cleanup_known_legacy(UpdateRoot, LANYWHERE_APP_VERSION);
     }
     start_worker(false);
-    return false;
+    return update_only;
 }
 
 void update_ui_shutdown(void)
@@ -378,6 +423,7 @@ static const char *screen_title(UpdateScreen screen)
     switch (screen) {
         case UpdateChecking: return "Checking for updates…";
         case UpdateCurrent: return "You are up to date";
+        case UpdateNoCompatible: return "No compatible update yet";
         case UpdateOffered: return "Update available";
         case UpdateDownloading: return "Downloading…";
         case UpdateInstalling: return "Installing…";
@@ -431,7 +477,14 @@ static void draw_update(const UpdateView *view)
     gfx_clear_gradient(BackgroundTop, BackgroundBottom);
     gfx_text(56, 40, 36, Text, "RoomCircuit");
     gfx_text(56, 142, 34, Text, ui_text(screen_title(view->screen)));
-    char version[96];
+    char version[128];
+    if (update_only && view->screen != UpdateRestart) {
+        if (roomcircuit_hos_valid(current_hos)) {
+            snprintf(version, sizeof(version), ui_text("This version of RoomCircuit does not support HOS %u.%u.%u."),
+                     current_hos >> 16, (current_hos >> 8) & 255u, current_hos & 255u);
+            gfx_text_fit(56, 91, 24, Error, version, 1168);
+        } else gfx_text(56, 91, 24, Error, ui_text("Could not read the system version."));
+    }
     if (view->screen == UpdateOffered) {
         gfx_text(56, 204, 23, Dim, ui_text("Current version"));
         gfx_text(56, 238, 38, Text, LANYWHERE_APP_VERSION);
@@ -444,7 +497,7 @@ static void draw_update(const UpdateView *view)
     } else {
         snprintf(version, sizeof(version), "%s  %s", ui_text("Current version"), LANYWHERE_APP_VERSION);
         gfx_text(56, 204, 24, Dim, version);
-        if (view->manifest.version[0] && strcmp(view->manifest.version, LANYWHERE_APP_VERSION) != 0) {
+        if (view->screen != UpdateChecking && view->manifest.version[0] && strcmp(view->manifest.version, LANYWHERE_APP_VERSION) != 0) {
             snprintf(version, sizeof(version), "%s  %s", ui_text("New version"), view->manifest.version);
             gfx_text(56, 244, 24, Dim, version);
         }
@@ -458,13 +511,20 @@ static void draw_update(const UpdateView *view)
         if (view->screen == UpdateInstalling) gfx_text(56, 440, 23, Dim, ui_text("Keep the console on until installation finishes."));
     }
     if (view->screen == UpdateRestart) gfx_text(56, 330, 26, Text, ui_text("Restart into the same Atmosphère mode."));
+    if (view->screen == UpdateNoCompatible) {
+        gfx_text(56, 300, 26, Text, ui_text("Contact the maintainers on GitHub with your system version."));
+        gfx_text(56, 348, 23, Dim, "github.com/SEc-123/Roomcircuit_lanywhere-selfhost/issues");
+    }
     if (view->error) gfx_text_fit(56, view->screen == UpdateOffered ? 569 : 500, 23, Error, ui_text(view->error), 1168);
     gfx_rect(0, 648, 1280, 1, RGBA(0x36, 0x36, 0x36, 0xFF));
     if (view->screen == UpdateOffered) gfx_button(56, 670, "A", ui_text("Download and install"));
+    else if (view->screen == UpdateNoCompatible) gfx_button(56, 670, "A", ui_text("Check updates"));
     else if (view->screen == UpdateCurrent) gfx_button(56, 670, "A", ui_text(view->manifest.version[0] ? "Repair installation" : "Check updates"));
     else if (view->screen == UpdateRestart && rollback_pending) gfx_button(56, 670, "A", ui_text("Repair installation"));
     else if (view->screen == UpdateFailed) gfx_button(56, 670, "A", ui_text("Try again"));
-    if (view->screen != UpdateInstalling && view->screen != UpdateRestart && view->screen != UpdateRecoveryBlocked)
+    if (update_only && view->screen != UpdateInstalling && view->screen != UpdateDownloading)
+        gfx_button(960, 670, "B", ui_text("Exit"));
+    else if (view->screen != UpdateInstalling && view->screen != UpdateRestart && view->screen != UpdateRecoveryBlocked)
         gfx_button(960, 670, "B", ui_text(view->screen == UpdateOffered ? "Later" :
             view->screen == UpdateDownloading ? "Cancel" : "Back"));
     gfx_end();
@@ -476,7 +536,7 @@ bool update_ui_open(PadState *pad, bool (*can_install)(void *), void *context)
     installation_context = context;
     collect_worker();
     const UpdateScreen initial = snapshot().screen;
-    if (!thread_created && (initial == UpdateCurrent || initial == UpdateFailed || initial == UpdateChecking))
+    if (!update_only && !thread_created && (initial == UpdateCurrent || initial == UpdateFailed || initial == UpdateChecking))
         start_worker(false);
     bool dirty = true;
     bool offer_shown = false;
@@ -503,9 +563,10 @@ bool update_ui_open(PadState *pad, bool (*can_install)(void *), void *context)
                     rollback_pending = false;
                     start_worker(false);
                 } else set_state(UpdateRecoveryBlocked, "Update recovery needs the complete SD package.");
-            } else if (view.screen == UpdateFailed || (view.screen == UpdateCurrent && !view.manifest.version[0])) {
+            } else if (view.screen == UpdateFailed || view.screen == UpdateNoCompatible ||
+                       (view.screen == UpdateCurrent && !view.manifest.version[0])) {
                 start_worker(false);
-            } else if (view.screen == UpdateCurrent || (view.screen == UpdateOffered && offer_shown)) {
+            } else if ((!update_only && view.screen == UpdateCurrent) || (view.screen == UpdateOffered && offer_shown)) {
                 start_worker(true);
             }
             dirty = true;

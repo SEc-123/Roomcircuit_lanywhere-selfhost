@@ -195,6 +195,13 @@ Result nsGetApplicationControlData(NsApplicationControlSource source,u64 id,NsAp
 }
 SmServiceName smEncodeName(const char*){return {1};}TipcService*smGetServiceSessionTipc(){static Service s{1};return &s;}
 static SetLanguage mocked_language=SetLanguage_ENUS;
+static u32 loader_firmware = 0;
+static SetSysFirmwareVersion system_firmware{};
+u32 hosversionGet() { return loader_firmware; }
+Result setsysGetFirmwareVersion(SetSysFirmwareVersion *out) {
+    *out = system_firmware;
+    return system_firmware.major ? 0 : 1;
+}
 Result setInitialize(){return 0;}void setExit(){}Result setGetSystemLanguage(u64*out){*out=mocked_language;return 0;}Result setMakeLanguage(u64 code,SetLanguage*out){*out=static_cast<SetLanguage>(code);return 0;}
 u64 armGetSystemTick(){return ticks;}u64 armGetSystemTickFreq(){return 1000;}
 }
@@ -704,6 +711,45 @@ static void testPasscodeGui() {
     assert(!findItem(main_ui.get(), "Game password"));
 }
 
+static void testFirmwareFallback() {
+    for (bool loader_knows_version : {false, true}) {
+        reset();
+        mocked_language = SetLanguage_ENUS;
+        loader_firmware = loader_knows_version ? MAKEHOSVERSION(23, 7, 0) : 0;
+        system_firmware = loader_knows_version ? SetSysFirmwareVersion{} : SetSysFirmwareVersion{24, 0, 0};
+        Overlay overlay;
+        overlay.initServices();
+        auto page = overlay.loadInitialGui();
+        std::unique_ptr<tsl::elm::Element> ui(page->createUI());
+        page->update();
+        assert(findItem(ui.get(), "Unsupported system version"));
+        assert(findItem(ui.get(), "Open RoomCircuit to check for updates."));
+        assert(!findItem(ui.get(), "Reconnect to module"));
+        mocked_language = SetLanguage_ZHHANS;
+        overlay.onShow();
+        assert(tsl::nextGui);
+        ui.reset(tsl::nextGui->createUI());
+        assert(findItem(ui.get(), "暂不支持当前系统版本"));
+        assert(findItem(ui.get(), "打开 RoomCircuit 检查更新。"));
+        assert(!opens && commands.empty());
+        overlay.exitServices();
+        tsl::nextGui.reset();
+    }
+    mocked_language = SetLanguage_ENUS;
+    system_firmware = {};
+    for (u32 version : {MAKEHOSVERSION(23, 5, 0), MAKEHOSVERSION(23, 6, 1), 0u}) {
+        reset();
+        loader_firmware = version;
+        Overlay overlay;
+        overlay.initServices();
+        auto page = overlay.loadInitialGui();
+        std::unique_ptr<tsl::elm::Element> ui(page->createUI());
+        assert(opens == 2 && findItem(ui.get(), "Join room"));
+        overlay.exitServices();
+    }
+    loader_firmware = 0;
+}
+
 static void testFrameworkLanguage() {
     reset(); storage_selection = 3;
     ult::BACK = "返回"; ult::OK = "确定"; g_chinese = true;
@@ -785,6 +831,7 @@ int main(){
  testFullNodeIdentity();
  testStorageHealth();
  testNodeTaskProtocol();
+ testFirmwareFallback();
  testFrameworkLanguage();
  // Selection is only a route to the game's own room search.
  for(u32 c:commands)assert(c!=0&&c!=1&&c!=2&&c!=4&&c!=6&&c!=7&&c!=8&&c!=11&&c!=12);

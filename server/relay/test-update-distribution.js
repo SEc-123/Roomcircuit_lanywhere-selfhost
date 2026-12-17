@@ -11,6 +11,7 @@ const { spawn } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
 const updates = require('./update-distribution');
+const { knownCommand } = require('./inbound-deadline');
 
 async function temporary(t) {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lanywhere-update-'));
@@ -26,11 +27,18 @@ async function install(directory, bytes = crypto.randomBytes(70000)) {
         manifest.writeUInt32LE(value, offset);
     hash.copy(manifest, 36);
     manifest.write('An update', 68); manifest.write('更新', 228);
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+    const hosManifest = Buffer.from(manifest);
+    hosManifest.writeUInt32LE(0x00170600, 388);
+    for (const document of [manifest, hosManifest])
+        crypto.sign(null, document.subarray(0, 448), privateKey).copy(document, 448);
+    const hosFile = path.join(directory, hash.toString('hex') + '.hos.manifest');
+    await fs.writeFile(hosFile, hosManifest);
     const file = path.join(directory, hash.toString('hex') + '.lup');
     await fs.writeFile(file, bytes);
     await fs.writeFile(path.join(directory, 'next.manifest'), manifest);
     await fs.rename(path.join(directory, 'next.manifest'), path.join(directory, 'current.manifest'));
-    return { manifest, bytes, hash, file };
+    return { manifest, bytes, hash, file, hosManifest, hosFile, publicKey };
 }
 
 function request(hash, offset) {
@@ -116,6 +124,50 @@ test('update descriptor stays on immutable package across manifest publication a
     await until(() => server.manager.snapshot().transfers === 0, 'descriptor cleanup');
 });
 
+test('HOS metadata must describe the current release and cannot interfere with legacy updates', async t => {
+    const directory = await temporary(t);
+    const previous = await install(directory), current = await install(directory);
+    const server = await moduleServer(t, directory);
+    const p = await peer(t, server.port);
+    assert(knownCommand(0x3c, Buffer.alloc(0)));
+    assert(!knownCommand(0x3c, Buffer.alloc(1)));
+    p.send(0x3c, Buffer.alloc(1));
+    assert.equal((await p.frame()).body[0], 4);
+
+    async function unavailable() {
+        p.send(0x3c);
+        const result = await p.frame();
+        assert.equal(result.type, 0x85);
+        assert.equal(result.body[0], 11);
+        p.send(0x30);
+        assert.deepEqual(await p.frame(), { type: 0xb0, body: current.manifest });
+    }
+    await fs.unlink(current.hosFile);
+    await unavailable();
+    await fs.symlink(previous.hosFile, current.hosFile);
+    await unavailable();
+    await fs.unlink(current.hosFile);
+    await fs.writeFile(current.hosFile, previous.hosManifest);
+    await unavailable();
+    await fs.writeFile(current.hosFile, current.hosManifest.subarray(0, 511));
+    await unavailable();
+    for (const [offset, value] of [[68, 1], [388, 0], [388, 0x01170600], [392, 1]]) {
+        const invalid = Buffer.from(current.hosManifest);
+        invalid.writeUInt32LE(value, offset);
+        await fs.writeFile(current.hosFile, invalid);
+        await unavailable();
+    }
+    await fs.writeFile(current.hosFile, current.hosManifest);
+    p.send(0x3c);
+    assert.deepEqual(await p.frame(), { type: 0xbc, body: current.hosManifest });
+    p.send(0x31, request(current.hash, 0));
+    assert.equal((await p.frame()).type, 0xb1);
+    p.send(0x3c);
+    assert.equal((await p.frame()).body[0], 4);
+    p.send(0x31, request(current.hash, updates.CHUNK_BYTES));
+    assert.equal((await p.frame()).type, 0xb1);
+});
+
 test('update transfer slots, request sizes, file safety and backpressure are bounded', async t => {
     const directory = await temporary(t), snapshot = await install(directory);
     const server = await moduleServer(t, directory, { maxTransfers: 1, maxPerIp: 1, intervalMs: 100 });
@@ -152,12 +204,25 @@ test('real relay updater socket cannot join rooms and active game connections ca
     const port = await until(() => Number(output.match(/control TCP en (\d+)/)?.[1]), 'relay bind');
     const p = await peer(t, port);
     p.send(0x30); assert.deepEqual(await p.frame(), { type: 0xb0, body: snapshot.manifest });
+    p.send(0x3c);
+    const hos = await p.frame();
+    assert.deepEqual(hos, { type: 0xbc, body: snapshot.hosManifest });
+    assert.deepEqual(hos.body.subarray(0, 388), snapshot.manifest.subarray(0, 388));
+    assert.equal(hos.body.readUInt32LE(388), 0x00170600);
+    for (const doc of [snapshot.manifest, hos.body])
+        assert(crypto.verify(null, doc.subarray(0, 448), snapshot.publicKey, doc.subarray(448)));
+    const direct = await peer(t, port);
+    direct.send(0x3c);
+    assert.deepEqual(await direct.frame(), hos);
+    direct.send(1, Buffer.alloc(40));
+    assert.equal((await direct.frame()).body[0], 4);
     p.send(1, Buffer.alloc(40)); assert.equal((await p.frame()).body[0], 4);
     p.send(5); assert.equal((await p.frame()).type, 0x86);
     p.send(0x31, request(snapshot.hash, 0)); assert.equal((await p.frame()).type, 0xb1);
     const game = await peer(t, port);
     game.send(1, Buffer.alloc(40)); assert.equal((await game.frame()).type, 0x81);
     game.send(0x30); assert.equal((await game.frame()).body[0], 4);
+    game.send(0x3c); assert.equal((await game.frame()).body[0], 4);
     game.send(3); game.send(5); assert.equal((await game.frame()).type, 0x86);
 });
 

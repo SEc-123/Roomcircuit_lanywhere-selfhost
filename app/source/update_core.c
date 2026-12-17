@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "update_core.h"
 #include "../../common/game_identity_sha256.h"
+#include "../../common/roomcircuit_hos.h"
 #include "../../common/update_public_key.h"
 #include <errno.h>
 #include <dirent.h>
@@ -129,17 +130,23 @@ static bool update_crypto_ready(void) {
 #endif
 }
 
+enum { ManifestHosOffset = 388 };
+
+static bool manifest_signature_valid(const uint8_t raw[UPDATE_MANIFEST_SIZE]) {
+    return update_crypto_ready() && crypto_sign_verify_detached(raw + UPDATE_MANIFEST_BODY_SIZE,
+        raw, UPDATE_MANIFEST_BODY_SIZE, UPDATE_VERIFY_PUBLIC_KEY) == 0;
+}
+
 UpdateResult update_manifest_parse(const uint8_t raw[UPDATE_MANIFEST_SIZE],
                                    const char *current_version, UpdateManifest *out) {
     uint32_t current[3];
     if (!raw || !out || !version_parse(current_version, current)) return UPDATE_INVALID;
     memset(out, 0, sizeof(*out));
-    if (!update_crypto_ready() || crypto_sign_verify_detached(raw + UPDATE_MANIFEST_BODY_SIZE,
-            raw, UPDATE_MANIFEST_BODY_SIZE, UPDATE_VERIFY_PUBLIC_KEY) != 0) return UPDATE_SIGNATURE;
+    if (!manifest_signature_valid(raw)) return UPDATE_SIGNATURE;
     if (memcmp(raw, "LNU1", 4) || read32(raw + 4) != UPDATE_FORMAT_VERSION ||
         read32(raw + 20) != UPDATE_FORMAT_VERSION) return UPDATE_UNSUPPORTED;
     if (!display_text(raw + 68, 160) || !display_text(raw + 228, 160)) return UPDATE_INVALID;
-    for (size_t i = 388; i < UPDATE_MANIFEST_BODY_SIZE; i++) if (raw[i]) return UPDATE_INVALID;
+    for (size_t i = ManifestHosOffset; i < UPDATE_MANIFEST_BODY_SIZE; i++) if (raw[i]) return UPDATE_INVALID;
     out->compressed_size = read32(raw + 24); out->raw_size = read32(raw + 28);
     out->file_count = read32(raw + 32);
     if (!out->compressed_size || out->compressed_size > UPDATE_MAX_COMPRESSED ||
@@ -159,6 +166,20 @@ UpdateResult update_manifest_parse(const uint8_t raw[UPDATE_MANIFEST_SIZE],
     memcpy(out->notes_zh, raw + 228, sizeof(out->notes_zh));
     memcpy(out->bundle_sha256, raw + 36, 32); memcpy(out->raw_manifest, raw, UPDATE_MANIFEST_SIZE);
     return comparison < 0 ? UPDATE_OLDER : comparison ? UPDATE_OK : UPDATE_NO_UPDATE;
+}
+
+UpdateResult update_manifest_check_hos(const uint8_t raw[UPDATE_MANIFEST_SIZE],
+                                       const UpdateManifest *offer, uint32_t current_hos) {
+    if (!raw || !offer) return UPDATE_INVALID;
+    if (!manifest_signature_valid(raw)) return UPDATE_SIGNATURE;
+    // A new release can go live between the two requests. Bind the compatibility
+    // declaration to every field of the original signed offer, including the bundle hash.
+    if (memcmp(raw, offer->raw_manifest, ManifestHosOffset)) return UPDATE_INVALID;
+    const uint32_t maximum = read32(raw + ManifestHosOffset);
+    if (!roomcircuit_hos_valid(maximum)) return UPDATE_INVALID;
+    for (size_t i = ManifestHosOffset + sizeof(maximum); i < UPDATE_MANIFEST_BODY_SIZE; i++)
+        if (raw[i]) return UPDATE_INVALID;
+    return roomcircuit_hos_supported_by(current_hos, maximum) ? UPDATE_OK : UPDATE_UNSUPPORTED;
 }
 
 static bool path_join(char path[PATH_MAX], const char *root, const char *relative) {
@@ -719,7 +740,14 @@ static bool rollback(const char *root, Journal *journal) {
     return mark_transaction(root, "rolled-back");
 }
 
-static UpdateResult recover_locked(const char *root) {
+static bool guarded_module_version(const char *text) {
+    uint32_t version[3];
+    if (!version_parse(text, version)) return false;
+    // 0.9.21 is the first module that opts out on a newer HOS.
+    return version[0] > 0 || version[1] > 9 || (version[1] == 9 && version[2] >= 21);
+}
+
+static UpdateResult recover_locked(const char *root, const uint32_t *startup_hos) {
     char path[PATH_MAX]; struct stat info;
     if (!path_join(path, root, TXN)) return UPDATE_INVALID;
     if (lstat(path, &info) != 0) return errno == ENOENT ? UPDATE_OK : UPDATE_IO;
@@ -730,6 +758,17 @@ static UpdateResult recover_locked(const char *root) {
     if (journal.canonical_layout) {
         BridgeJournal bridge;
         if (!bridge_read(root, &bridge, &found) || found) return UPDATE_RECOVERY_REQUIRED;
+    }
+    if (journal.phase == PREPARED && startup_hos && (journal.existed & (1u << BOOT_FLAG_ID)) &&
+        !roomcircuit_hos_supported_by(*startup_hos, (23u << 16) | (5u << 8)) &&
+        !guarded_module_version(journal.old_version)) {
+        // Power can fail after replacing all files but before the commit
+        // marker. Complete only a verified guarded build. Otherwise preserve
+        // the backups and leave the old module's boot flag alone.
+        if (!guarded_module_version(journal.new_version) || !verify_installed(root, &journal, false))
+            return UPDATE_UNSAFE_ROLLBACK;
+        if (!mark_transaction(root, "committed")) return UPDATE_RECOVERY_REQUIRED;
+        journal.phase = COMMITTED;
     }
     if (journal.phase == PREPARED && !rollback(root, &journal)) return UPDATE_RECOVERY_REQUIRED;
     bool old = journal.phase == ROLLED_BACK;
@@ -763,7 +802,12 @@ UpdateResult update_transaction_pending(const char *root) {
 }
 UpdateResult update_recover(const char *root) {
     if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = recover_locked(root);
+    UpdateResult result = recover_locked(root, NULL);
+    atomic_flag_clear(&updater_busy); return result;
+}
+UpdateResult update_recover_for_hos(const char *root, uint32_t current_hos) {
+    if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
+    UpdateResult result = recover_locked(root, &current_hos);
     atomic_flag_clear(&updater_busy); return result;
 }
 UpdateResult update_pending_version(const char *root, char version[32]) {
@@ -876,7 +920,7 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     if (!manifest) return UPDATE_INVALID;
     UpdateResult result = update_manifest_parse(manifest->raw_manifest, manifest->current_version, &verified);
     if (result != UPDATE_OK && result != UPDATE_NO_UPDATE) return result;
-    result = recover_locked(root);
+    result = recover_locked(root, NULL);
     if (result != UPDATE_OK) return result;
     char recovery_path[PATH_MAX];
     struct stat recovery_info;

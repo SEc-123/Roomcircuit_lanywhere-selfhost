@@ -54,6 +54,21 @@ def public_key():
     return bytes.fromhex(''.join(values))
 
 
+def supported_hos_version():
+    header = (ROOT / 'console/Atmosphere-libs/libvapours/include/vapours/ams/ams_api_version.h').read_text()
+    parts = []
+    for component in ('MAJOR', 'MINOR', 'MICRO'):
+        pattern = rf'^#define[ \t]+ATMOSPHERE_SUPPORTED_HOS_VERSION_{component}[ \t]+([0-9]+)[ \t]*$'
+        matches = re.findall(pattern, header, re.MULTILINE)
+        if len(matches) != 1 or int(matches[0]) > 255:
+            raise ValueError('Invalid supported HOS version in Atmosphere-libs')
+        parts.append(int(matches[0]))
+    major, minor, micro = parts
+    if not major:
+        raise ValueError('Invalid supported HOS major version')
+    return (major << 16) | (minor << 8) | micro
+
+
 def note(value):
     encoded = value.encode('utf-8')
     if not encoded or len(encoded) >= 160 or any(ord(c) < 32 for c in value):
@@ -217,15 +232,25 @@ def main():
         body[36:68] = digest
         body[68:228], body[228:388] = note(args.notes_en), note(args.notes_zh)
         manifest = bytes(body) + sign(bytes(body), args.key, args.node)
+        # Keep the v1 manifest byte-identical for installed clients. Sign the
+        # supported HOS separately, against the same release and bundle hash.
+        struct.pack_into('<I', body, 388, supported_hos_version())
+        hos_manifest = bytes(body) + sign(bytes(body), args.key, args.node)
+        hos_target = args.output_dir / (digest.hex() + '.hos.manifest')
         target = args.output_dir / (digest.hex() + '.lup')
         if target.exists():
             if target.is_symlink() or target.read_bytes() != compressed:
                 raise ValueError('Existing hash-addressed update differs')
         else:
             atomic_write(target, compressed)
+        if hos_target.is_symlink() or (hos_target.exists() and hos_target.read_bytes() != hos_manifest):
+            raise ValueError('Existing hash-addressed HOS manifest differs')
+        if not hos_target.exists():
+            atomic_write(hos_target, hos_manifest)
         atomic_write(args.output_dir / 'current.manifest', manifest)
         print(json.dumps({'version': args.version, 'files': count, 'compressed_bytes': len(compressed),
                           'raw_bytes': len(raw), 'sha256': digest.hex(), 'package': str(target.resolve()),
+                          'hos_manifest': str(hos_target.resolve()),
                           'manifest': str((args.output_dir / 'current.manifest').resolve())}, indent=2))
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         parser.exit(1, str(error) + '\n')

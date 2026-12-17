@@ -21,6 +21,7 @@ typedef enum {
     UPDATE_RENAMED_APP_CONFLICT,
     UPDATE_PRIVATE_RECOVERY_CONFLICT,
     UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT,
+    UPDATE_UNSAFE_ROLLBACK,
 } UpdateResult;
 
 typedef struct {
@@ -40,6 +41,9 @@ typedef void (*UpdateProgress)(unsigned completed, unsigned total, void *context
 
 UpdateResult update_manifest_parse(const uint8_t raw[UPDATE_MANIFEST_SIZE],
                                    const char *current_version, UpdateManifest *out);
+/* Check a separate signed HOS descriptor against the parsed offer used for installation. */
+UpdateResult update_manifest_check_hos(const uint8_t raw[UPDATE_MANIFEST_SIZE],
+                                       const UpdateManifest *offer, uint32_t current_hos);
 /* root is the absolute "sdmc:/" on Switch, or an isolated directory in host tests. */
 UpdateResult update_install(const char *root, const UpdateManifest *manifest,
                             const char *compressed_file, UpdateProgress progress, void *context);
@@ -48,6 +52,8 @@ UpdateResult update_install_canonical(const char *root, const UpdateManifest *ma
                                       const char *compressed_file, UpdateProgress progress, void *context);
 /* Call before starting the relay-facing UI. Recovery may require a reboot. */
 UpdateResult update_recover(const char *root);
+/* Startup recovery must not re-enable an older module on incompatible HOS. */
+UpdateResult update_recover_for_hos(const char *root, uint32_t current_hos);
 /* Read-only inspection. An absent or empty transaction directory is clear. */
 UpdateResult update_transaction_pending(const char *root);
 

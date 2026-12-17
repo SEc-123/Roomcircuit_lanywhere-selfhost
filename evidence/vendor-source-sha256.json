@@ -1606,7 +1606,7 @@
     "console/Atmosphere-libs/libstratosphere/source/gpio/server/gpio_server_pad_session_impl.hpp": "98be3d1c15db67db32e8e49c5fd903e4009cf7e0e67cab6ccf7e4bcb52db495d",
     "console/Atmosphere-libs/libstratosphere/source/hid/hid_api.cpp": "e1a8a5ce0b8a2cf9b4024d661da9794b482fc0d9f87748762a419cd5a1f7a131",
     "console/Atmosphere-libs/libstratosphere/source/hos/hos_stratosphere_api.cpp": "d8bca9a494b016a1d023baf60cc5ab3ece2e0d0834c3ee666d6165342a82c1c6",
-    "console/Atmosphere-libs/libstratosphere/source/hos/hos_version_api.cpp": "767a8c5fcd0ea7c94d8fe375b02da6e985e99f0ce73ed297a6cd0146ffec907d",
+    "console/Atmosphere-libs/libstratosphere/source/hos/hos_version_api.cpp": "397bbdbdbc10ad2ecdc6e393044a7c314463edff6ca5c3affeb6d863c6b2de5c",
     "console/Atmosphere-libs/libstratosphere/source/hos/hos_version_api_private.cpp": "8ee20aa07ac58603dd6696c919030a0d13e401d5d7779c7d5f18f4ce81fbd1af",
     "console/Atmosphere-libs/libstratosphere/source/hos/hos_version_api_weak_for_unit_test.cpp": "659d8b247648d9c237beaf434c4a50cd16f21df6dae910e1d2a6a1d2db7e6743",
     "console/Atmosphere-libs/libstratosphere/source/htc/server/driver/htc_driver_manager.hpp": "de492b526b3991ea69765365cd838c8493c7f5b933d37102797b351257c396dd",

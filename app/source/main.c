@@ -12,7 +12,7 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include <switch.h>
-#include <switch/sf/tipc.h>
+#include "module_service.h"
 #include <turbojpeg.h>
 #include "gfx.h"
 #include "lobby_model.h"
@@ -31,6 +31,7 @@
 #include "nodes_ui.h"
 #include "roomcircuit_storage.h"
 #include "../../common/game_update_compatibility.h"
+#include "../../common/roomcircuit_hos.h"
 #include "../../common/roomcircuit_paths.h"
 
 #define TOUCH_UPDATE (1ULL << 59)
@@ -2508,15 +2509,22 @@ static bool update_install_ready(void *unused)
     return true;
 }
 
+static u32 read_hos_version(void)
+{
+    const u32 version = hosversionGet();
+    if (roomcircuit_hos_valid(version)) return version;
+    if (R_FAILED(setsysInitialize())) return 0;
+    SetSysFirmwareVersion firmware = {0};
+    const Result rc = setsysGetFirmwareVersion(&firmware);
+    setsysExit();
+    return R_SUCCEEDED(rc) ? MAKEHOSVERSION(firmware.major, firmware.minor, firmware.micro) : 0;
+}
+
 static void select_module_storage(void)
 {
-    /* Do not block waiting for a missing module or infer its data root from
-     * a second filesystem read. Only the running module chooses the root. */
-    u8 present = 0;
-    const SmServiceName name = smEncodeName("lanywhr");
-    if (R_FAILED(tipcDispatchInOut(smGetServiceSessionTipc(), 65100, name, present)) || !(present & 1)) return;
+    /* Only the running module chooses the data root. */
     Service service;
-    if (R_FAILED(smGetService(&service, "lanywhr"))) return;
+    if (!roomcircuit_open_module(&service)) return;
     u32 selection = 2;
     Result rc = serviceDispatchOut(&service, 46, selection);
     serviceClose(&service);
@@ -2531,12 +2539,12 @@ int main(int argc, char **argv)
     padInitializeDefault(&pad);
     hidInitializeTouchScreen();
     roomcircuit_storage_init();
-    select_module_storage();
+    const u32 hos_version = read_hos_version();
+    if (roomcircuit_hos_supported(hos_version)) select_module_storage();
     detect_language();
-    (void)game_catalog_open(&g_catalog, game_catalog_bin, game_catalog_bin_size);
     if (!gfx_init())
         return 1;
-    if (update_ui_initialize(argc > 0 ? argv[0] : NULL)) {
+    if (update_ui_initialize(argc > 0 ? argv[0] : NULL, hos_version)) {
         (void)update_ui_open(&pad, NULL, NULL);
         update_ui_shutdown();
         gfx_exit();
@@ -2550,7 +2558,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (R_FAILED(smGetService(&g_lanywhere, "lanywhr"))) {
+    if (!roomcircuit_open_module(&g_lanywhere)) {
         no_service(&pad, false);
         update_ui_shutdown();
         gfx_exit();
@@ -2563,6 +2571,7 @@ int main(int argc, char **argv)
         gfx_exit();
         return 0;
     }
+    (void)game_catalog_open(&g_catalog, game_catalog_bin, game_catalog_bin_size);
     nodes_ui_initialize();
     g_ns_ready = init_ns_with_diagnostic();
     Thread inventory;
@@ -2596,7 +2605,7 @@ int main(int argc, char **argv)
     g_list_page = (LobbyPage){ .count = g_list_enabled ? ListConnecting : ListOffline, .next = LOBBY_PAGE_END };
     v.count = g_list_page.count;
     Thread thread;
-    bool thread_created = R_SUCCEEDED(smGetService(&g_lanywhere_list, "lanywhr")) &&
+    bool thread_created = roomcircuit_open_module(&g_lanywhere_list) &&
                           R_SUCCEEDED(threadCreate(&thread, list_thread, NULL, NULL, 0x8000, 0x2C, -2));
     bool thread_ok = thread_created && R_SUCCEEDED(threadStart(&thread));
     if (!thread_ok)

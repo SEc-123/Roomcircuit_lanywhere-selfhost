@@ -286,13 +286,14 @@ def main():
     if args.require_capabilities or args.ipc_abi is not None:
         capabilities = b'LanywhereService23GetProtocolCapabilities'
     allocator_hooks = (b'__libnx_alloc', b'__libnx_free')
-    module_id, module_bss = inspect_elf(module, capabilities, version, allocator_hooks)
+    module_hooks = allocator_hooks + (b'_ZN3ams3hos21OnUnsupportedFirmwareEv',)
+    module_id, module_bss = inspect_elf(module, capabilities, version, module_hooks)
     verify_build_id(entries['main'], module_id, exefs)
     for name, suffix in [('main', '.nso'), ('main.npdm', '.npdm')]:
         if entries[name] != module.with_suffix(suffix).read_bytes():
             raise ValueError(f'SD build ExeFS {name} differs from the leaf artifact')
     print(f'  Sysmodule {version}, AArch64 ELF build ID {module_id.hex()}, .bss {module_bss} bytes')
-    print('  Linked strong libnx allocation and release hooks')
+    print('  Linked strong allocation, release and unsupported-firmware exit hooks')
     ipc = verify_ipc_abi(source, args.ipc_abi) if args.ipc_abi is not None else None
     if ipc is not None:
         ipc['capability_handler_linked'] = True

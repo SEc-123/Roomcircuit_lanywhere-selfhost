@@ -25,7 +25,13 @@ assert 'NoteGameSession' not in accept.split('AcceptMitmImpl(')[0]
 catalog = extract.function(relay, 'void RequestCatalogRefresh() {')
 retry = extract.function(relay, 'void StartPreferenceRetry() {')
 initialize = extract.function(relay, 'void InitializeNodeSelection() {')
-assert 'InitializeNodeSelection()' not in extract.function(main, 'void Main()')
+start = extract.function(main, 'void Main()')
+init = extract.function(main, 'void InitializeSystemModule()')
+require = extract.function(main, 'void RequireStartupService(Result rc)')
+assert 'InitializeNodeSelection()' not in start
+assert init.count('RequireStartupService(') == 4 and start.count('RequireStartupService(') == 4
+assert start.index('os::CreateThread(') < start.index('RegisterMitmServer<') < start.index('os::StartThread(')
+assert 'R_ABORT_UNLESS' not in init + start
 code = r'''
 #include <atomic>
 #include <cassert>
@@ -39,7 +45,9 @@ using u8=uint8_t; using u32=uint32_t; using u64=uint64_t; using s32=int; using R
 #define R_FAILED(r) ((r)!=0)
 #define R_ABORT_UNLESS(r) assert((r)==0)
 #define R_SUCCEEDED(r) ((r)==0)
-''' + constants + r'''
+struct ModuleExit {};
+[[noreturn]] void svcExitProcess() { throw ModuleExit{}; }
+''' + require + '\n' + constants + r'''
 namespace os {
 struct ThreadType{std::thread native; void(*fn)(void*)=nullptr; bool started=false, waited=false;}; using SdkMutex=std::mutex;
 static std::atomic<unsigned> attempts{},optional{},started{},waited{};
@@ -155,6 +163,11 @@ namespace mitm::lanywhere {
 }
 ''' + pool + r'''
 int main(int argc,char **argv){
+    RequireStartupService(0);
+    try {
+        RequireStartupService(1);
+        assert(false);
+    } catch (const ModuleExit &) {}
     assert(argc==3);
     test=static_cast<Scenario>(std::atoi(argv[1]));
     fail_at=std::atoi(argv[2]);

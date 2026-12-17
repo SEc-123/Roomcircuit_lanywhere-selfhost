@@ -11,7 +11,9 @@ root = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('routing', root / 'app/tests/input_routing_test.py')
 routing = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(routing)
-selector = routing.function((root / 'app/source/main.c').read_text(), 'static void select_module_storage(')
+module = (root / 'app/source/module_service.h').read_text()
+selector = module[module.index('typedef enum {'):]
+selector += '\n' + routing.function((root / 'app/source/main.c').read_text(), 'static void select_module_storage(')
 source = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -35,8 +37,9 @@ static void roomcircuit_storage_set_generation(unsigned value){assert(!configure
 /* SELECTOR */
 static void reset(void){tipc_result=presence=get_result=dispatch_result=response=opens=closes=calls=0;configured=false;generation=99;}
 int main(void){
- reset();select_module_storage();assert(!configured&&!opens&&!calls&&!closes);
- reset();tipc_result=1;presence=1;select_module_storage();assert(!configured&&!opens);
+ reset();select_module_storage();assert(!configured&&!opens&&!calls&&!closes&&roomcircuit_module_status()==RoomCircuitModuleAbsent);
+ reset();tipc_result=1;presence=1;select_module_storage();assert(!configured&&!opens&&roomcircuit_module_status()==RoomCircuitModuleUnknown);
+ reset();presence=2;select_module_storage();assert(!configured&&!opens&&roomcircuit_module_status()==RoomCircuitModuleUnknown);
  reset();presence=1;get_result=1;select_module_storage();assert(!configured&&opens==1&&!closes);
  reset();presence=1;dispatch_result=1;select_module_storage();assert(!configured&&calls==1&&closes==1);
  reset();presence=1;response=2;select_module_storage();assert(!configured&&closes==1);

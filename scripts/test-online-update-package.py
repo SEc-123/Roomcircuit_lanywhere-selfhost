@@ -33,6 +33,9 @@ def main():
         shutil.copy2(ROOT / 'scripts/make-online-update.py', root / 'scripts/make-online-update.py')
         shutil.copy2(ROOT / 'scripts/sign-entrypoints.py', root / 'scripts/sign-entrypoints.py')
         shutil.copy2(ROOT / 'common/update_format.h', root / 'common/update_format.h')
+        header = Path('console/Atmosphere-libs/libvapours/include/vapours/ams/ams_api_version.h')
+        (root / header).parent.mkdir(parents=True)
+        shutil.copy2(ROOT / header, root / header)
         (root / 'package.json').write_text('{"version":"0.7.1"}')
         key = root / 'test-key.pem'
         keygen = '''const crypto=require('crypto'),fs=require('fs');
@@ -62,6 +65,16 @@ process.stdout.write(keys.publicKey.export({type:'spki',format:'der'}).subarray(
         result = run(); result_again = run(); assert result == result_again
         manifest = (root / 'out/current.manifest').read_bytes()
         compressed = Path(result['package']).read_bytes()
+        hos_file = root / 'out' / (result['sha256'] + '.hos.manifest')
+        assert Path(result['hos_manifest']) == hos_file.resolve()
+        hos = hos_file.read_bytes()
+        assert len(hos) == 512 and hos[:388] == manifest[:388]
+        assert manifest[388:448] == bytes(60) and hos[392:448] == bytes(56)
+        # Check the exact current version without making future lib upgrades
+        # depend on a hard-coded firmware number in this packaging fixture.
+        declared = [int(re.search(rf'ATMOSPHERE_SUPPORTED_HOS_VERSION_{part}\s+(\d+)',
+                                  (root / header).read_text())[1]) for part in ('MAJOR', 'MINOR', 'MICRO')]
+        assert hos[388:392] == bytes([*reversed(declared), 0])
         assert len(manifest) == 512 and manifest[:4] == b'LNU1'
         assert hashlib.sha256(compressed).digest() == manifest[36:68]
         raw = zlib.decompress(compressed)
@@ -118,6 +131,19 @@ process.stdout.write(keys.publicKey.export({type:'spki',format:'der'}).subarray(
 const key=crypto.createPublicKey({key:Buffer.from('302a300506032b6570032100'+process.argv[2],'hex'),format:'der',type:'spki'});
 if(!crypto.verify(null,m.subarray(0,448),key,m.subarray(448)))process.exit(1);'''
         subprocess.run(['node', '-e', verify, str(root / 'out/current.manifest'), public], check=True)
+        subprocess.run(['node', '-e', verify, str(hos_file), public], check=True)
+        tampered = bytearray(hos)
+        tampered[389] ^= 1
+        hos_file.write_bytes(tampered)
+        assert subprocess.run(['node', '-e', verify, str(hos_file), public]).returncode != 0
+        assert 'HOS manifest differs' in run(False)
+        assert (root / 'out/current.manifest').read_bytes() == manifest
+        hos_file.write_bytes(hos)
+        # A malformed firmware ceiling must fail before current.manifest is replaced.
+        (root / header).write_text('#define ATMOSPHERE_SUPPORTED_HOS_VERSION_MAJOR 256\n')
+        assert 'Invalid supported HOS version' in run(False)
+        assert hos_file.read_bytes() == hos
+        shutil.copy2(ROOT / header, root / header)
         bad = dict(files); bad['lanywhere/config.ini'] = b'private settings'; write_zip(bad); assert 'Unexpected path' in run(False)
         bad = dict(files); bad[names[-1]] = b'wrong'; write_zip(bad); assert 'Invalid sysmodule' in run(False)
         bad = dict(files); bad['switch/lanywhere.nro'] = nro('0.7.0'); write_zip(bad); assert 'differs' in run(False)

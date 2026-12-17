@@ -284,6 +284,47 @@ static void test_canonical_update(const char *base, const UpdateManifest *manife
     }
 }
 
+static void test_guarded_startup_recovery(const char *base, const UpdateManifest *manifest) {
+    const uint32_t hos236 = (23u << 16) | (6u << 8);
+    const uint32_t hos235 = (23u << 16) | (5u << 8) | 1u;
+    assert(!guarded_module_version("0.9.20") && guarded_module_version("0.9.21"));
+    assert(guarded_module_version("0.10.0") && guarded_module_version("1.0.0"));
+    for (unsigned n = 0; n < 4; n++) {
+        prepare_canonical_root(base, 1710 + n);
+        assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        Journal journal; bool found; char path[PATH_MAX], backup[PATH_MAX];
+        assert(journal_read(test_root, &journal, &found) && found);
+        // Replay a power interruption before the commit marker, with the
+        // same file digests but release versions straddling the boot guard.
+        assert(path_join(path, test_root, TXN "/committed") && !unlink(path));
+        assert(path_join(path, test_root, TXN "/journal") && !unlink(path));
+        journal.phase = PREPARED;
+        strcpy(journal.old_version, n == 2 ? "0.9.21" : "0.9.20");
+        strcpy(journal.new_version, "0.9.22");
+        if (n == 3) journal.existed &= ~(1u << BOOT_FLAG_ID);
+        assert(journal_write(test_root, &journal));
+        assert(path_join(path, test_root, LanywhereUpdateFiles[BOOT_FLAG_ID]));
+        if (n != 1) assert(!unlink(path));
+        if (!n) {
+            assert(update_recover_for_hos(test_root, hos236) == UPDATE_UNSAFE_ROLLBACK);
+            assert(update_recover_for_hos(test_root, 0) == UPDATE_UNSAFE_ROLLBACK);
+            assert(!regular_file_at(LanywhereUpdateFiles[BOOT_FLAG_ID]));
+            assert(transaction_path(backup, test_root, "old", BOOT_FLAG_ID));
+            assert(matches_file(backup, journal.old_size[BOOT_FLAG_ID], journal.old_hash[BOOT_FLAG_ID]));
+            assert(update_recover_for_hos(test_root, hos235) == UPDATE_RECOVERED);
+        } else if (n == 1) {
+            assert(update_recover_for_hos(test_root, hos236) == UPDATE_INSTALLED);
+            assert(update_recover_for_hos(test_root, hos236) == UPDATE_INSTALLED);
+        } else {
+            assert(update_recover_for_hos(test_root, hos236) == UPDATE_RECOVERED);
+            assert(regular_file_at(LanywhereUpdateFiles[BOOT_FLAG_ID]) == (n == 2));
+        }
+        assert(update_acknowledge(test_root) == UPDATE_OK);
+        assert_settings();
+    }
+    puts("PASS: startup recovery never re-enables an unguarded module on newer HOS");
+}
+
 static void test_canonical_update_conflicts(const char *base, const UpdateManifest *manifest) {
     const char recovery[] = "lanywhere/RoomCircuit-Recovery.nro";
     prepare_canonical_root(base, 1047);
@@ -324,11 +365,51 @@ static void test_canonical_update_conflicts(const char *base, const UpdateManife
     assert_settings();
 }
 
+static void sign_hos_descriptor(uint8_t raw[UPDATE_MANIFEST_SIZE], uint32_t ceiling) {
+    write32(raw + 388, ceiling);
+    assert(crypto_sign_detached(raw + UPDATE_MANIFEST_BODY_SIZE, NULL, raw,
+                                UPDATE_MANIFEST_BODY_SIZE, secret_key) == 0);
+}
+
+static void test_hos_descriptor(const UpdateManifest *offer) {
+    uint8_t raw[UPDATE_MANIFEST_SIZE];
+    memcpy(raw, manifest_bytes, sizeof(raw));
+    const uint32_t hos = (23u << 16) | (7u << 8);
+    sign_hos_descriptor(raw, hos);
+    assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_OK);
+    assert(update_manifest_check_hos(raw, offer, hos + 1) == UPDATE_OK);
+    assert(update_manifest_check_hos(raw, offer, hos + 0x100) == UPDATE_UNSUPPORTED);
+    assert(update_manifest_check_hos(raw, offer, 24u << 16) == UPDATE_UNSUPPORTED);
+    assert(update_manifest_check_hos(raw, offer, 0) == UPDATE_UNSUPPORTED);
+    UpdateManifest ignored;
+    assert(update_manifest_parse(raw, "0.7.0", &ignored) == UPDATE_INVALID);
+
+    raw[389] ^= 1;
+    assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_SIGNATURE);
+    // Even a correctly signed reply must describe the exact offer shown to the player.
+    const unsigned offsets[] = {8, 24, 36, 68, 387, 392, UPDATE_MANIFEST_BODY_SIZE - 1};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        memcpy(raw, manifest_bytes, sizeof(raw));
+        raw[offsets[i]] ^= 1;
+        sign_hos_descriptor(raw, hos);
+        assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_INVALID);
+    }
+    memcpy(raw, manifest_bytes, sizeof(raw));
+    assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_INVALID);
+    sign_hos_descriptor(raw, 1);
+    assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_INVALID);
+    sign_hos_descriptor(raw, 0x80000000u | hos);
+    assert(update_manifest_check_hos(raw, offer, hos) == UPDATE_INVALID);
+    assert(!memcmp(offer->raw_manifest, manifest_bytes, sizeof(manifest_bytes)));
+    puts("PASS signed HOS descriptor, bundle binding, version ceiling and legacy manifest isolation");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && sodium_init() >= 0);
     uint8_t seed[32] = {7}; assert(crypto_sign_seed_keypair(test_key, secret_key, seed) == 0);
     make_bundle(); UpdateManifest manifest;
     assert(update_manifest_parse(manifest_bytes, "0.7.0", &manifest) == UPDATE_OK);
+    test_hos_descriptor(&manifest);
     assert(update_manifest_parse(manifest_bytes, "0.7.1", &manifest) == UPDATE_NO_UPDATE);
     assert(!strcmp(manifest.version, "0.7.1"));
     assert(update_manifest_parse(manifest_bytes, "0.7.2", &manifest) == UPDATE_OLDER);
@@ -336,6 +417,7 @@ int main(int argc, char **argv) {
     assert(update_manifest_parse(manifest_bytes, "0.7.0", &manifest) == UPDATE_OK);
 
     test_canonical_update(argv[1], &manifest);
+    test_guarded_startup_recovery(argv[1], &manifest);
     test_canonical_update_conflicts(argv[1], &manifest);
 
     prepare_root(argv[1], 0, false);

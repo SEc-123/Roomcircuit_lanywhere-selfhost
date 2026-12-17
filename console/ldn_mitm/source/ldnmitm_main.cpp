@@ -39,10 +39,28 @@ extern "C" {
 #include "lanywhere_service.hpp"
 #include "appointment_notifier.hpp"
 #include "storage_migration.hpp"
+#include "../../../common/roomcircuit_hos.h"
+
+namespace ams::hos {
+
+    static_assert((static_cast<u32>(Version_Max) >> 8) == ROOMCIRCUIT_HOS_MAX);
+
+    // Runs in __appInit, before the heap, SD card, SM or any MITM service.
+    // The standard exit wrapper aborts for system modules. Exit only this process.
+    void OnUnsupportedFirmware() {
+        ::svcExitProcess();
+    }
+
+}
 
 namespace ams {
 
     namespace {
+
+        // RoomCircuit is optional. A failed setup should only end this process.
+        void RequireStartupService(Result rc) {
+            if (R_FAILED(rc)) ::svcExitProcess();
+        }
 
         constexpr size_t MallocBufferSize = 1_MB;
         alignas(os::MemoryPageSize) constinit u8 g_malloc_buffer[MallocBufferSize];
@@ -284,7 +302,7 @@ namespace ams {
 
         void InitializeSystemModule() {
             /* Initialize our connection to sm. */
-            R_ABORT_UNLESS(sm::Initialize());
+            RequireStartupService(sm::Initialize());
 
             /* Initialize fs. */
             fs::InitializeForSystem();
@@ -292,12 +310,12 @@ namespace ams {
             fs::SetEnabledAutoAbort(false);
 
             /* Mount the SD card. */
-            R_ABORT_UNLESS(fs::MountSdCard("sdmc"));
+            RequireStartupService(fs::MountSdCard("sdmc"));
 
             /* Initialize other services. */
 
-            R_ABORT_UNLESS(bsdInitialize(&LibnxBsdInitConfig, LibnxSocketInitConfig.num_bsd_sessions, LibnxSocketInitConfig.bsd_service_type));
-            R_ABORT_UNLESS(socketInitialize(&LibnxSocketInitConfig));
+            RequireStartupService(bsdInitialize(&LibnxBsdInitConfig, LibnxSocketInitConfig.num_bsd_sessions, LibnxSocketInitConfig.bsd_service_type));
+            RequireStartupService(socketInitialize(&LibnxSocketInitConfig));
         }
 
         void FinalizeSystemModule() { /* ... */ }
@@ -325,22 +343,23 @@ namespace ams {
         LogFormat("main");
         mitm::lanywhere::InitializeAppointmentSubscriptions();
 
-        constexpr sm::ServiceName MitmServiceName = sm::ServiceName::Encode("ldn:u");
-        //sf::hipc::ServerManager<2, LdnMitmManagerOptions, 3> server_manager;
-        R_ABORT_UNLESS((mitm::g_server_manager.RegisterMitmServer<mitm::ldn::LdnMitMService>(mitm::PortIndex_Ldn, MitmServiceName)));
-    // LANywhere: observación de los sockets de los juegos.
-    R_ABORT_UNLESS((mitm::g_server_manager.RegisterMitmServer<mitm::bsd::BsdSpyService>(mitm::PortIndex_Bsd, sm::ServiceName::Encode("bsd:u"))));
-    // LANywhere: control de salas (crear, unirse, salir, estado).
-    R_ABORT_UNLESS((mitm::g_server_manager.RegisterServer(mitm::PortIndex_Lanywhere, sm::ServiceName::Encode("lanywhr"), 4)));
-        LogFormat("registered");
-
-        R_ABORT_UNLESS(os::CreateThread(
+        // Reserve the worker before registering any service. A failed startup
+        // returns control to the OS without leaving a non-serving listener.
+        RequireStartupService(os::CreateThread(
             &mitm::g_thread,
             mitm::ProcessForServerOnAllThreads,
             nullptr,
             mitm::g_thread_stack,
             mitm::ThreadStackSize,
             mitm::ThreadPriority));
+
+        RequireStartupService(mitm::g_server_manager.RegisterMitmServer<mitm::ldn::LdnMitMService>(
+            mitm::PortIndex_Ldn, sm::ServiceName::Encode("ldn:u")));
+        RequireStartupService(mitm::g_server_manager.RegisterMitmServer<mitm::bsd::BsdSpyService>(
+            mitm::PortIndex_Bsd, sm::ServiceName::Encode("bsd:u")));
+        RequireStartupService(mitm::g_server_manager.RegisterServer(
+            mitm::PortIndex_Lanywhere, sm::ServiceName::Encode("lanywhr"), 4));
+        LogFormat("registered");
 
         os::SetThreadNamePointer(&mitm::g_thread, "ldn_mitm::MainThread");
         os::StartThread(&mitm::g_thread);

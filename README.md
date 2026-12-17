@@ -79,6 +79,8 @@ Press **→** from the room list to open the in-app guide. See [node routing and
 2. Open **Update available** to review both versions and what's changed.
 3. Close the game, select **Download and install**, then restart into the same Atmosphère mode when prompted.
 
+If your system is newer than RoomCircuit supports, open RoomCircuit to check for a compatible update. Networking stays off until you install it and restart Atmosphère.
+
 ### Manual update (any version)
 
 Use the [full SD ZIP](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/latest) for a first install, to upgrade from a version before **v0.8.8**, or if the in-app update fails. Follow the [installation steps](#install) and overwrite matching files. Keep the existing `lanywhere/` and `switch/RoomCircuit/` data until migration to `config/RoomCircuit/` completes. For a custom server build, use its matching SD ZIP.

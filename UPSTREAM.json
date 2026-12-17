@@ -3,7 +3,7 @@
   "repository": "https://github.com/augustocco/lanywhere",
   "commit": "7f2bb47bacc972f9ae11ae9a48e35991d09a9837",
   "license": "GPL-2.0-only",
-  "derived_version": "0.9.20",
+  "derived_version": "0.9.21",
   "submodules": {
     "console/Atmosphere-libs": {
       "repository": "https://github.com/Atmosphere-NX/Atmosphere-libs.git",
@@ -75,9 +75,10 @@
         "libstratosphere/source/sf/hipc/sf_hipc_server_manager.cpp",
         "libstratosphere/source/sf/hipc/sf_hipc_server_session_manager.cpp",
         "libstratosphere/include/stratosphere/sf/cmif/sf_cmif_domain_manager.hpp",
-        "libstratosphere/source/sf/cmif/sf_cmif_domain_manager.cpp"
+        "libstratosphere/source/sf/cmif/sf_cmif_domain_manager.cpp",
+        "libstratosphere/source/hos/hos_version_api.cpp"
       ],
-      "reason": "Return recoverable thread resource errors. Preserve session-slot lifetime on failed accepts, reject clients that exceed listener capacity, and expose optional accept-stage diagnostics. Scope mirrored CMIF object IDs to each domain and roll back incomplete reservations."
+      "reason": "Return recoverable thread resource errors. Preserve session-slot lifetime on failed accepts, reject clients that exceed listener capacity, and expose optional accept-stage diagnostics. Scope mirrored CMIF object IDs to each domain and roll back incomplete reservations. Allow optional system modules to exit cleanly on unsupported firmware before service registration."
     },
     {
       "component": "console/libultrahand",

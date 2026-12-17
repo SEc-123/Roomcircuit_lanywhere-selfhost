@@ -10,6 +10,8 @@ typedef struct {
     struct { char display_version[16]; u64 local_communication_id[8]; } nacp;
 } NsApplicationControlData;
 typedef struct {u64 value;} SmServiceName;
+typedef struct {u8 major, minor, micro;} SetSysFirmwareVersion;
+#define MAKEHOSVERSION(major, minor, micro) (((u32)(major) << 16) | ((u32)(minor) << 8) | (u32)(micro))
 typedef enum {SetLanguage_ENUS=1,SetLanguage_ZHCN=6,SetLanguage_ZHTW=11,SetLanguage_ZHHANS=15,SetLanguage_ZHHANT=16} SetLanguage;
 #define R_FAILED(x) ((x)!=0)
 #define R_SUCCEEDED(x) ((x)==0)
@@ -39,6 +41,8 @@ Result mockDispatch(Service*,u32,const void*,size_t,void*,size_t,MockParams);
 bool serviceIsActive(Service*);void serviceClose(Service*);
 Result smGetService(Service*,const char*);SmServiceName smEncodeName(const char*);TipcService*smGetServiceSessionTipc(void);
 Result smInitialize(void);void smExit(void);
+u32 hosversionGet(void);
+Result setsysGetFirmwareVersion(SetSysFirmwareVersion *out);
 Result threadCreate(Thread*,void (*)(void*),void*,void*,size_t,int,int);
 Result threadStart(Thread*);Result threadWaitForExit(Thread*);Result threadClose(Thread*);
 Result nsInitialize(void);void nsExit(void);

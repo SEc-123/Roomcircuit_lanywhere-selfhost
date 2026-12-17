@@ -24,14 +24,19 @@ function create({ directory, send, error, maxTransfers = 8, maxPerIp = 2, interv
         }
     }
 
-    async function manifest() {
-        const file = await openRegular(path.join(directory, 'current.manifest'), wire.MANIFEST_BYTES);
+    async function readManifest(name) {
+        const file = await openRegular(path.join(directory, name), wire.MANIFEST_BYTES);
         try {
             const data = Buffer.alloc(wire.MANIFEST_BYTES);
             const result = await file.read(data, 0, data.length, 0);
             if (result.bytesRead !== data.length) throw new Error('Truncated update manifest');
-            return { data, info: wire.parseManifest(data) };
+            return data;
         } finally { await file.close(); }
+    }
+
+    async function manifest() {
+        const data = await readManifest('current.manifest');
+        return { data, info: wire.parseManifest(data) };
     }
 
     function alive(socket, session) {
@@ -54,9 +59,16 @@ function create({ directory, send, error, maxTransfers = 8, maxPerIp = 2, interv
 
     async function execute(socket, session, type, body) {
         try {
-            if (type === wire.MANIFEST_REQUEST) {
+            if (wire.isManifestRequest(type)) {
                 const current = await manifest();
-                if (alive(socket, session)) send(socket, wire.MANIFEST_RESPONSE, current.data);
+                if (!alive(socket, session)) return;
+                if (type === wire.MANIFEST_REQUEST) {
+                    send(socket, wire.MANIFEST_RESPONSE, current.data);
+                    return;
+                }
+                const hos = await readManifest(current.info.hash.toString('hex') + '.hos.manifest');
+                wire.validateHosManifest(hos, current.data);
+                if (alive(socket, session)) send(socket, wire.HOS_RESPONSE, hos);
                 return;
             }
             const hash = body.subarray(0, 32), offset = body.readUInt32LE(32);
@@ -105,9 +117,9 @@ function create({ directory, send, error, maxTransfers = 8, maxPerIp = 2, interv
     }
 
     function handle(socket, type, body) {
-        if (type !== wire.MANIFEST_REQUEST && type !== wire.CHUNK_REQUEST) return false;
+        if (!wire.isManifestRequest(type) && type !== wire.CHUNK_REQUEST) return false;
         if (!directory || closed || paused) { error(socket, 11, 'Online updates are unavailable.'); return true; }
-        if (body.length !== (type === wire.MANIFEST_REQUEST ? 0 : 36)) {
+        if (body.length !== (type === wire.CHUNK_REQUEST ? 36 : 0)) {
             error(socket, 4, 'Invalid update request.'); return true;
         }
         updateSockets.add(socket);
@@ -118,7 +130,7 @@ function create({ directory, send, error, maxTransfers = 8, maxPerIp = 2, interv
             sessions.set(socket, session);
         }
         if (session.pending || reads >= 16) { error(socket, 7, 'Update request is busy.'); return true; }
-        if (session.file && type === wire.MANIFEST_REQUEST) {
+        if (session.file && wire.isManifestRequest(type)) {
             error(socket, 4, 'Finish the current download first.'); return true;
         }
         session.pending = true;

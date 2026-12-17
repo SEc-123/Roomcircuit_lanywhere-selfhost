@@ -19,6 +19,7 @@ RoomCircuit
 
 在线更新
 点「更新」查看当前版本、新版本和更新内容。关闭游戏后按 A 安装，完成后重启回原来的大气层模式。
+系统版本过新时，RoomCircuit 会暂停联机。打开应用即可检查兼容更新。
 安装中断且主图标不见时，在自制软件菜单按 B 到 SD 卡根目录，再打开 lanywhere 文件夹里的 RoomCircuit Recovery。
 
 建房与加入
@@ -62,6 +63,7 @@ If older settings changed after a downgrade, back up and compare switch/RoomCirc
 
 Online updates
 Open Update to see both versions and what's new. Close the game and press A to install, then restart Atmosphère.
+On newer, unsupported firmware, RoomCircuit pauses networking. Open the app to check for a compatible update.
 If an interrupted update leaves the main icon missing, press B in the Homebrew Menu to reach the SD root, then open RoomCircuit Recovery in lanywhere/.
 
 Host or join
