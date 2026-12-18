@@ -16,6 +16,8 @@ If **Update** asks you to move a conflicting file, move the exact path shown off
 
 **Uninstall can delete settings and appointments.** Back up `config/RoomCircuit/` and any older settings folders before choosing a full removal.
 
+Starting with 0.9.22, the updater applies the same firmware check during installation retries and recovery. If restoring the previous module would be unsafe, keep the transaction backup and use the complete SD package instead.
+
 ## Publishing
 
 The client fetches signed metadata and a hash-addressed package from the configured central relay over its existing TCP port. Ed25519 verification uses `common/update_public_key.h`. The private signing key stays with the release operator. The server serves public update artifacts and holds no signing key.
@@ -45,3 +47,5 @@ The preset managed build uses this update feed and the official signing steps ab
 如果提示文件冲突，按提示将对应文件移出 SD 卡再重试。更新完成前请保留 `lanywhere/.update/` 和恢复应用。
 
 **卸载可能删除设置和约局。** 完全移除前，请备份 `config/RoomCircuit/` 和旧版设置目录。
+
+从 0.9.22 起，安装重试和恢复时使用同一固件检查。如果不能安全恢复旧后台，请保留事务备份并使用完整 SD 包。
