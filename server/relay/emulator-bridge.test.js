@@ -45,6 +45,13 @@ async function freeTcpPort() {
     return port;
 }
 
+async function reserveLanSocket() {
+    const socket = dgram.createSocket('udp4');
+    socket.bind(0, '127.0.0.1');
+    await once(socket, 'listening');
+    return socket;
+}
+
 function nickname(name) {
     const out = Buffer.alloc(32);
     out.write(name);
@@ -249,37 +256,61 @@ async function lanClient(port, ip) {
     };
 }
 
-async function startRelay(t) {
+async function launchRelay(t, lanPort) {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'roomcircuit-emulator-'));
     const ryuPort = await freeTcpPort();
-    const lanPort = await freeTcpPort();
     const relay = spawn(process.execPath, [path.join(__dirname, 'server.js'), '--port', '0'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...process.env, LANYWHERE_STATE_DIR: stateDir, LANYWHERE_STATS_PORT: '0', LANYWHERE_PUBLIC_PORT: '0',
+            LANYWHERE_CONTROL_BIND_ADDRESS: '127.0.0.1', LANYWHERE_UDP_BIND_ADDRESS: '127.0.0.1',
+            LANYWHERE_LANPLAY_BIND_ADDRESS: '127.0.0.1', ROOMCIRCUIT_EMULATOR_BIND: '127.0.0.1',
             LANYWHERE_SHUTDOWN_GRACE_MS: '0', ROOMCIRCUIT_EDEN_PORT: '0', ROOMCIRCUIT_RYULDN_PORT: String(ryuPort),
             LANYWHERE_LANPLAY_PORT: String(lanPort) },
     });
+    const closed = once(relay, 'close');
     const clients = [];
     t.after(async () => {
         for (const client of clients) client.close();
-        if (relay.exitCode === null) {
-            const finished = once(relay, 'exit');
-            relay.kill('SIGTERM');
-            await finished;
-        }
+        if (relay.exitCode === null && relay.signalCode === null) relay.kill('SIGTERM');
+        await closed;
         await fs.rm(stateDir, { recursive: true, force: true });
     });
     let logs = '';
     let errors = '';
     relay.stdout.on('data', chunk => { logs += chunk; });
     relay.stderr.on('data', chunk => { errors += chunk; });
+    return { relay, clients, ryuPort, closed, output: () => logs + errors };
+}
+
+async function startRelay(t) {
+    const reservation = await reserveLanSocket();
+    const lanPort = reservation.address().port;
+    await new Promise(resolve => reservation.close(resolve));
+    const { relay, clients, ryuPort, output } = await launchRelay(t, lanPort);
     const port = await until(() => {
-        if (relay.exitCode !== null) throw new Error(errors || logs);
+        const logs = output();
+        if (relay.exitCode !== null || relay.signalCode !== null || /LAN Play UDP bind failed|EADDRINUSE/i.test(logs))
+            throw new Error(`relay startup failed (LAN Play UDP ${lanPort}): ${logs}`);
         const found = logs.match(/datos UDP en (\d+)/);
-        if (found) return Number(found[1]);
-    }, 'relay start failed');
+        if (found && logs.includes(`control TCP en ${found[1]}`) && logs.includes(`lan play en UDP ${lanPort}`))
+            return Number(found[1]);
+    }, `missing native TCP/UDP or LAN Play UDP ${lanPort} listener`);
     return { clients, port, ryuPort, lanPort };
 }
+
+test('an occupied LAN Play UDP port fails startup before native listeners announce readiness', { timeout: 10000 }, async t => {
+    const occupied = await reserveLanSocket();
+    t.after(() => occupied.close());
+    const { relay, closed, output } = await launchRelay(t, occupied.address().port);
+    await until(() => relay.exitCode !== null || relay.signalCode !== null,
+        'relay kept running after LAN Play UDP bind failed');
+    const [code, signal] = await closed;
+    assert.equal(signal, null, output());
+    assert.notEqual(code, 0, output());
+    assert.match(output(), /LAN Play UDP bind failed/i);
+    assert.match(output(), /EADDRINUSE/);
+    assert.doesNotMatch(output(), /control TCP en|datos UDP en/);
+});
 
 test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native to RyuLDN TCP stream', { timeout: 20000 }, async t => {
     const { clients, port, ryuPort, lanPort } = await startRelay(t);

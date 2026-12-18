@@ -15,7 +15,7 @@ const { once } = require('events');
 const L = require('./lanplay');
 const { create: createReassembly } = require('./udp-fragments');
 
-const PORT = 22460, LP_PORT = 22451;
+let PORT, LP_PORT;
 const MAGIC = 0x594e414c;
 const LDN = { SCAN: 1, SCAN_RESP: 2, CONNECT: 3, SYNC: 4, DISCONNECT: 5 };
 const NI = 0x480, NODES = 0x68, NS = 0x40;
@@ -212,22 +212,48 @@ class Emu {
     close() { this.sock.close(); }
 }
 
+// The relay chooses a shared TCP/UDP port. Reserve the separate LAN Play
+// port with a UDP socket, not a PID-derived port or an unrelated TCP probe.
+async function startLocalRelay(dir) {
+    const probe = dgram.createSocket('udp4');
+    probe.bind(0, '127.0.0.1');
+    await once(probe, 'listening');
+    LP_PORT = probe.address().port;
+    await new Promise(resolve => probe.close(resolve));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(LANYWHERE_|ROOMCIRCUIT_)/.test(k)));
+    const server = spawn(process.execPath, [path.join(__dirname, 'server.js'), '--port', '0'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...env, LANYWHERE_STATE_DIR: dir, LANYWHERE_STATS_PORT: '0', LANYWHERE_PUBLIC_PORT: '0',
+            LANYWHERE_CONTROL_BIND_ADDRESS: '127.0.0.1', LANYWHERE_UDP_BIND_ADDRESS: '127.0.0.1',
+            LANYWHERE_LANPLAY_BIND_ADDRESS: '127.0.0.1', LANYWHERE_LANPLAY_PORT: String(LP_PORT),
+            LANYWHERE_SHUTDOWN_GRACE_MS: '0' },
+    });
+    let output = '';
+    for (const stream of [server.stdout, server.stderr]) stream.on('data', b => { output += b; });
+    try {
+        PORT = await until(() => {
+            if (server.exitCode !== null) throw new Error(output || 'Relay exited before startup');
+            const match = output.match(/datos UDP en (\d+)\b/);
+            return match && output.includes('control TCP en ' + match[1]) &&
+                output.includes('lan play en UDP ' + LP_PORT) && Number(match[1]);
+        }, 5000, 'LAN Play and game listeners');
+    } catch (error) {
+        if (server.exitCode === null) {
+            const done = once(server, 'exit');
+            server.kill();
+            await done;
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+        throw new Error(error.message + '\n' + output);
+    }
+    return server;
+}
+
 async function main() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lany-lp-'));
-    const server = spawn(process.execPath, [path.join(__dirname, 'server.js'), '--port', String(PORT)], {
-        stdio: ['ignore', 'pipe', 'inherit'],
-        env: { ...process.env, LANYWHERE_STATE_DIR: dir, LANYWHERE_STATS_PORT: '0', LANYWHERE_PUBLIC_PORT: '0',
-            LANYWHERE_LANPLAY_PORT: String(LP_PORT), LANYWHERE_SHUTDOWN_GRACE_MS: '0' },
-    });
-    const logs = [];
-    server.stdout.on('data', (d) => logs.push(String(d)));
+    const server = await startLocalRelay(dir);
     const ok = (m) => console.log('  ok', m);
     try {
-        // LAN Play may be listening before the native TCP and UDP sockets.
-        await until(() => {
-            const output = logs.join('');
-            return output.includes('lan play en UDP') && output.includes(`datos UDP en ${PORT}`);
-        }, 5000, 'arranque');
         // ---------- A: grupo de una consola, un emulador se une ----------
         const host = new Console('Zorro Audaz 12');
         await host.connect();
@@ -459,4 +485,6 @@ async function main() {
     }
 }
 
-main().then(() => process.exit(0), (e) => { console.error('FALLO:', e.message); process.exit(1); });
+module.exports = { startLocalRelay, lanPort: () => LP_PORT, Console, networkInfo, nodeInfo,
+    until, sleep, GAME, NI, NODES, NS, LDN, NET13 };
+if (require.main === module) main().then(() => process.exit(0), (e) => { console.error('FALLO:', e.message); process.exit(1); });

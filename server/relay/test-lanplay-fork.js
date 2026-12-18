@@ -1,14 +1,8 @@
 'use strict';
 // Independent protocol peer modelled on jieluojun/ldn_mitm@1014c70d; no Switch code is executed.
-const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path'),vm=require('vm');
-const {spawn}=require('child_process'),dgram=require('dgram');const L=require('./lanplay');
-// Reuse only the existing native relay test client; fork packets below are encoded independently.
-const testPort=25000+2*(process.pid%10000), testLpPort=testPort+1;
-const common=fs.readFileSync(path.join(__dirname,'test-lanplay.js'),'utf8').split('async function main()')[0]
- .replace('const PORT = 22460, LP_PORT = 22451;', `const PORT = ${testPort}, LP_PORT = ${testLpPort};`);
-const context={require,Buffer,process,console,__dirname,setTimeout,clearTimeout};vm.createContext(context);
-vm.runInContext(common+'\nthis.fixture={Console,networkInfo,nodeInfo,until,sleep,PORT,LP_PORT,GAME,NI,NODES,NS,LDN,NET13};',context);
-const {Console,networkInfo,nodeInfo,until,sleep,PORT,LP_PORT,GAME,NI,NODES,NS,LDN,NET13}=context.fixture;
+const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
+const {once}=require('node:events'),dgram=require('dgram');const L=require('./lanplay');
+const {startLocalRelay,lanPort,Console,networkInfo,nodeInfo,until,sleep,GAME,NI,NODES,NS,LDN,NET13}=require('./test-lanplay');
 const MAGIC=0x11451400, CONTROL=0x4243, GAME_V2=0x474e, BROADCAST=0x0a0dffff;
 function ldn(type,body=Buffer.alloc(0),seq=17) { // stock-compatible stamped frame with zero-run compression
  const z=[];for(let i=0;i<body.length;){const x=body[i++];z.push(x);if(!x){let n=0;while(i<body.length&&!body[i]&&n<255){n++;i++;}z.push(n)}}
@@ -17,7 +11,7 @@ function ldn(type,body=Buffer.alloc(0),seq=17) { // stock-compatible stamped fra
 }
 function withId(p,id){p=Buffer.from(p);p.writeUInt16BE(id,4);p.writeUInt16BE(0,10);let n=0;for(let i=0;i<20;i+=2)n+=p.readUInt16BE(i);while(n>>>16)n=(n&65535)+(n>>>16);p.writeUInt16BE((~n)&65535,10);return p;}
 class ForkPeer {
- constructor(virt,real,name,endpoint={host:'127.0.0.1',port:LP_PORT}){this.virt=virt;this.real=real;this.name=name;this.endpoint=endpoint;this.scan=[];this.sync=[];this.received=[];this.frags=new Map();this.wires=[];}
+ constructor(virt,real,name,endpoint={host:'127.0.0.1',port:lanPort()}){this.virt=virt;this.real=real;this.name=name;this.endpoint=endpoint;this.scan=[];this.sync=[];this.received=[];this.frags=new Map();this.wires=[];}
  async start(){this.sock=dgram.createSocket('udp4');this.sock.on('message',m=>this.receive(m));await new Promise(r=>this.sock.bind(0,'127.0.0.1',r));this.raw(Buffer.from([0]));}
  raw(data){this.sock.send(data,this.endpoint.port,this.endpoint.host);}
  ip(dst,id,port,data){const packet=withId(L.udpPacket(this.virt,port,dst,port,data),id);if(packet.length<=1400)return this.raw(Buffer.concat([Buffer.from([1]),packet]));
@@ -34,8 +28,8 @@ class ForkPeer {
  host(){this.info=networkInfo(this.real,this.name);this.info[0x10]=0x91;this.control(1,this.info);}
  close(){this.sock.close();}
 }
-async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-'));const server=spawn(process.execPath,[path.join(__dirname,'server.js'),'--port',String(PORT)],{stdio:['ignore','pipe','inherit'],env:{...process.env,LANYWHERE_STATE_DIR:dir,LANYWHERE_STATS_PORT:'0',LANYWHERE_PUBLIC_PORT:'0',LANYWHERE_LANPLAY_PORT:String(LP_PORT),LANYWHERE_SHUTDOWN_GRACE_MS:'0'}});let logs='';server.stdout.on('data',b=>logs+=b);
- const all=[];try{await until(()=>logs.includes('lan play en UDP'),5000,'server');
+async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-'));const server=await startLocalRelay(dir);
+ const all=[];try{
  // A: native host, fork station: broadcast SCAN/CONNECT and normalized SYNC.
  const native=new Console('NativeHost');all.push(native);await native.connect();const g=Buffer.alloc(8);g.writeBigUInt64LE(GAME);const nick=Buffer.alloc(32);nick.write('NativeHost');native.send(1,Buffer.concat([g,nick,NET13]));native.onRoom(await native.frame(0x81));await native.register();const ni=networkInfo(native.ip,'NativeHost');ni[0x10]=1;native.send(7,ni);await sleep(80);
  const guest=new ForkPeer(0x0a0d0555,0xc0a8012a,'ForkGuest');all.push(guest);await guest.start();guest.control(0);const seen=await until(()=>guest.scan.find(x=>x.from===native.ip),4000,'fork scan');
@@ -96,6 +90,6 @@ async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-'
  assert.equal(dead.connectSeen, attempts, 'expired join must not keep flooding');
 
  console.log('Fork format: native↔fork discovery, targeted join, SYNC and UDP passed in both host directions (simulated)');
- }finally{for(const p of all)try{p.close()}catch{}server.kill('SIGTERM');await sleep(150);fs.rmSync(dir,{recursive:true,force:true});}}
+ }finally{for(const p of all)try{p.close()}catch{}if(server.exitCode===null){const done=once(server,'exit');server.kill('SIGTERM');await done;}fs.rmSync(dir,{recursive:true,force:true});}}
 if(require.main===module)run().catch(e=>{console.error(e);process.exitCode=1;});
-module.exports={ForkPeer,ldn,withId,Console,networkInfo,nodeInfo,until,sleep,PORT,LP_PORT,GAME,NI,NODES,NS,LDN,NET13};
+module.exports={ForkPeer,ldn,withId,Console,networkInfo,nodeInfo,until,sleep,startLocalRelay,GAME,NI,NODES,NS,LDN,NET13};

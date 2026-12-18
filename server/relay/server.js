@@ -1560,7 +1560,7 @@ const appointmentWeb = require('./appointments-web').create({
     store: appointments, available: () => ready && !paused && !draining,
     rooms: appointmentWebRooms, rateAllowed: ip => allowed(ip, 'appointments'), log,
 });
-const listenersReady = Promise.all([...emulatorServices.map(service => service.ready), appointmentWeb?.ready]);
+const listenersReady = Promise.all([...emulatorServices.map(service => service.ready), appointmentWeb?.ready, lanplay?.ready]);
 listenersReady.catch(error => {
     if (draining) return;
     log(`optional listener failed: ${error.message}`);
@@ -1638,12 +1638,15 @@ function listenForGames(retries) {
         udp.bind(port, UDP_BIND_ADDRESS, () => {
             udp.off('error', bindFailed);
             transportReady = true;
-            listenersReady.then(() => { ready = true; realmNativePort = port; realmReady(); }, () => {});
+            ready = true;
+            realmNativePort = port;
+            realmReady();
             log(`control TCP en ${port}; tráfico del mes ${(traffic.bytes / 1e9).toFixed(2)} GB de ${CAP_BYTES / 1e9} GB`);
             log(`datos UDP en ${port}`);
         });
     });
 }
-listenForGames(8);
+// Wait for all explicitly configured listeners before accepting any game.
+listenersReady.then(() => { if (!draining) listenForGames(8); }, () => {});
 
 module.exports = { rooms, cleanNick, lanplay };

@@ -1,13 +1,13 @@
 'use strict';
 // Real relay server + independent fork-format UDP peer; no Switch device is emulated.
-const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path'),{spawn}=require('child_process');
+const assert=require('assert'),fs=require('fs'),os=require('os'),path=require('path');
 const {once}=require('node:events');
 const P=require('./tcp-stream-protocol');
-const {ForkPeer,Console,networkInfo,nodeInfo,until,sleep,PORT,LP_PORT,GAME,NODES,NS,LDN}=require('./test-lanplay-fork');
+const {ForkPeer,Console,networkInfo,nodeInfo,until,sleep,startLocalRelay,GAME,NODES,NS,LDN}=require('./test-lanplay-fork');
 function legacy(type,owner,id,port=0,data=Buffer.alloc(0)){const h=Buffer.alloc(8);h[0]=type;h[1]=owner;h.writeUInt16LE(id,2);h.writeUInt16LE(port,4);h.writeUInt16LE(data.length,6);return Buffer.concat([h,data]);}
 function cmd(peer,op,owner,id,nonce,fields={},data=Buffer.alloc(0)){return P.encode(peer,{op,owner,id,nonce,...fields},data);}
-async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-stream-'));const server=spawn(process.execPath,[path.join(__dirname,'server.js'),'--port',String(PORT)],{stdio:['ignore','pipe','inherit'],env:{...process.env,LANYWHERE_STATE_DIR:dir,LANYWHERE_STATS_PORT:'0',LANYWHERE_PUBLIC_PORT:'0',LANYWHERE_LANPLAY_PORT:String(LP_PORT),LANYWHERE_SHUTDOWN_GRACE_MS:'0'}});let logs='';server.stdout.on('data',b=>logs+=b);const all=[];
- try {await until(()=>logs.includes('lan play en UDP'),5000,'server');
+async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-stream-'));const server=await startLocalRelay(dir);
+ const all=[];try{
  const host=new Console('NativeHost');all.push(host);await host.connect();host.send(11);const caps=await host.frame(0x89);assert(caps.readUInt32LE()&128);assert(caps.readUInt32LE()&256);
  const game=Buffer.alloc(8);game.writeBigUInt64LE(GAME);const nick=Buffer.alloc(32);nick.write('NativeHost');host.send(1,Buffer.concat([game,nick,Buffer.from([3])]));host.onRoom(await host.frame(0x81));await host.register();const info=networkInfo(host.ip,'NativeHost');info[0x10]=1;host.send(7,info);await sleep(100);
  const guest=new ForkPeer(0x0a0d0555,0xc0a8012a,'ForkGuest');all.push(guest);await guest.start();guest.control(0);const seen=await until(()=>guest.scan.find(x=>x.from===host.ip),4000,'scan');guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]));

@@ -1267,6 +1267,17 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         pingNonce = crypto.randomBytes(4); // Rust echoes all 5 wire bytes; Node echoes their first 4.
         sendTo(upstreamClient, P.PING, pingNonce);
     }
+    // A configured local gateway is a required listener. Upstream realms
+    // continue to report their own readiness after their discovery probe.
+    const ready = upstream ? undefined : new Promise((resolveBind, rejectBind) => {
+        const failed = error => rejectBind(new Error('LAN Play UDP bind failed: ' + error.message));
+        sock.once('error', failed);
+        sock.bind(port, bindAddress, () => {
+            sock.off('error', failed);
+            log('lan play en UDP ' + port);
+            resolveBind();
+        });
+    });
     if (upstream) {
         resolve(upstream.host, { family: 4 }).then(({ address }) => {
             if (closed) return;
@@ -1282,7 +1293,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             perIp.set(address, 1);
             sock.bind(0, '0.0.0.0', () => { if (!closed) { try { sock.setRecvBufferSize(1024 * 1024); } catch {} keepalive(); log(`lan play upstream ${upstream.id} ready for probe`); } });
         }).catch(onFailure);
-    } else sock.bind(port, bindAddress, () => log(`lan play en UDP ${port}`));
+    }
 
     // Reference fork retries CONNECT every 500 ms for ~3 s. Keep retries
     // bounded and tied to the same room epoch and member object.
@@ -1370,6 +1381,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
     statsTimer.unref();
 
     return {
+        ready,
         stats: () => ({ clients: clients.size, bridges: bridges.size }),
         locator: code => {
             const b = bridges.get(code);

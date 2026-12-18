@@ -19,7 +19,7 @@ function tool(name, args = [], env = process.env) {
 }
 
 async function ephemeralPorts() {
-    const sockets = Array.from({ length: 3 }, () => net.createServer());
+    const sockets = Array.from({ length: 2 }, () => net.createServer());
     await Promise.all(sockets.map((socket) => new Promise((resolve, reject) => {
         socket.once('error', reject);
         socket.listen(0, '127.0.0.1', resolve);
@@ -41,7 +41,7 @@ async function relay(t, paused = false) {
         }
         await fs.rm(directory, { recursive: true, force: true });
     });
-    const [port, dashboard, operations] = await ephemeralPorts();
+    const [dashboard, operations] = await ephemeralPorts();
     const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('LANYWHERE_')));
     const env = {
         ...inherited,
@@ -50,7 +50,8 @@ async function relay(t, paused = false) {
         LANYWHERE_OPS_PORT: String(operations),
         LANYWHERE_PUBLIC_PORT: '0',
         LANYWHERE_LANPLAY_PORT: '0',
-        LANYWHERE_HEALTH_CONTROL_PORT: String(port),
+        LANYWHERE_CONTROL_BIND_ADDRESS: '127.0.0.1',
+        LANYWHERE_UDP_BIND_ADDRESS: '127.0.0.1',
         LANYWHERE_SHUTDOWN_GRACE_MS: '250',
         LANYWHERE_CAP_GB: paused ? '0.000001' : '100',
     };
@@ -58,8 +59,8 @@ async function relay(t, paused = false) {
         const month = new Date().toISOString().slice(0, 7);
         await fs.writeFile(path.join(directory, 'traffic.json'), JSON.stringify({ month, bytes: 5000 }));
     }
-    child = spawn(process.execPath, [path.join(root, 'server/relay/server.js'), '--port', String(port)], {
-        env, stdio: ['ignore', 'ignore', 'pipe'],
+    child = spawn(process.execPath, [path.join(root, 'server/relay/server.js'), '--port', '0'], {
+        env, stdio: ['ignore', 'pipe', 'pipe'],
     });
     exited = new Promise((resolve) => {
         child.once('exit', resolve);
@@ -68,6 +69,15 @@ async function relay(t, paused = false) {
     let errors = '';
     child.stderr.on('data', (chunk) => { errors += chunk.toString(); });
 
+    let output = '', port = 0;
+    child.stdout.on('data', chunk => {
+        output += chunk;
+        const result = /datos UDP en (\d+)\b/.exec(output);
+        if (result) port = Number(result[1]);
+    });
+    for (let n = 0; n < 250 && !port && child.exitCode === null; n++) await delay(20);
+    assert(port > 0, output + errors);
+    env.LANYWHERE_HEALTH_CONTROL_PORT = String(port);
     try {
         await tool('healthcheck.cjs', paused ? ['--allow-paused'] : [], env);
     } catch (error) {
