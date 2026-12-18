@@ -71,6 +71,68 @@ class NativeLanPlayTransport(unittest.TestCase):
                 checked += 1
         self.assertGreaterEqual(checked, 3)
 
+    def test_fork_roster_order(self):
+        source = (ROOT / "console/ldn_mitm/source/lanplay_direct.cpp").read_text()
+        roster = source[source.index("    void ForkRoster("):source.index("    bool HostAllows(")]
+        # Control time explicitly so duplicate beacons, the 16-bit sequence
+        # wrap and legacy unnumbered hosts can be exercised without sleeps.
+        unit = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+struct Session {
+    static constexpr size_t InfoBytes = 0x480;
+    uint8_t network_info[InfoBytes]{};
+    struct Peer { bool fork=true; uint32_t address=10,real=10; uint64_t last=0; } peers[8]{};
+    uint64_t time=10000,missing_since=0;
+    uint16_t last_sync=0;
+    unsigned join_attempts=1, deliveries=0;
+    bool active=true, hosting=false, joined=false;
+    uint64_t monotonic_ms() const {return time;}
+    static uint32_t Le32(const uint8_t *) {return 10;}
+    static bool ValidInfo(const uint8_t *) {return true;}
+    static bool ContainsSelf(const uint8_t *p) {return p[1000]!=0;}
+    static bool Normalize(uint8_t *,uint32_t) {return true;}
+    void SyncPeers(const uint8_t *p) {joined=ContainsSelf(p);}
+    void DropPeer(unsigned member) {assert(member==0); active=joined=false;}
+    void Queue(unsigned from,unsigned kind,const uint8_t *p,size_t size) {
+        assert(from==0 && kind==4 && size==InfoBytes && ContainsSelf(p));
+        ++deliveries;
+    }
+    void receive(bool present,uint16_t seq,bool beacon=false) {
+        uint8_t info[InfoBytes]{};
+        info[1000]=present;
+        ForkRoster(10,info,seq,beacon);
+    }
+""" + roster + r"""
+};
+int main() {
+    Session ordered;
+    ordered.receive(false,65533);
+    assert(!ordered.joined && !ordered.deliveries);
+    ordered.receive(true,65534); ordered.receive(true,65535); ordered.receive(true,1);
+    assert(ordered.joined && !ordered.join_attempts && ordered.deliveries==3);
+    ordered.receive(false,65534);
+    ordered.receive(false,65534,true); ordered.time+=900; ordered.receive(false,65534,true);
+    assert(ordered.active && ordered.last_sync==1);
+    ordered.receive(false,2);
+    assert(!ordered.active && ordered.deliveries==3);
+    Session legacy;
+    legacy.receive(true,0); legacy.receive(false,0); legacy.time+=850;
+    legacy.receive(true,0); legacy.receive(false,0);
+    assert(legacy.active && legacy.deliveries==2);
+    legacy.time+=800; legacy.receive(false,0);
+    assert(!legacy.active && legacy.deliveries==2);
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="fork-roster-") as temp:
+            cpp, exe = Path(temp) / "roster.cpp", Path(temp) / "roster"
+            cpp.write_text(unit)
+            subprocess.run(shlex.split(os.environ.get("CXX", "c++")) +
+                           ["-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
+            subprocess.run([exe], check=True)
+
+
     def test_direct_wire_lifecycle(self):
         with tempfile.TemporaryDirectory(prefix="lanywhere-native-lanplay-") as temp:
             build = Path(temp) / "lwip"

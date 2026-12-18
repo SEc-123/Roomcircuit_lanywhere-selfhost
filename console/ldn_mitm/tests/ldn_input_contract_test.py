@@ -25,9 +25,9 @@ header = (native / 'lanywhere_relay.hpp').read_text()
 functions = '\n'.join(slices.function(source, signature) for signature in [
     'static bool MatchesScanFilter(', 'Result LANDiscovery::resolveGameLcid(',
     'Result LANDiscovery::scan(', 'void LANDiscovery::onPublicGroup(', 'void LANDiscovery::leaveAutoRoom(',
-    'Result LANDiscovery::createNetwork(', 'Result LANDiscovery::connect(',
+    'Result LANDiscovery::createNetwork(', 'Result LANDiscovery::connect(', 'Result LANDiscovery::connectRoom(',
     'Result LANDiscovery::openAccessPoint(', 'Result LANDiscovery::setAdvertiseData(',
-    'Result LANDiscovery::openStation(', 'Result LANDiscovery::closeStation(',
+    'Result LANDiscovery::openStation(', 'Result LANDiscovery::closeStation(', 'Result LANDiscovery::disconnect(',
     'Result LANDiscovery::destroyNetwork(', 'void LANDiscovery::roomCloseStations(',
     'void LANDiscovery::onSyncNetwork(', 'void LANDiscovery::onNetworkInfoChanged(',
     'bool LANDiscovery::isNodeStateChanged(', 'Result LANDiscovery::setStationAcceptPolicy(',
@@ -45,25 +45,52 @@ relay_functions = '\n'.join(slices.function(relay, signature) for signature in [
     'bool MakeMatchFilter(', 'bool MatchesFilter(', 'void AddCachedIdentity(',
 ])
 template = Path(__file__).with_name('lcid_entry_harness.cpp.in').read_text().split('int main(){', 1)[0]
+start = template.index('Result LANDiscovery::connectRoom(')
+template = template[:start] + template[template.index('/* ACTUAL_ENTRIES */', start):]
+template = template.replace('namespace ams::mitm::lanywhere {', '''
+namespace ams::mitm::tcpstream {
+struct GameSession {
+ struct Owner { u64 process,program; } owner;
+ u64 binding_id,transport_epoch,session_nonce;u32 self_ip,capabilities;u8 network_id[32];
+};
+struct Proxy{void BeginBinding(const GameSession&){}void EndBinding(u64){}};
+Proxy& Global(){static Proxy proxy;return proxy;}
+}
+namespace ams::mitm::lanywhere {''')
 template = template.replace('class LANDiscovery {public:', 'enum class DisconnectReason {None};\nclass LANDiscovery {public:')
 template = template.replace('#include "node_lobby.h"', '#include "node_lobby.h"\n#include "lanplay_codec.hpp"\n#include <functional>')
 template = template.replace('std::memset(out,0x45,n);', 'static unsigned seed=1;std::memset(out,seed++,n);')
-template = template.replace('enum class LdnMsg {Scan};', 'enum class LdnMsg {Scan,Disconnect};')
+template = template.replace('enum class LdnMsg {Scan};', 'enum class LdnMsg {Scan,Connect,Disconnect};')
 template = template.replace('bool SendControl(u8,LdnMsg,const void*,size_t){++effects;return true;}', '''
 static int disconnected=-1, notified=0;
 bool SendControl(u8 to,LdnMsg kind,const void*,size_t) {
  if(kind==LdnMsg::Disconnect){disconnected=to;++notified;}
  ++effects;return true;
+}
+bool DisconnectManualStation(const GameRoute&r,u8 host,u32 ip,bool confirmed){
+ if((!confirmed&&!GameRouteStillCurrent(r))||!r.room_token||r.room_token!=current.room_token||ip!=0x0a0d0001)return false;
+ return SendControl(host,LdnMsg::Disconnect,nullptr,0);
+}
+bool MatchJoinPending(const MatchJoinAttempt&){return true;}
+bool CaptureTcpTransport(u64*,u32*,u32*){return false;}
+int MemberOfIp(u32 ip){return ip==0x0a0d0001?3:-1;}
+static ldn::NodeInfo lastGuest{};
+bool SendControl(u8 to,LdnMsg kind,const void*data,size_t bytes,const MatchJoinAttempt*){
+ if(kind==LdnMsg::Connect&&bytes==sizeof(lastGuest))std::memcpy(&lastGuest,data,bytes);
+ return SendControl(to,kind,data,bytes);
 }''')
 template = template.replace('#include "ldn_types.hpp"', '#include "ldn_types.hpp"\n#include "station_filter.hpp"')
 template = template.replace('Result initNetworkInfo(){networkInfo={};return 0;}', 'Result initNetworkInfo();')
 template = template.replace(' Result resolveGameLcid(', '''
  StationFilter acceptFilter{};
+ std::mutex tcpBindingLock;u8 tcpNetworkId[32]{};
+ u64 callerProcessId=1,tcpBindingId=1,tcpSessionNonce=0,tcpTransportEpoch=0;
+ u32 tcpSelfIp=0;
  Result getFakeMac(MacAddress*mac){*mac={};mac->raw[0]=2;return 0;}
  struct Station { int member=-1; };
  std::array<Station,7>stations{};
  void roomCloseStations();void resetStations(){stations={};}
- Result openStation();Result closeStation();Result destroyNetwork();
+ Result openStation();Result closeStation();Result disconnect();Result destroyNetwork();
  void onSyncNetwork(NetworkInfo*);void onNetworkInfoChanged(bool contentChanged=false);
  std::array<NodeLatestUpdate,8>nodeChanges{};std::array<u8,8>nodeLastStates{};
  unsigned events=0;
@@ -190,13 +217,63 @@ int main(int argc,char**argv){
   filter.ssid=published.common.ssid;
   assert(MatchesScanFilter(filter,published));
   puts("PASS repeated pairing creates fresh SSIDs, with a stable SSID across live advertisement changes");
+ }else if(!std::strcmp(argv[1],"station")){
+  StationFilter filter;
+  for(unsigned attempt=0;attempt<3;++attempt){
+   reset("lanplay-cn-jax",true);encode({record});LANDiscovery game;game.hostProgramId=program;
+   game.state=CommState::Station;game.autoRoom=true;
+   lanywhere::current.discovery.node_id=2;
+   lanywhere::current.room_epoch=100+attempt;
+   UserConfig user{};NetworkInfo info{};
+   info.networkId.intentId.localCommunicationId=lcid;
+   info.common.bssid.raw[2]=attempt==2?0x39:0x21;
+   info.ldn.nodes[0].ipv4Address=0x0a0d0001;info.ldn.nodes[0].localCommunicationVersion=7;
+   physical_step=[&]{game.onSyncNetwork(&info);};
+   assert(!game.connectRoom(&info,&user,7));physical_step={};
+   const auto address=lanywhere::lastGuest.macAddress;
+   assert(address.raw[2]==info.common.bssid.raw[2]);
+   if(!attempt)assert(filter.add(address));
+   assert(filter.allows(StationFilter::AllowListed,address)==(attempt!=2));
+   assert(filter.allows(StationFilter::DenyListed,address)==(attempt==2));
+  }
+  puts("PASS direct station address is stable across attempts and scoped to its host");
+ }else if(!std::strcmp(argv[1],"timeout")){
+  for(int kind=0;kind<10;kind++){
+   reset("self",true);encode({record});LANDiscovery game;game.hostProgramId=program;
+   game.state=CommState::Station;game.autoRoom=kind==3;
+   NetworkInfo info{};info.networkId.intentId.localCommunicationId=lcid;
+   info.ldn.nodes[0].ipv4Address=0x0a0d0001;info.ldn.nodes[0].localCommunicationVersion=7;
+   UserConfig user{};int ticks=0;const auto before=lanywhere::notified;
+   physical_step=[&]{
+    if(++ticks!=1)return;
+    if(kind==1)++lanywhere::current.room_token;
+    if(kind==2)game.hostMember=-1; // explicit rejection or host left
+    if(kind==4)++lanywhere::current.room_epoch;
+    if(kind>=5)game.onSyncNetwork(&info);
+   };
+   auto rc=game.connectRoom(&info,&user,7);physical_step={};
+   if(kind>=5){
+    assert(!rc&&game.state==CommState::StationConnected&&ticks==1);
+    if(kind>=6)lanywhere::current.room_epoch+=2; // new socket after RESUME
+    if(kind>=8)++lanywhere::current.room_token; // different private party
+    if(kind==7||kind==9)assert(!game.disconnect());
+    assert(!game.closeStation()&&lanywhere::notified==before+(kind<8?1:0));
+   }else{
+    assert(rc&&game.hostMember==-1&&!game.onlineGame&&ticks==(kind==2?1:30));
+    assert(lanywhere::notified==before+(kind==0?1:0));
+   }
+   assert(!leaves&&lanywhere::InRoom());
+  }
+  puts("PASS manual timeouts require the original stream, confirmed guests can leave after same-lease RESUME");
  }else if(!std::strcmp(argv[1],"turns")){
   // A paired guest can immediately become a host, using the same service object.
   // Preserve the private relay room, but retire its old game session.
   reset("self",true);encode({record});LANDiscovery game;game.hostProgramId=program;
   game.state=CommState::Initialized;
   assert(!game.openStation()); game.onlineGame=true;game.hostMember=3;
+  game.ownedGameRoute=lanywhere::current;
   NetworkInfo other{};other.networkId.intentId.localCommunicationId=lcid;
+  other.ldn.nodes[0].ipv4Address=0x0a0d0001;
   other.ldn.advertiseDataSize=132;std::memset(other.ldn.advertiseData,0xca,132);
   other.ldn.nodes[1].ipv4Address=0xa0d0001;
   std::strcpy(other.ldn.nodes[1].userName,"Previous peer");
@@ -247,7 +324,11 @@ int main(int argc,char**argv){
    assert(game.connect(&changed,&user,3)&&effects==before);
    changed=current;++changed.ldn.nodes[0].ipv4Address;
    assert(game.connect(&changed,&user,3)&&effects==before);
-   assert(!game.connect(&current,&user,3)&&seen_join==lcid&&connected_id.sessionId.low==18);
+   physical_step=[&]{game.onSyncNetwork(&current);};
+   assert(!game.connect(&current,&user,3)&&seen_join==lcid&&game.networkInfo.networkId.sessionId.low==18);
+   std::memcpy(&connected_id,game.tcpNetworkId,sizeof(connected_id));
+   assert(connected_id.sessionId==current.networkId.sessionId);
+   physical_step={};
   }
   puts("PASS rescanning the same BSSID cannot redirect an older game result");
  }else{
@@ -298,11 +379,11 @@ with tempfile.TemporaryDirectory(prefix='ldn-input-contract-') as temp:
         str(cpp),str(native/'ldn_types.cpp'),'-o',str(binary)
     ],check=True,timeout=40)
     results=[]
-    for case in ('scan','advertise','network','turns','rescan','sync','ssid'):
+    for case in ('scan','advertise','network','turns','rescan','sync','ssid','station','timeout'):
         completed=subprocess.run([str(binary),case],capture_output=True,text=True,timeout=10)
         print(completed.stdout,end='');print(completed.stderr,end='')
         results.append({'case':case,'passed':completed.returncode==0,'exit_code':completed.returncode,'output':completed.stdout+completed.stderr})
-inputs = [native / name for name in ('lan_discovery.cpp', 'lanywhere_relay.cpp', 'lanplay_direct.cpp', 'public_scan_pages.hpp', 'ldn_types.cpp', 'ldn_types.hpp')]
+inputs = [native / name for name in ('lan_discovery.cpp', 'lanywhere_relay.cpp', 'lanplay_direct.cpp', 'public_scan_pages.hpp', 'station_filter.hpp', 'ldn_types.cpp', 'ldn_types.hpp')]
 report={'source_sha256':hashlib.sha256(source.encode()).hexdigest(),
         'source_files_sha256':{str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
         'scope':'actual native entry/filter functions with controlled filesystem and transport boundaries',

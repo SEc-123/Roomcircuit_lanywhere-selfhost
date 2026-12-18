@@ -122,12 +122,11 @@ namespace ams::mitm::ldn {
 				AMS_UNUSED(reply);
                 if (type == LANPacketType::SyncNetwork) {
                     LogFormat("SyncNetwork");
-                    NetworkInfo *info = (decltype(info))data;
-                    if (size != sizeof(*info)) {
-                        return -1;
-                    }
-
-                    this->discovery->onSyncNetwork(info);
+                    if (size != sizeof(NetworkInfo)) return -1;
+                    // The wire header does not guarantee NetworkInfo alignment.
+                    NetworkInfo info;
+                    std::memcpy(&info, data, sizeof(info));
+                    this->discovery->onSyncNetwork(&info);
                 } else {
                     LogFormat("LDTcpSocket::onRead unhandle type %d", static_cast<int>(type));
                     return -1;
@@ -886,7 +885,8 @@ namespace ams::mitm::ldn {
             case lanywhere::LdnMsg::Sync: {
                 if ((this->state == CommState::Station || this->state == CommState::StationConnected) &&
                     from == this->hostMember && size == sizeof(NetworkInfo)) {
-                    NetworkInfo info = *static_cast<const NetworkInfo *>(data);
+                    NetworkInfo info;
+                    std::memcpy(&info, data, sizeof(info));
                     this->onSyncNetwork(&info);
                 }
                 break;
@@ -942,9 +942,9 @@ namespace ams::mitm::ldn {
                 if (this->ownedGameRoute.room_token) lanywhere::LeaveGameRoom(this->ownedGameRoute);
                 else lanywhere::LeaveRoom();
             }
-            this->ownedGameRoute = {};
             lanywhere::Log("ldn: fuera del grupo abierto");
         }
+        this->ownedGameRoute = {};
     }
 
     // El anfitrión cierra el grupo: las estaciones de la sala tienen que enterarse (en LAN lo hace el cierre del TCP).
@@ -952,7 +952,8 @@ namespace ams::mitm::ldn {
         // A game can close its station without calling Disconnect first.
         // A manually joined relay room stays open, so free the host's LDN slot.
         if (this->onlineGame && !this->autoRoom && this->state == CommState::StationConnected && this->hostMember >= 0) {
-            lanywhere::SendControl(this->hostMember, lanywhere::LdnMsg::Disconnect, nullptr, 0);
+            lanywhere::DisconnectManualStation(this->ownedGameRoute, this->hostMember,
+                                                this->networkInfo.ldn.nodes[0].ipv4Address, true);
         }
         this->hostMember = -1;
         if (this->state != CommState::AccessPointCreated) {
@@ -1181,7 +1182,13 @@ namespace ams::mitm::ldn {
         std::scoped_lock state_lock(this->pollMutex);
         if (!this->initialized) return MAKERESULT(LdnModuleId, 32);
         if (this->hostMember >= 0) {
-            lanywhere::SendControl(this->hostMember, lanywhere::LdnMsg::Disconnect, nullptr, 0);
+            if (this->autoRoom) {
+                lanywhere::SendControl(this->hostMember, lanywhere::LdnMsg::Disconnect, nullptr, 0);
+            } else {
+                lanywhere::DisconnectManualStation(this->ownedGameRoute, this->hostMember,
+                                                    this->networkInfo.ldn.nodes[0].ipv4Address,
+                                                    this->state == CommState::StationConnected);
+            }
             this->hostMember = -1;
         }
         this->leaveAutoRoom();
@@ -1408,14 +1415,27 @@ namespace ams::mitm::ldn {
             svcSleepThread(100000000L);
             state_lock.lock();
         }
+        if (this->state != CommState::StationConnected) {
+            this->tcp->close();
+            return MAKERESULT(ModuleID, 31);
+        }
         const auto &actual = this->networkInfo;
-        if (this->state != CommState::StationConnected || this->tcp->isClosed() ||
+        // The host can send a roster update for a different guest while we
+        // are joining. Verify actual membership, including non-contiguous slots.
+        bool admitted = false;
+        for (int i = 1; i < NodeCountMax; ++i) {
+            const auto &slot = actual.ldn.nodes[i];
+            if (slot.isConnected && slot.ipv4Address == myNode.ipv4Address) admitted = true;
+        }
+        if (this->tcp->isClosed() || !admitted || !myNode.ipv4Address || !hostIp || myNode.ipv4Address == hostIp ||
+            !actual.ldn.nodes[0].isConnected || actual.ldn.nodeCount < 2 ||
+            actual.ldn.nodeCount > actual.ldn.nodeCountMax || actual.ldn.nodeCountMax > NodeCountMax ||
             std::memcmp(&actual.networkId, &networkInfo->networkId, sizeof(NetworkId)) ||
             !(actual.common.bssid == networkInfo->common.bssid) ||
             actual.ldn.nodes[0].ipv4Address != hostIp ||
             static_cast<u16>(actual.ldn.nodes[0].localCommunicationVersion) != localCommunicationVersion) {
             this->tcp->close();
-            if (this->state == CommState::StationConnected) this->setState(CommState::Station);
+            this->setState(CommState::Station);
             return MAKERESULT(ModuleID, 31);
         }
         return 0;
@@ -1453,10 +1473,16 @@ namespace ams::mitm::ldn {
         if (host < 0) {
             return MAKERESULT(ModuleID, 31);
         }
-        NodeInfo myNode = {0};
+        NodeInfo myNode{};
         Result rc = this->getNodeInfo(&myNode, userConfig, localCommunicationVersion);
         if (R_FAILED(rc)) {
             return rc;
+        }
+        if (route.discovery.node_id >= 2) {
+            // A direct transport gets a new local epoch on each join. A station
+            // returning to this host with the same virtual address must still
+            // match its guest list. Keep the local bit and the two address bytes.
+            std::memcpy(myNode.macAddress.raw + 1, networkInfo->common.bssid.raw + 1, 3);
         }
         this->initNodeStateChange();
         this->onlineGame = true;
@@ -1496,10 +1522,14 @@ namespace ams::mitm::ldn {
         state_lock.lock();
         if (this->state != CommState::StationConnected) {
             tcpstream::Global().EndBinding(this->tcpBindingId);
+            if (!this->autoRoom && !match && this->state == CommState::Station && this->hostMember == host) {
+                lanywhere::DisconnectManualStation(route, host, networkInfo->ldn.nodes[0].ipv4Address, false);
+            }
             this->hostMember = -1;
             this->onlineGame = false;
             return MAKERESULT(ModuleID, 31);
         }
+        if (!this->autoRoom && !match) this->ownedGameRoute = route;
         return 0;
     }
 

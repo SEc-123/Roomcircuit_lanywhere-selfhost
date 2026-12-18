@@ -267,6 +267,7 @@ namespace ams::mitm::lanywhere {
     void Log(const char *fmt, ...);
 
     bool SendControl(u8 dest, LdnMsg msg, const void *data, size_t size, const MatchJoinAttempt *match = nullptr);
+    bool DisconnectManualStation(const GameRoute &expected, u8 host, u32 host_ip, bool confirmed);
     // Saca el siguiente mensaje de control: tamaño de los datos (sin el LdnMsg) o -1 si no hay.
     ssize_t TakeControl(u8 *from, LdnMsg *msg, void *buffer, size_t size,
                         ControlSelector select = nullptr, const void *context = nullptr);

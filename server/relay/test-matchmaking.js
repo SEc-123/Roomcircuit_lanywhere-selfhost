@@ -113,6 +113,47 @@ test('reserved JOIN retains network identity when TCP capability is negotiated a
     assert.equal((await answerClaim(guest)).token, admitted.token, 'same-socket claim recovery remains idempotent');
 });
 
+test('exact reservations reach the host filter, quick matching only uses open policies', async t => {
+    const { open } = await launch(t);
+    const [host, guest, quick] = await Promise.all(['Host', 'Guest', 'Quick'].map(open));
+    await host.create();
+    const publish = policy => {
+        const info = group([host], 2);
+        info[0x62] = policy;
+        return host.publish(info);
+    };
+    await publish(0);
+    const initial = request();
+    assert.equal((await reservation(quick, initial)).state, S.ASSIGNED);
+    await publish(2);
+    assert.equal((await reservation(quick, initial)).state, S.CLOSED);
+    const waiting = request();
+    for (const policy of [2, 3]) {
+        await publish(policy);
+        assert.equal((await reservation(quick, waiting)).state, S.WAITING);
+        const exact = request({ target: host.code });
+        assert.equal((await reservation(guest, exact)).state, S.ASSIGNED);
+        await publish(1);
+        assert.equal((await reservation(guest, exact)).state, S.CLOSED);
+        sendClaim(guest, host, exact);
+        assert.equal((await answerClaim(guest)).error, E.NO_SEAT);
+    }
+    await publish(3);
+    await publish(0);
+    assert.equal((await reservation(quick, waiting)).state, S.ASSIGNED, 'opening without a capacity change wakes the queue');
+    await publish(3);
+    assert.equal((await reservation(quick, waiting)).state, S.CLOSED);
+    const exact = request({ target: host.code });
+    assert.equal((await reservation(guest, exact)).state, S.ASSIGNED);
+    sendClaim(guest, host, exact);
+    const admitted = await answerClaim(guest);
+    assert.ok(admitted.room);
+    host.relay(admitted.index, 5);
+    await host.frame(T.MEMBER_LEFT, body => body[0] === admitted.index);
+    assert.equal((await reservation(quick, request({ target: host.code }))).state, S.ASSIGNED,
+        'host rejection frees the reserved seat');
+});
+
 test('eight FIFO requests wait for real publication, hold capacity, and consume a racing ticket once', async (t) => {
     const { open } = await launch(t);
     const [host, legacy, reconnect] = await Promise.all(['Harbor', 'Birch', 'Robin'].map(open));

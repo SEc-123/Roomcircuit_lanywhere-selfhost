@@ -14,6 +14,8 @@
 #define LWIP_ICMP 1
 #define LWIP_RAW 1
 #define LWIP_TCP 1
+// Game TCP sockets can opt in to per-connection address reuse.
+#define SO_REUSE 1
 #define LWIP_UDP 1
 #define MEM_ALIGNMENT 8
 #define MEM_SIZE (192 * 1024)

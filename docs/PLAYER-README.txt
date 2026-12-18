@@ -92,5 +92,5 @@ Dying Light: Platinum Edition · Mario Kart 8 Deluxe · Monster Hunter Rise · M
 Animal Crossing: New Horizons · Super Smash Bros. Ultimate · Stardew Valley · Luigi's Mansion 3
 Overcooked! 2 · Diablo III: Eternal Collection · Mario Party Superstars · Kirby Fighters 2
 Pokémon Scarlet · Pokémon Violet · Borderlands 2: Game of the Year Edition · Dragon Ball FighterZ
-完整候选清单见 GAMES.txt。双机实测状态见项目的验证记录。
-See GAMES.txt for the full candidate list and the project's validation record for two-console test status.
+本地无线游戏清单见 GAMES.txt。
+See GAMES.txt for games with local wireless modes.

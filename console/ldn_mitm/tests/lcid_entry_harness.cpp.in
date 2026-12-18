@@ -119,7 +119,7 @@ class LANDiscovery {public:
  Result connectRoom(const NetworkInfo*n,UserConfig*,u16,const lanywhere::MatchJoinAttempt* = nullptr,const lanywhere::GameRoute* = nullptr);
  void leaveAutoRoom();
  Result initTcp(bool){++effects;return 0;}Result initNetworkInfo(){networkInfo={};return 0;}
- Result getNodeInfo(NodeInfo*n,const UserConfig*,u16 version){n->localCommunicationVersion=version;return 0;}
+ Result getNodeInfo(NodeInfo*n,const UserConfig*,u16 version){n->localCommunicationVersion=version;n->ipv4Address=0xc0a80102;return 0;}
  void setState(CommState s){state=s;}void initNodeStateChange(){}void updateNodes(){published=networkInfo;}
  void onDisconnectFromHost(){}
 };
@@ -167,11 +167,12 @@ int main(){
  // With no active room and public mode off, all physical-LAN values stay raw,
  // even without a cache. No relay matching, lookup or room operation occurs.
  for(u64 raw:{UINT64_MAX,u64(0),u64(42)}){
-  for(int reply=0;reply<6;reply++){
+  for(int reply=0;reply<10;reply++){
    reset();cache_open=false;lanywhere::current.discovery.public_enabled=false;
    LANDiscovery local;local.hostProgramId=violet;local.state=CommState::Station;
    sf.flag=1;sf.networkId.intentId.localCommunicationId=raw;have_offer=true;
    offered.ldn.nodeCount=1;offered.ldn.nodes[0].localCommunicationVersion=7;
+   offered.ldn.nodes[0].ipv4Address=0xc0a80101;offered.ldn.nodes[0].isConnected=1;
    offered.networkId.intentId.localCommunicationId=raw;count=8;
    assert(local.scan(out,&count,sf)==0&&count==1&&physical_calls==1&&page_calls==0&&match_calls==0&&lookups==0);
    int ticks=0;
@@ -180,12 +181,21 @@ int main(){
     if(reply==0)return; // TCP connected, but no LDN SYNC arrived.
     if(reply==1){local.tcp->close();return;}
     local.networkInfo=offered;
+    if(reply!=6){
+     auto &ldn=local.networkInfo.ldn;
+     ldn.nodeCount=2;
+     ldn.nodes[4].nodeId=4;ldn.nodes[4].isConnected=1;
+     ldn.nodes[4].ipv4Address=reply==7?0xc0a80103:0xc0a80102;
+     if(reply==8)ldn.nodes[4].isConnected=0;
+     if(reply==9)ldn.nodes[0].isConnected=0;
+    }
     if(reply==2)++local.networkInfo.networkId.sessionId.low;
     if(reply==3)++local.networkInfo.common.bssid.raw[0];
     if(reply==4)++local.networkInfo.ldn.nodes[0].localCommunicationVersion;
     local.state=CommState::StationConnected;
    };
    const auto rc=local.connect(&out[0],&user,7);physical_step={};
+   if(reply>=6&&!rc){std::puts("FAIL: missing host or guest in physical roster accepted");return 1;}
    if(!reply&&!rc){std::puts("FAIL: physical TCP without LDN SYNC reported a successful join");return 1;}
    assert((!rc)==(reply==5)&&physical_connects==1&&seen_join==0&&lookups==0);
    assert((local.state==CommState::StationConnected)==(reply==5));

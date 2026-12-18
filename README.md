@@ -25,7 +25,7 @@ Emulator crossplay is a preview. Use the same compatible game and update on each
 
 ## Install
 
-You need a Switch running Atmosphère, an internet connection, and a game with a compatible Local Wireless mode. See [game update compatibility](docs/GAME-VERSION-COMPATIBILITY.md).
+You need a Switch running Atmosphère, an internet connection, and a game with a compatible Local Wireless mode. See the [game list](compatibility/PLAYER-GAMES.txt) and [game update requirements](docs/GAME-VERSION-COMPATIBILITY.md).
 
 1. Download the **full SD ZIP** (`switch-online-*-sd.zip`) from the [latest release](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/latest).
 2. Extract it on a computer. Merge the ZIP's `atmosphere/` and `switch/` folders, and `config/` if present, into the root of your SD card. This installs RoomCircuit's version of the `ldn_mitm` module.

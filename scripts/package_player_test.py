@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise player ZIP packaging in a temporary fixture without Switch hardware."""
 import importlib.util
-import json
 import pathlib
 import re
 import shutil
@@ -47,38 +46,31 @@ def exefs():
 def main():
     game_text = (PROJECT / 'compatibility/PLAYER-GAMES.txt').read_text(encoding='utf-8')
     listed = {}
-    for line in game_text.splitlines():
-        match = re.fullmatch(r'(.+)  \[([NOX](?:/[NOX])*)\]', line)
-        if match:
-            title, origins = match.groups()
-            assert key(title) not in listed, f'duplicate candidate: {title}'
-            assert not re.search(r'\b(?:nintendo\s*)?switch\s*2\b', title, re.I)
-            listed[key(title)] = set(origins.split('/'))
-    xlink_source = PROJECT / 'compatibility/switch1-xlink-catalog.json'
-    nt_source = PROJECT / 'compatibility/switch1-ntdeals-us-catalog.json'
-    # The public source includes the attributed title list, without bulk third-party snapshots.
-    assert xlink_source.exists() == nt_source.exists(), 'Incomplete local catalog fixtures'
-    if xlink_source.exists():
-        xlink = json.loads(xlink_source.read_text(encoding='utf-8'))['rows']
-        nt = json.loads(nt_source.read_text(encoding='utf-8'))['products']
-        expected = {}
-        def add(title, origin): expected.setdefault(key(title), set()).add(origin)
-        for row in xlink:
-            if row['in_switch1_candidate_scope'] and row['reported_mode'] == 'local_wireless': add(row['title'], 'X')
-        for row in nt:
-            if ('local_wireless' in row['collection_pages'] and
-                    not re.search(r'\b(?:nintendo\s*)?switch\s*2\b', fix_text(row['title']), re.I)):
-                add(row['title'], 'N')
-        add('Mario Kart 8 Deluxe', 'O')
-        assert listed == expected, 'Candidate list is inconsistent with the stated evidence sources'
-    assert f'Candidate titles: {len(listed)}' in game_text
-    assert 'Games verified in real two-console matches with this plugin: 0' in game_text
+    header, entries = game_text.split('Candidate titles: ', 1)
+    total, rows = entries.strip().split('\n', 1)
+    sources = set(re.findall(r'^([A-Z])  .+\n +https://\S+', header, re.MULTILINE))
+    assert sources == {'E', 'O', 'X', 'S'}
+    for line in rows.strip().splitlines():
+        match = re.fullmatch(r'(.+)  \[([A-Z](?:/[A-Z])*)\]', line)
+        assert match, f'bad candidate row: {line}'
+        title, origins = match.groups()
+        assert key(title) and key(title) not in listed, f'duplicate candidate: {title}'
+        assert not re.search(r'\b(?:nintendo\s*)?switch\s*2\b', title, re.I)
+        labels = origins.split('/')
+        assert set(labels) <= sources and len(labels) == len(set(labels)), line
+        listed[key(title)] = set(labels)
+    assert int(total) == len(listed)
+    assert all(key(name) not in listed for name in ('Operation: Tango', 'Stumble Guys', 'Sword Art Online Fractured Daydream'))
     examples = ('Dying Light: Platinum Edition', 'Mario Kart 8 Deluxe', 'Monster Hunter Rise',
                 'Monster Hunter Generations Ultimate', 'Animal Crossing: New Horizons', 'Super Smash Bros. Ultimate',
                 'Stardew Valley', "Luigi's Mansion 3", 'Overcooked! 2', 'Diablo III: Eternal Collection',
                 'Mario Party Superstars', 'Kirby Fighters 2', 'Pokémon Scarlet', 'Pokémon Violet',
                 'Borderlands 2: Game of the Year Edition', 'Dragon Ball FighterZ')
-    for name in examples:
+    more_titles = (
+                'Pokémon Sword', 'Pokémon Shield', 'Pokémon Legends: Arceus',
+                'Pokémon Brilliant Diamond', 'Pokémon Shining Pearl', 'Pokémon Legends: Z-A',
+                'Pokémon FireRed Version', 'Pokémon LeafGreen Version', 'It Takes Two')
+    for name in examples + more_titles:
         assert key(name) in listed
 
     with tempfile.TemporaryDirectory(prefix='switch-player-package-') as td:

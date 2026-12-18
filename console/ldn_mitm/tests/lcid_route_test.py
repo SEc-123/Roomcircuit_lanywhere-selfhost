@@ -23,7 +23,7 @@ def main():
     source, header = SRC.read_text(), HDR.read_text()
     signatures = ('bool CaptureDiscoveryRoute(', 'bool CaptureGameRoute(', 'bool CaptureHostGameRoute(',
                   'bool GameRouteStillCurrent(', 'bool DiscoveryRouteStillSelected(const DiscoveryRoute &route) {',
-                  'Result CreateRoom(', 'Result JoinRoom(', 'void LeaveGameRoom(')
+                  'Result CreateRoom(', 'Result JoinRoom(', 'void LeaveGameRoom(', 'bool DisconnectManualStation(')
     bodies = [extract.function(source, signature) for signature in signatures]
     enter = extract.function(source, 'Result Enter(')
     # The production final check must precede changing any existing room or sending a handshake.
@@ -32,6 +32,8 @@ def main():
     assert enter.index('ChooseEnterRoute(pinned, discovery_route') < enter.index('Handshake(')
     assert enter.index('!PinnedRouteCurrentLocked(*discovery_route)') < enter.index('Install(s)')
     assert enter.index('Install(s)') < enter.index('joined->room_token = g_token')
+    assert enter.index('Install(s)') < enter.index('g_room_start_epoch = g_stream_epoch.load()')
+    assert 'g_room_start_epoch =' not in extract.function(source, 'RecoveryResult Reconnect()')
     route, game_route = actual_struct(header, 'DiscoveryRoute'), actual_struct(header, 'GameRoute')
     harness = r'''
 #include "node_lobby.h"
@@ -53,6 +55,20 @@ namespace util {void Strlcpy(char *o,const char *i,size_t n){if(n){std::snprintf
 enum class RelayState {Idle,InRoom,Connecting,Error};
 static std::mutex g_lock,g_room_lifecycle_lock;static RelayState g_state=RelayState::Idle;static u32 g_token=0;static int leaves=0;
 static bool g_recovering=false;
+constexpr u8 MaxMembers=8,T_Relay=4;
+enum class LdnMsg : u8 {Disconnect=5};
+static std::mutex g_send_lock;
+static int g_tcp=10,sent_disconnects=0;
+static u8 g_my_index=2;
+static u64 g_game_id=0,g_room_start_epoch=9;
+struct Member{bool present;u32 ip;};
+static Member g_members[MaxMembers]{};
+static bool SendFrameTo(int fd,u8 type,const void*data,size_t size,const void*,size_t extra) {
+ const auto*payload=static_cast<const u8*>(data);
+ assert(fd==10&&type==T_Relay&&size==2&&!extra&&payload[0]==1&&payload[1]==5);
+ ++sent_disconnects;
+ return true;
+}
 static void LeaveCurrentRoom(){leaves++;g_state=RelayState::Idle;g_token=0;}
 static std::atomic<u64> g_stream_epoch{1};static std::atomic<bool> g_stream_ready{false};static sockaddr_in g_server{};
 static char g_room_provider[33]="self",g_error[128]{},g_code[8]="ABC234";static bool g_public=true;
@@ -144,6 +160,44 @@ int main(){unsigned checks=0;reset();GameRoute route{};
  // Token and endpoint own cleanup; transport epoch may change on RESUME.
  reset();g_state=RelayState::InRoom;g_stream_ready=true;g_server.sin_addr.s_addr=htonl(0x7f000001);g_server.sin_port=htons(11460);
  std::strcpy(g_room_provider,"lanplay-cn-jax");g_stream_epoch=9;g_token=77;assert(CaptureGameRoute(&route));
+ // A timeout only releases our own guest seat on the still-current transport.
+ constexpr u32 host_ip=0x0a0d0002;
+ g_members[1]={true,host_ip};
+ assert(DisconnectManualStation(route,1,host_ip,false)&&sent_disconnects==1);
+ assert(!DisconnectManualStation(route,8,host_ip,false)&&!DisconnectManualStation(route,1,host_ip+1,false));
+ for(unsigned mutation=0;mutation<13;mutation++){
+  auto candidate=route;
+  switch(mutation){
+   case 0: ++candidate.room_token;break;
+   case 1: ++candidate.room_epoch;break;
+   case 2: ++candidate.room_code[1];break;
+   case 3: ++candidate.discovery.ipv4;break;
+   case 4: ++candidate.discovery.port;break;
+   case 5: candidate.discovery.provider[0]='X';break;
+   case 6: g_members[1].present=false;break;
+   case 7: g_direct_session=true;break;
+   case 8: g_stream_ready=false;break;
+   case 9: g_game_id=42;break;
+   case 10: g_recovering=true;break;
+   case 11: g_my_index=1;break;
+   case 12: g_tcp=-1;break;
+  }
+  assert(!DisconnectManualStation(candidate,1,host_ip,false)&&sent_disconnects==1);
+  assert(!DisconnectManualStation(candidate,1,host_ip,true)&&sent_disconnects==1);
+  g_members[1].present=true;g_direct_session=false;g_stream_ready=true;
+  g_game_id=0;g_recovering=false;g_my_index=2;g_tcp=10;++checks;
+ }
+ // A successful RESUME preserves the lease and address but replaces the stream.
+ g_stream_epoch=11;
+ assert(!DisconnectManualStation(route,1,host_ip,false)&&sent_disconnects==1);++checks;
+ assert(DisconnectManualStation(route,1,host_ip,true)&&sent_disconnects==2);++checks;
+ ++g_token;assert(!DisconnectManualStation(route,1,host_ip,true));--g_token;++checks;
+ ++g_members[1].ip;assert(!DisconnectManualStation(route,1,host_ip,true));--g_members[1].ip;++checks;
+ // Even reused room codes and tokens cannot make an old lease current again.
+ g_room_start_epoch=11;
+ assert(!DisconnectManualStation(route,1,host_ip,true)&&sent_disconnects==2);++checks;
+ g_room_start_epoch=9;g_stream_epoch=9;
+ assert(g_state==RelayState::InRoom&&leaves==0);
  GameRoute missing=route;missing.room_token=0;LeaveGameRoom(missing);assert(leaves==0);
  g_token=88;assert(!GameRouteStillCurrent(route));LeaveGameRoom(route);assert(leaves==0);g_token=77;
  std::strcpy(g_code,"DEF567");assert(!GameRouteStillCurrent(route));LeaveGameRoom(route);assert(leaves==0);std::strcpy(g_code,"ABC234");

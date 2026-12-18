@@ -555,9 +555,8 @@ function openCapacity(room) {
 }
 
 function nativeMatchCapacity(room) {
-    // The gateway cannot reserve seats on an emulator's LAN listener, and only
-    // AlwaysAccept makes an unconditional offer to strangers possible.
-    return room.members[0]?.socket?.virtual || room.published?.info[ACCEPT_POLICY] !== 0 ? 0 : openCapacity(room);
+    // A reservation cannot guarantee a seat on an emulator's LAN listener.
+    return room.members[0]?.socket?.virtual ? 0 : openCapacity(room);
 }
 
 function hasSeat(room) {
@@ -595,6 +594,9 @@ function describeGameAccess(room) {
 }
 
 function matchGameAccess(room, criteria, ip, action) {
+    // Only an explicit selection may try a guest list. The host still
+    // checks the station address before publishing it as connected.
+    if (!criteria.target && room?.published?.info[ACCEPT_POLICY] !== 0) return false;
     const access = room?.published?.gameAccess;
     if (!criteria.grant) return !access?.hash;
     if (!access?.hash || room.code !== criteria.target || room.gameId !== criteria.gameId) return false;
@@ -1062,6 +1064,7 @@ function onFrame(socket, type, body) {
             if (!member || !member.room.gameId || member.index !== 0)
                 return sendError(socket, E.BAD_REQUEST, 'solo el anfitrión puede publicar');
             const { room } = member;
+            const previousPolicy = room.published?.info[ACCEPT_POLICY];
             if (body.length === 0) {
                 room.published = null;
                 roomMetadata.clearGameVersion(room);
@@ -1100,7 +1103,7 @@ function onFrame(socket, type, body) {
                 if (!previous) stats.count('groupsPublished');
                 if (!previous) log(`sala ${room.code}: grupo publicado (juego ${room.gameId.toString(16)})`);
             }
-            matches.roomChanged(room);
+            matches.roomChanged(room, previousPolicy !== room.published?.info[ACCEPT_POLICY]);
             appointmentPush?.roomChanged(room);
             return;
         }

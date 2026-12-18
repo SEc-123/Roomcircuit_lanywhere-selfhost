@@ -188,6 +188,8 @@ struct Impl {
     uint8_t pending_join[NodeBytes + 6]{};
     uint64_t join_retry_at = 0;
     unsigned join_attempts = 0;
+    uint16_t last_sync = 0;
+    uint64_t missing_since = 0;
     Endpoint endpoint{};
     int socket = -1;
     netif interface{};
@@ -605,6 +607,45 @@ struct Impl {
         }
         return Le32(info + 0x68) == host && ValidInfo(info);
     }
+    bool ContainsSelf(const uint8_t *info) const {
+        for (unsigned i = 1; i < peers.size(); i++) {
+            const auto *slot = info + 0x68 + i * NodeBytes;
+            if (slot[11] && Le32(slot) == self) return true;
+        }
+        return false;
+    }
+    void ForkRoster(uint32_t source, uint8_t *info, uint16_t seq, bool beacon) {
+        if (!active || hosting || !peers[0].fork || source != peers[0].address ||
+            (!joined && (!join_attempts || beacon)) || !ValidInfo(info) ||
+            Le32(info + 0x68) != peers[0].real || std::memcmp(info, network_info, 32) ||
+            std::memcmp(info + 0x20, network_info + 0x20, 6))
+            return;
+        // SYNC is broadcast to the whole node. Only a current roster containing
+        // this station can admit it. Ignore reordering across the 16-bit wrap.
+        const bool ordered = !beacon && seq && last_sync;
+        if (seq && last_sync && (seq == last_sync || static_cast<uint16_t>(seq - last_sync) >= 0x8000))
+            return;
+        const uint64_t now = monotonic_ms();
+        if (!ContainsSelf(info)) {
+            if (!joined) return;
+            // Old hosts may advertise just a beacon after losing the last guest.
+            // A single old beacon or unstamped SYNC is not a removal.
+            if (!ordered) {
+                if (!missing_since) missing_since = now;
+                if (now - missing_since < 750) return;
+            }
+            DropPeer(0);
+            return;
+        }
+        missing_since = 0;
+        if (beacon || !Normalize(info, source)) return;
+        if (seq) last_sync = seq;
+        peers[0].last = now;
+        join_attempts = 0;
+        std::memcpy(network_info, info, InfoBytes);
+        SyncPeers(info);
+        Queue(0, 4, info, InfoBytes);
+    }
     bool HostAllows(bool fork) const {
         return host_flavor == NodeFlavorNone || host_flavor == (fork ? NodeFlavorFork : NodeFlavorStandard);
     }
@@ -712,9 +753,10 @@ struct Impl {
                 else
                     std::memcpy(info, network_info, InfoBytes);
                 LdnUdp(fork ? Broadcast : source, 1, info, InfoBytes, fork);
-            } else if (kind == 1 && bytes == InfoBytes)
+            } else if (kind == 1 && bytes == InfoBytes) {
                 RememberScan(source, decoded, fork ? NodeFlavorFork : NodeFlavorStandard);
-            else if (fork && kind == 2 && hosting && published && HostAllows(true) &&
+                if (fork) ForkRoster(source, decoded, seq, true);
+            } else if (fork && kind == 2 && hosting && published && HostAllows(true) &&
                      bytes == NodeBytes + 6 && !std::memcmp(decoded + NodeBytes, network_info + 0x20, 6)) {
                 const int member = AddPeer(source, Le32(decoded), true);
                 if (member < 0 || decoded[11] != 1)
@@ -722,14 +764,8 @@ struct Impl {
                 Put32(decoded, source);
                 peers[member].last = monotonic_ms();
                 Queue(member, 3, decoded, NodeBytes);
-            } else if (fork && kind == 3 && !hosting && active && bytes == InfoBytes &&
-                       source == peers[0].address && !std::memcmp(decoded, network_info, 32) &&
-                       !std::memcmp(decoded + 0x20, network_info + 0x20, 6)) {
-                if (Normalize(decoded, source)) {
-                    std::memcpy(network_info, decoded, InfoBytes);
-                    SyncPeers(decoded);
-                    Queue(0, 4, decoded, InfoBytes);
-                }
+            } else if (fork && kind == 3 && bytes == InfoBytes) {
+                ForkRoster(source, decoded, seq, false);
             } else if (fork && kind == 4 && bytes == 12) {
                 RememberMapping(decoded, Le32(decoded + 8), source);
                 if (active && (hosting ? HostAllows(true) : peers[0].fork) &&
@@ -856,12 +892,20 @@ struct Impl {
                 item.size = 0;
             }
         }
+        const bool host_lost = !hosting && member == 0;
         peers[member] = {};
+        if (host_lost) {
+            peers = {};
+            own_member = 0;
+            control_head = control_count = join_attempts = 0;
+            fragment_head = fragment_count = event_head = event_count = 0;
+            packets.Clear();
+        }
         Queue(member, 0xff, nullptr, 0);
         for (auto &flow : flows)
-            if (flow.used && flow.peer == address)
+            if (flow.used && (host_lost || flow.peer == address))
                 ReleaseFlow(flow, false);
-        if (!hosting && member == 0) {
+        if (host_lost) {
             active = false;
             joined = false;
             std::snprintf(error, sizeof(error), "Game host disconnected. Rejoin the room.");
@@ -937,7 +981,7 @@ struct Impl {
                     Le32(decoded) == flow->peer && decoded[11] == 1) {
                     self.Queue(flow->member, 3, decoded, size);
                 } else if (!self.hosting && kind == 3 && size == InfoBytes && ValidInfo(decoded) &&
-                           Le32(decoded + 0x68) == flow->peer &&
+                           Le32(decoded + 0x68) == flow->peer && self.ContainsSelf(decoded) &&
                            !std::memcmp(decoded, self.network_info, 32) &&
                            !std::memcmp(decoded + 0x20, self.network_info + 0x20, 6)) {
                     std::memcpy(self.network_info, decoded, InfoBytes);
@@ -1069,6 +1113,9 @@ struct Impl {
         flow->source_port = sport;
         flow->destination_port = dport;
         const ip_addr_t local = Address(self), remote = Address(peer);
+        // Reuse a fixed game port across different peers. tcp_connect still
+        // rejects identical active and TIME_WAIT tuples, including late ACKs.
+        if (!ldn && sport) ip_set_option(pcb, SOF_REUSEADDR);
         if (tcp_bind(pcb, &local, sport) != ERR_OK ||
             tcp_connect(pcb, &remote, dport, TcpConnected) != ERR_OK) {
             ReleaseFlow(*flow, false);
@@ -1421,8 +1468,8 @@ struct Impl {
         game = 0;
         own_member = 0;
         host_flavor = NodeFlavorNone;
-        join_retry_at = 0;
-        join_attempts = 0;
+        join_retry_at = missing_since = 0;
+        join_attempts = last_sync = 0;
         error[0] = 0;
         epoch++;
     }
@@ -2004,6 +2051,8 @@ void Publish(const void *info, size_t size) {
     if (size != InfoBytes || !ValidInfo(static_cast<const uint8_t *>(info)) ||
         Le32(static_cast<const uint8_t *>(info) + 0x68) != impl->self)
         return;
+    const bool last_guest_left = impl->host_flavor == NodeFlavorFork &&
+        impl->network_info[0x67] > 1 && static_cast<const uint8_t *>(info)[0x67] == 1;
     std::memcpy(impl->network_info, info, size);
     impl->SyncPeers(impl->network_info);
     impl->PinHostFlavor();
@@ -2012,6 +2061,8 @@ void Publish(const void *info, size_t size) {
         uint8_t fork_info[InfoBytes];
         impl->ForkInfo(fork_info);
         impl->LdnUdp(Broadcast, 1, fork_info, size, true);
+        // No remaining station means the usual per-member SYNC loop is empty.
+        if (last_guest_left) impl->LdnUdp(Broadcast, 3, fork_info, size, true);
     } else {
         impl->LdnUdp(Broadcast, 1, info, size, false);
     }

@@ -60,7 +60,7 @@ int main(int argc,char**argv){assert(argc==2);const unsigned port=std::strtoul(a
  else if(op=="JOIN"){std::string g;uint32_t host;unsigned flavor;cmd>>g>>host>>flavor;game=std::strtoull(g.c_str(),nullptr,0);auto target=Network(host);NodeRoomLocator selected{};std::memcpy(selected.network_id,target.data(),32);std::memcpy(selected.bssid,target.data()+0x20,6);selected.flavor=flavor;selected.host_ip=host;std::pair<std::string,std::array<uint8_t,0x480>> found;uint8_t filter[96]{};tcpstream::Put64(filter,game);lanplay::Put32(filter+92,1);const int count=lanplay::Scan(filter,sizeof(filter),&selected,Found,&found);bool ok=count>0&&lanplay::Join(found.first.c_str(),game);if(ok){info=found.second;uint8_t node[64]{};lanplay::Put32(node,lanplay::State().address);node[4]=2;node[11]=1;std::memcpy(node+12,"Native guest",13);lanplay::Put16(node+46,1);ok=lanplay::SendControl(0,3,node,sizeof(node));}Emit("{\"event\":\"join\",\"ok\":"+std::string(ok?"true":"false")+",\"found\":"+std::to_string(count)+"}");}
  else if(op=="UDP"){uint32_t dest;unsigned id,size;cmd>>dest>>id>>size;auto b=Payload(lanplay::State().address,id,size);const bool ok=lanplay::SendData(dest,46000+id,45000,b.data(),b.size());Emit("{\"event\":\"sentudp\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
  else if(op=="LISTENERS") { receive_twice=true; udp::listeners.Set(64,45000,0,0,false); udp::listeners.Set(65,45000,0,0,false); Emit("{\"event\":\"listeners\"}"); }
- else if(op=="OPEN"){uint32_t dest;unsigned id;cmd>>dest>>id;auto s=lanplay::State();tcpstream::Frame f;f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Open;f.source_port=48000+id;f.destination_port=6500;f.aux=8192;f.data=info.data();f.size=32;const bool ok=SendFrame(f,s.epoch);Emit("{\"event\":\"sentopen\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
+ else if(op=="OPEN"){uint32_t dest;unsigned id;cmd>>dest>>id;auto s=lanplay::State();tcpstream::Frame f;f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Open;f.source_port=48000+id;unsigned port;if(cmd>>port)f.source_port=port;f.destination_port=6500;f.aux=8192;f.data=info.data();f.size=32;const bool ok=SendFrame(f,s.epoch);Emit("{\"event\":\"sentopen\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
  else if(op=="DATA"){uint32_t dest;unsigned id,size;cmd>>dest>>id>>size;auto s=lanplay::State();auto b=Payload(s.address,id,size);tcpstream::Frame f;f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Data;f.seq=seqs[id];f.data=b.data();f.size=b.size();const bool ok=SendFrame(f,s.epoch);if(ok)seqs[id]+=size;Emit("{\"event\":\"sentdata\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
  else if(op=="FIN"){
   uint32_t dest;unsigned id;cmd>>dest>>id;
@@ -69,6 +69,16 @@ int main(int argc,char**argv){assert(argc==2);const unsigned port=std::strtoul(a
   assert(SendFrame(f,s.epoch));
  }
  else if(op=="LEAVE"){lanplay::Leave();member_slots.clear();seqs.clear();Snapshot("left");}
+ else if(op=="KICK"){
+  uint32_t ip;cmd>>ip;
+  for(auto it=member_slots.begin();it!=member_slots.end();++it){
+   auto *node=info.data()+0x68+64*it->second;
+   if(!node[11]||lanplay::Le32(node)!=ip)continue;
+   assert(lanplay::SendControl(it->first,5,nullptr,0));
+   std::memset(node,0,64);info[0x67]--;member_slots.erase(it);Sync();
+   Emit(R"({"event":"kick"})");break;
+  }
+ }
  else if(op=="STATE")Snapshot("state");
  else if(op=="QUIT")running=false;
  else assert(false);

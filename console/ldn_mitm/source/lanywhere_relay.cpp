@@ -112,6 +112,8 @@ namespace ams::mitm::lanywhere {
         u32 g_udp_features;
         u32 g_capabilities;
         std::atomic<u64> g_stream_epoch{1};
+        // Set under g_lock on fresh admission only. RESUME keeps the lease.
+        u64 g_room_start_epoch = 0;
         std::atomic<bool> g_stream_ready{false};
         char g_room_provider[33] = "self";
         u64 g_host_program_id;
@@ -1570,6 +1572,7 @@ namespace ams::mitm::lanywhere {
             g_server = server;
             if (owner) std::memcpy(g_room_ticket, owner, sizeof(g_room_ticket));
             Install(s);
+            g_room_start_epoch = g_stream_epoch.load();
             Log("en la sala %s como miembro %u", g_code, g_my_index);
             g_state = RelayState::InRoom;
             if (owner || (discovery_route && discovery_route->selection_epoch))
@@ -2936,6 +2939,26 @@ namespace ams::mitm::lanywhere {
         const u8 head[2] = { dest, static_cast<u8>(msg) };
         Log("ldn -> miembro %u: mensaje %u (%zu bytes)", dest, static_cast<u8>(msg), size);
         return SendFrame(T_Relay, head, sizeof(head), data, size);
+    }
+
+    bool DisconnectManualStation(const GameRoute &expected, u8 host, u32 host_ip, bool confirmed) {
+        // A failed join can only be cancelled on its original connection.
+        // An admitted station can leave after RESUME on the same room lease.
+        std::scoped_lock room_lock(g_lock);
+        if (g_direct_session.load() || g_state != RelayState::InRoom || g_recovering || g_game_id ||
+            !expected.room_token || g_token != expected.room_token ||
+            std::memcmp(g_code, expected.room_code, CodeLength) ||
+            g_server.sin_addr.s_addr != expected.discovery.ipv4 || g_server.sin_port != expected.discovery.port ||
+            std::strcmp(g_room_provider, expected.discovery.provider) ||
+            host >= MaxMembers || host == g_my_index || !host_ip || !g_members[host].present ||
+            g_members[host].ip != host_ip) return false;
+        std::scoped_lock send_lock(g_send_lock);
+        const u64 epoch = g_stream_epoch.load();
+        if (!g_stream_ready.load() || g_tcp < 0 || !g_room_start_epoch ||
+            expected.room_epoch < g_room_start_epoch || expected.room_epoch > epoch ||
+            (!confirmed && expected.room_epoch != epoch)) return false;
+        const u8 head[2] = {host, static_cast<u8>(LdnMsg::Disconnect)};
+        return SendFrameTo(g_tcp, T_Relay, head, sizeof(head), nullptr, 0);
     }
 
     ssize_t TakeControl(u8 *from, LdnMsg *msg, void *buffer, size_t size,
