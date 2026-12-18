@@ -14,6 +14,12 @@
 #define LWIP_ICMP 1
 #define LWIP_RAW 1
 #define LWIP_TCP 1
+// The bundled tcp_new_port increments before it checks the exclusive end.
+// Starting at 0xffff would wrap a 16-bit port to zero on the first bind.
+#define TCP_LOCAL_PORT_RANGE_START 0xc000u
+#define TCP_LOCAL_PORT_RANGE_END   0xffffu
+#define TCP_ENSURE_LOCAL_PORT_RANGE(port) \
+    ((u16_t)(TCP_LOCAL_PORT_RANGE_START + ((u32_t)(port) % (TCP_LOCAL_PORT_RANGE_END - TCP_LOCAL_PORT_RANGE_START))))
 // Game TCP sockets can opt in to per-connection address reuse.
 #define SO_REUSE 1
 #define LWIP_UDP 1

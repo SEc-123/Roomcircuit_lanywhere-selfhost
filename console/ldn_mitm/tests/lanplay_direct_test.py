@@ -140,6 +140,15 @@ int main() {
                 ["make", "-s", "-C", str(ROOT / "console/lanplay-lwip"), "-j4", f"BUILD={build}"],
                 check=True,
             )
+            port_test = Path(temp) / "tcp-auto-bind"
+            subprocess.run(
+                shlex.split(os.environ.get("CC", "cc"))
+                + ["-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'console/lanplay-lwip/include'}",
+                   str(ROOT / "console/ldn_mitm/tests/lanplay_port_test.c"),
+                   str(build / "liblanplay_lwip.a"), "-o", str(port_test)],
+                check=True,
+            )
+            subprocess.run([str(port_test)], check=True, timeout=10)
             driver = Path(temp) / "native-lanplay-driver"
             subprocess.run(
                 shlex.split(os.environ.get("CXX", "c++"))
