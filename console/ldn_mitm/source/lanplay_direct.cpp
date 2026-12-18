@@ -129,6 +129,13 @@ struct Peer {
     uint32_t address = 0, real = 0;
     bool fork = false, admitted = false;
     uint64_t last = 0;
+    uint16_t connect_sequence = 0;
+};
+struct Departure {
+    uint64_t at = 0;
+    uint32_t source = 0, real = 0;
+    uint16_t sequence = 0;
+    uint8_t bssid[6]{};
 };
 struct ScanEntry {
     uint8_t info[InfoBytes]{};
@@ -198,6 +205,7 @@ struct Impl {
     bool published = false;
     char error[64]{};
     std::array<Peer, 8> peers{};
+    std::array<Departure, 32> departures{};
     std::array<Flow, MaxFlows> flows{};
     std::array<Listener, 10> listeners{};
     std::array<ScanEntry, MaxScans> scans{};
@@ -424,7 +432,8 @@ struct Impl {
     }
     bool LdnUdp(uint32_t destination, uint8_t kind, const void *data, size_t size, bool fork) {
         uint8_t frame[FrameBytes];
-        const size_t bytes = EncodeLdn(frame, sizeof(frame), kind, data, size, fork ? ++sequence : 0);
+        if (fork && ++sequence == 0) ++sequence; // Zero is reserved for unstamped clients.
+        const size_t bytes = EncodeLdn(frame, sizeof(frame), kind, data, size, fork ? sequence : 0);
         return bytes && Udp(destination, LdnPort, LdnPort, frame, bytes, fork ? ForkControl : 0);
     }
     int PeerFor(uint32_t address) const {
@@ -607,6 +616,41 @@ struct Impl {
         }
         return Le32(info + 0x68) == host && ValidInfo(info);
     }
+    // Only strictly older stamps prove reordering. Legacy peers can send
+    // zero or reuse one stamp, so those controls keep their arrival order.
+    static bool OlderControl(uint16_t seq, uint16_t previous) {
+        return seq && previous && static_cast<uint16_t>(seq - previous) > 0x8000;
+    }
+    bool AcceptForkControl(uint32_t source, uint32_t real, uint16_t seq, bool bye) {
+        if (!real) return false;
+        if (!seq) return true;
+        const auto now = monotonic_ms();
+        const auto *bssid = network_info + 0x20;
+        const int member = PeerFor(source);
+        if (member >= 0 && peers[member].fork && peers[member].real == real &&
+            OlderControl(seq, peers[member].connect_sequence))
+            return false;
+        // A full room can have no free peer record. Remember the cancellation
+        // anyway, before an older CONNECT retry can claim the next free seat.
+        auto *slot = &departures.front();
+        for (auto &entry : departures) {
+            if (entry.at && now - entry.at < 5000 && entry.source == source &&
+                entry.real == real && !std::memcmp(entry.bssid, bssid, 6)) {
+                if (OlderControl(seq, entry.sequence)) return false;
+                slot = &entry;
+                break;
+            }
+            if (entry.at < slot->at) slot = &entry;
+        }
+        if (bye) {
+            slot->at = now;
+            slot->source = source;
+            slot->real = real;
+            slot->sequence = seq;
+            std::memcpy(slot->bssid, bssid, 6);
+        }
+        return true;
+    }
     bool ContainsSelf(const uint8_t *info) const {
         for (unsigned i = 1; i < peers.size(); i++) {
             const auto *slot = info + 0x68 + i * NodeBytes;
@@ -758,9 +802,11 @@ struct Impl {
                 if (fork) ForkRoster(source, decoded, seq, true);
             } else if (fork && kind == 2 && hosting && published && HostAllows(true) &&
                      bytes == NodeBytes + 6 && !std::memcmp(decoded + NodeBytes, network_info + 0x20, 6)) {
-                const int member = AddPeer(source, Le32(decoded), true);
-                if (member < 0 || decoded[11] != 1)
-                    return;
+                const uint32_t real = Le32(decoded);
+                if (decoded[11] != 1 || !AcceptForkControl(source, real, seq, false)) return;
+                const int member = AddPeer(source, real, true);
+                if (member < 0) return;
+                peers[member].connect_sequence = seq;
                 Put32(decoded, source);
                 peers[member].last = monotonic_ms();
                 Queue(member, 3, decoded, NodeBytes);
@@ -779,9 +825,18 @@ struct Impl {
                 }
             } else if (fork && kind == 5 && active && bytes == 12 &&
                        !std::memcmp(decoded, network_info + 0x20, 6)) {
+                const uint32_t real = Le32(decoded + 8);
                 const int member = PeerFor(source);
-                if (member >= 0 && peers[member].real == Le32(decoded + 8))
-                    DropPeer(member);
+                // Standard sessions use their LDN TCP disconnect. A delayed fork
+                // BYE for the same address must never remove that connection.
+                if (member >= 0 && !peers[member].fork) return;
+                if (hosting) {
+                    if (!HostAllows(true) || !AcceptForkControl(source, real, seq, true)) return;
+                } else if (member != 0 || OlderControl(seq, last_sync)) {
+                    // Other stations leave via the host's authoritative roster.
+                    return;
+                }
+                if (member >= 0 && peers[member].real == real) DropPeer(member);
             }
             return;
         }
@@ -1458,6 +1513,7 @@ struct Impl {
             }
         packets.Clear();
         peers = {};
+        departures = {};
         assemblies = {};
         fragment_head = fragment_count = 0;
         active = hosting = joined = published = false;

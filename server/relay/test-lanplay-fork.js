@@ -39,7 +39,22 @@ async function run(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lany-fork-'
  // A: native host, fork station: broadcast SCAN/CONNECT and normalized SYNC.
  const native=new Console('NativeHost');all.push(native);await native.connect();const g=Buffer.alloc(8);g.writeBigUInt64LE(GAME);const nick=Buffer.alloc(32);nick.write('NativeHost');native.send(1,Buffer.concat([g,nick,NET13]));native.onRoom(await native.frame(0x81));await native.register();const ni=networkInfo(native.ip,'NativeHost');ni[0x10]=1;native.send(7,ni);await sleep(80);
  const guest=new ForkPeer(0x0a0d0555,0xc0a8012a,'ForkGuest');all.push(guest);await guest.start();guest.control(0);const seen=await until(()=>guest.scan.find(x=>x.from===native.ip),4000,'fork scan');
- const wrong=Buffer.from(seen.info.subarray(0x20,0x26));wrong[0]^=0x80;guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),wrong]));await sleep(80);assert(!native.frames.some(f=>f.type===0x84&&f.body[1]===LDN.CONNECT),'wrong BSSID must not join');guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]));const relay=await native.frame(0x84,b=>b[1]===LDN.CONNECT);const index=relay[0],node=relay.subarray(2);assert.equal(node.readUInt32LE(0),guest.virt);guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]));const duplicate=await native.frame(0x84,b=>b[1]===LDN.CONNECT);assert.equal(duplicate[0],index,'repeated fork CONNECT keeps same room seat');
+ // BYE can overtake a CONNECT retry while a guest is still waiting for a seat.
+ const cancellation=Buffer.alloc(12);seen.info.copy(cancellation,0,0x20,0x26);cancellation.writeUInt32LE(guest.real,8);
+ const connectBody=Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]);
+ guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),Buffer.alloc(6,0xfe)]));
+ guest.seq=65534;guest.control(5,cancellation); // 65535
+ guest.seq=65533;guest.control(2,connectBody); // earlier 65534
+ await sleep(120);
+ assert(!native.frames.some(f=>f.type===0x84&&f.body[1]===LDN.CONNECT),'delayed retry took a cancelled seat');
+ guest.seq=65535; // first new CONNECT safely wraps
+ const wrong=Buffer.from(seen.info.subarray(0x20,0x26));wrong[0]^=0x80;guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),wrong]));await sleep(80);assert(!native.frames.some(f=>f.type===0x84&&f.body[1]===LDN.CONNECT),'wrong BSSID must not join');guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]));const relay=await native.frame(0x84,b=>b[1]===LDN.CONNECT);const index=relay[0],node=relay.subarray(2);assert.equal(node.readUInt32LE(0),guest.virt);
+ const joined=guest.seq;
+ guest.seq=65534;guest.control(5,cancellation); // obsolete cancellation
+ await sleep(100);
+ assert(!native.frames.some(f=>f.type===0x84&&f.body[1]===LDN.DISCONNECT),'old BYE removed a newer join');
+ guest.seq=joined;
+ guest.control(2,Buffer.concat([nodeInfo(guest.real,guest.name),seen.info.subarray(0x20,0x26)]));const duplicate=await native.frame(0x84,b=>b[1]===LDN.CONNECT);assert.equal(duplicate[0],index,'repeated fork CONNECT keeps same room seat');
  const sync=networkInfo(native.ip,'NativeHost',2);sync[0x10]=1;node.copy(sync,NODES+NS);sync[NODES+NS+10]=1;native.send(7,sync);native.send(4,Buffer.concat([Buffer.from([index,LDN.SYNC]),sync]));const received=await until(()=>guest.sync[0],3000,'fork sync');assert.equal(received.readUInt32LE(NODES+NS),guest.real);
  guest.game(native.ip,native.ip,Buffer.from('fork-to-native'));assert.equal((await until(()=>native.data.shift(),3000,'native data')).subarray(13).toString(),'fork-to-native');native.sendData(guest.virt,12345,12345,'native-to-fork');const out=await until(()=>guest.received.shift(),3000,'fork data');assert.equal(out.dst,guest.real);assert.equal(out.body.toString(),'native-to-fork');
  for(const size of [64,1400,1472]) {const payload=Buffer.alloc(size, size&255);guest.game(native.ip,native.ip,payload);const incoming=await until(()=>native.data.shift(),3000,'fork payload '+size);assert(incoming.subarray(13).equals(payload));native.sendData(guest.virt,12345,12345,payload);const outgoing=await until(()=>guest.received.shift(),3000,'native payload '+size);assert(outgoing.body.equals(payload));}

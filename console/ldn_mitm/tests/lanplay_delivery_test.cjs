@@ -76,10 +76,14 @@ async function forkAdmission(driver) {
     const relay = await router(), game = '0x0100A3D008C5C000';
     const nodes = [0, 1, 2].map(i => new Native(relay.port, i, driver));
     const [host, guest, late] = nodes, endpoints = new Map();
-    let earlyRoster;
+    let earlyRoster, pendingConnect, cancelled;
     relay.sock.on('message', (wire, from) => {
         if (wire[0] !== 1 || wire.length < 21) return;
         endpoints.set(wire.readUInt32BE(13), from);
+        if (wire.length >= 41 && wire.readUInt32BE(13) === late.ip && wire.readUInt16BE(5) === 0x4243) {
+            if (wire[33] === 2) pendingConnect ||= Buffer.from(wire);
+            if (wire[33] === 5) cancelled ||= Buffer.from(wire);
+        }
         if (wire.length >= 41+0x480 && wire.readUInt32BE(13) === host.ip &&
             wire.readUInt16BE(5) === 0x4243 && wire[33] === 3 && wire[41+0x67] === 2)
             earlyRoster ||= Buffer.from(wire);
@@ -118,17 +122,40 @@ async function forkAdmission(driver) {
         await delay(80);
         assert(!late.events.some(e => e.event === 'control' && e.kind === 4));
         late.cmd('LEAVE');
-        await until(() => late.last('left'), 'release failed attempt');
+        await until(() => late.last('left') && pendingConnect && cancelled, 'release failed attempt');
         await remove(guest, [host]);
+        const toHost = wire => {
+            const ep = endpoints.get(host.ip);
+            relay.sock.send(wire, ep.port, ep.address);
+        };
+        // A retransmission held by the network must not take a now-free seat.
+        toHost(pendingConnect);
+        await delay(120);
+        assert.equal(host.last('members').count, 1);
         await join(late);
         await membership([host, late]);
+        toHost(cancelled); // Earlier cancellation cannot remove the new join.
         const before = late.events.length;
         replay(); await delay(800); replay(); await delay(80);
         assert(!late.events.slice(before).some(e => e.event === 'disconnected' ||
             (e.event === 'members' && !e.ips.includes(late.ip))));
         late.cmd(`UDP ${host.ip} 502 512`);
         await until(() => udpCount(host, late, 502, 512) === 1, 'replacement still admitted');
-        console.log('PASS fork full-room rejection, final guest removal, replacement and delayed roster');
+        // The BSSID and virtual addresses can be reused by a standard room.
+        late.cmd('LEAVE'); host.cmd('LEAVE');
+        await until(() => host.last('left'), 'close fork room');
+        const epoch = host.last('host').epoch, begin = late.events.length;
+        host.cmd(`HOST ${game} 2`);
+        await until(() => host.last('host').epoch !== epoch, 'open standard room');
+        late.cmd(`JOIN ${game} ${host.ip} 1`);
+        await until(() => late.events.slice(begin).some(e => e.event === 'members' && e.count === 2),
+            'same station in standard room');
+        toHost(cancelled);
+        await delay(150);
+        assert.equal(host.last('members').count, 2);
+        late.cmd(`UDP ${host.ip} 503 512`);
+        await until(() => udpCount(host, late, 503, 512) === 1, 'standard traffic survives old fork BYE');
+        console.log('PASS fork rejection, final guest removal, replacement, delayed roster, CONNECT and BYE');
     } finally {
         await Promise.all(nodes.map(n => n.stop().catch(() => n.p.kill())));
         relay.sock.close();

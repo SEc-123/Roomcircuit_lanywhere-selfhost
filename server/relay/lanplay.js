@@ -779,7 +779,28 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         b.fork.txSeq = ((b.fork.txSeq || 0) + 1) & 0xffff; if (!b.fork.txSeq) b.fork.txSeq = 1;
         sendTo(vs.endpoint, P.IPV4, forkPacket(host.ip, BCAST, LT.SYNC, peerInfo, b.fork.txSeq));
     }
-    function forkConnect(client, src, data) {
+    // CONNECT retries and BYE share a 16-bit counter. A zero or repeated
+    // legacy stamp cannot establish ordering. Retain cancellations even
+    // for a full room that could not allocate a member.
+    function olderControl(seq, previous) {
+        return seq && previous && ((seq - previous) & 0xffff) > 0x8000;
+    }
+    function forkOrder(b, src, real, seq, bye) {
+        if (!seq) return true;
+        const info = rooms.get(b.code)?.published?.info;
+        if (!info) return true;
+        const key = `${networkKey(info)}:${src}:${real}`;
+        const history = b.departures ||= new Map(), now = Date.now();
+        const record = history.get(key);
+        if (record && now - record.at < 5000 && olderControl(seq, record.seq)) return false;
+        if (bye) {
+            history.delete(key);
+            if (history.size >= 32) history.delete(history.keys().next().value);
+            history.set(key, { at:now, seq });
+        }
+        return true;
+    }
+    function forkConnect(client, src, data, seq) {
         if (data.length !== NODE_INFO_SIZE + 6 || !data[11]) return;
         const target = data.subarray(NODE_INFO_SIZE), matches = [...bridges.values()].filter(x => {
             const r = rooms.get(x.code);
@@ -792,10 +813,13 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         if (!b.fork) b.fork = { key: identity.key, bssid: identity.bssid, raw: null, realByVirtual: new Map(), virtualByReal: new Map(), peerLast: new Map() };
         const previous = b.emu.get(src);
         if (previous && (previous.endpoint !== client || !previous.forkControl)) return;
-        if (b.fork.key !== identity.key || !rememberForkPeer(b, src, data.readUInt32LE(0))) return;
+        const real = data.readUInt32LE(0);
+        if (b.fork.key !== identity.key || olderControl(seq, previous?.connectSequence) ||
+            !forkOrder(b, src, real, seq, false) || !rememberForkPeer(b, src, real)) return;
         b.fork.peerLast.set(src, Date.now());
         if (previous) {
             if (previous.endpoint !== client || !previous.forkControl || !previous.member) return;
+            previous.connectSequence = seq;
             const n = Buffer.from(data.subarray(0, NODE_INFO_SIZE)); n.writeUInt32LE(src,0);
             frame(previous, T.RELAY, Buffer.concat([Buffer.from([pub.member.index, LDN.CONNECT]), n]));
             return;
@@ -807,7 +831,7 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                 else if (body[1] === LDN.DISCONNECT && self.member) frame(self, T.LEAVE, Buffer.alloc(0));
             } else if (type === T.MEMBER_LEFT && body[0] === pub.member.index && self.member) frame(self,T.LEAVE,Buffer.alloc(0));
         }, true);
-        vs.forkControl = true; attachForkTcp(b, vs);
+        vs.forkControl = true; vs.connectSequence = seq; attachForkTcp(b, vs);
         const nick = Buffer.alloc(32); node.subarray(12,44).copy(nick);
         const game = Buffer.alloc(8); game.writeBigUInt64LE(room.gameId);
         frame(vs, T.JOIN, Buffer.concat([Buffer.from(b.code,'ascii'), nick, game, F_NET13_FORK_TCP]));
@@ -835,13 +859,24 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             ((consoleAt(r) && consoleAt(r).room.code === b.code) ? r : 0));
         if (normalized) { b.info = normalized; publishEmu(b); }
     }
-    function forkBye(src, data) {
+    function forkBye(src, data, seq) {
         if (data.length !== 12) return;
         const real = data.readUInt32LE(8), bssid = data.subarray(0,6);
         const matches = [...bridges.values()].filter(b => b.fork?.bssid.equals(bssid) && b.fork.realByVirtual.get(src) === real);
+        if (!matches.length && seq && real) {
+            const unclaimed = [...bridges.values()].filter(b => b.origin === 'console' &&
+                rooms.get(b.code)?.published?.info.subarray(0x20, 0x26).equals(bssid));
+            if (unclaimed.length === 1) forkOrder(unclaimed[0], src, real, seq, true);
+            return;
+        }
         if (matches.length !== 1) return;
         const b = matches[0];
-        if (b.origin === 'emu' && b.host13 === src) { dropBridge(b); return; }
+        if (b.origin === 'console' && (olderControl(seq, b.emu.get(src)?.connectSequence) ||
+            !forkOrder(b, src, real, seq, true))) return;
+        if (b.origin === 'emu' && b.host13 === src) {
+            if (!olderControl(seq, b.fork.rxSeq)) dropBridge(b);
+            return;
+        }
         const vs = b.emu.get(src);
         vs?.forkTcp?.shutdown();
         if (vs?.member) {
@@ -971,10 +1006,10 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
                         (f.type === LT.SCAN_RESP && f.data.length === NETWORK_INFO_SIZE))
                         ldnControl = true;
                     if (p.id === Fork.CONTROL && (p.dst === BCAST || p.dst === 0xffffffff)) {
-                        if (f.type === LT.CONNECT) forkConnect(client, p.src, f.data);
+                        if (f.type === LT.CONNECT) forkConnect(client, p.src, f.data, f.seq);
                         else if (f.type === LT.SYNC) forkHostSync(p.src, f.data, f.seq);
                         else if (f.type === 4) forkHeartbeat(p.src, f.data);
-                        else if (f.type === 5) forkBye(p.src, f.data);
+                        else if (f.type === 5) forkBye(p.src, f.data, f.seq);
                     }
                     if (f.type === LT.SCAN && (p.dst === BCAST || p.dst === 0xffffffff || p.dst === gatewayIp))
                         answerScan(client, p.src, sport, p.dst === gatewayIp);
