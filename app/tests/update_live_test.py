@@ -29,10 +29,10 @@ int main(int argc, char **argv) {
     assert(update_manifest_parse(raw, "0.0.0", &manifest) == UPDATE_OK);
     assert(update_network_download(argv[1], (unsigned)atoi(argv[2]), manifest.bundle_sha256,
         manifest.compressed_size, argv[4], &cancel, NULL, NULL) == UpdateNetworkOk);
-    assert(update_install(argv[3], &manifest, argv[4], NULL, NULL) == UPDATE_INSTALLED);
-    assert(update_recover(argv[3]) == UPDATE_INSTALLED);
+    assert(update_install(argv[3], &manifest, argv[4], NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
+    assert(update_recover_for_hos(argv[3], 0x00170500u) == UPDATE_INSTALLED);
     assert(update_acknowledge(argv[3]) == UPDATE_OK);
-    assert(update_recover(argv[3]) == UPDATE_OK);
+    assert(update_recover_for_hos(argv[3], 0x00170500u) == UPDATE_OK);
     printf("PASS public download, production signature, %u managed files, recovery and preserved settings for %s\n",
         UPDATE_FILE_COUNT, manifest.version);
 }

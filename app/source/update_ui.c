@@ -91,6 +91,8 @@ static const char *network_error(UpdateNetworkResult result)
 
 static const char *core_error(UpdateResult result)
 {
+    if (result == UPDATE_UNSAFE_ROLLBACK || result == UPDATE_RECOVERY_REQUIRED)
+        return "Move lanywhere/.update off the SD card, then install the complete SD package.";
     if (result == UPDATE_SPACE) return "Free some SD space and try again.";
     if (result == UPDATE_IO) return "Could not prepare the installation files on the SD card.";
     if (result == UPDATE_RECOVERY_CONFLICT) return "Move switch/lanywhere-recovery.nro off the SD card, then retry.";
@@ -215,21 +217,22 @@ static void install_worker(void *unused)
     state.changed = true;
     mutexUnlock(&lock);
     const UpdateResult installed = canonical_install ?
-        update_install_canonical(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL) :
-        update_install(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL);
+        update_install_canonical(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL, current_hos) :
+        update_install(UpdateRoot, &manifest, UpdateDownload, set_progress, NULL, current_hos);
     unlink(UpdateDownload);
     if (installed == UPDATE_OK || installed == UPDATE_INSTALLED) {
         must_exit = true;
         set_state(UpdateRestart, NULL);
     }
     else {
-        const UpdateResult recovery = update_recover(UpdateRoot);
+        const UpdateResult recovery = update_recover_for_hos(UpdateRoot, current_hos);
         if (recovery == UPDATE_RECOVERED || recovery == UPDATE_INSTALLED) {
             rollback_pending = recovery == UPDATE_RECOVERED;
             must_exit = true;
-            set_state(UpdateRestart, "Previous files restored. Restart the console.");
+            set_state(UpdateRestart, rollback_pending ? "Previous files restored. Restart the console." : NULL);
         }
-        else set_state(recovery == UPDATE_OK ? UpdateFailed : UpdateRecoveryBlocked, core_error(installed));
+        else if (recovery == UPDATE_OK) set_state(UpdateFailed, core_error(installed));
+        else set_state(UpdateRecoveryBlocked, core_error(recovery));
     }
     finish_worker();
 }
@@ -340,7 +343,7 @@ bool update_ui_initialize(const char *running_path, uint32_t hos_version)
             }
             state.screen = UpdateChecking;
         } else if (update_only) {
-            set_state(UpdateRecoveryBlocked, "Move lanywhere/.update off the SD card, then install the complete SD package.");
+            set_state(UpdateRecoveryBlocked, core_error(UPDATE_RECOVERY_REQUIRED));
             return true;
         } else {
             rollback_pending = recovered == UPDATE_RECOVERED && pending == UPDATE_RECOVERED &&
@@ -350,7 +353,7 @@ bool update_ui_initialize(const char *running_path, uint32_t hos_version)
             return true;
         }
     } else if (recovered == UPDATE_UNSAFE_ROLLBACK || recovered == UPDATE_RECOVERY_REQUIRED) {
-        set_state(UpdateRecoveryBlocked, "Move lanywhere/.update off the SD card, then install the complete SD package.");
+        set_state(UpdateRecoveryBlocked, core_error(UPDATE_RECOVERY_REQUIRED));
         return true;
     } else if (recovered != UPDATE_OK) {
         set_state(UpdateRecoveryBlocked, "Update recovery needs the complete SD package.");

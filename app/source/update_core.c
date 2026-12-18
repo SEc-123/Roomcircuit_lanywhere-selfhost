@@ -747,7 +747,14 @@ static bool guarded_module_version(const char *text) {
     return version[0] > 0 || version[1] > 9 || (version[1] == 9 && version[2] >= 21);
 }
 
-static UpdateResult recover_locked(const char *root, const uint32_t *startup_hos) {
+static bool rollback_would_reenable_unguarded_module(const Journal *journal, uint32_t current_hos) {
+    const uint32_t legacy_hos_max = (23u << 16) | (5u << 8);
+    return (journal->existed & (1u << BOOT_FLAG_ID)) &&
+           !roomcircuit_hos_supported_by(current_hos, legacy_hos_max) &&
+           !guarded_module_version(journal->old_version);
+}
+
+static UpdateResult recover_locked(const char *root, uint32_t current_hos) {
     char path[PATH_MAX]; struct stat info;
     if (!path_join(path, root, TXN)) return UPDATE_INVALID;
     if (lstat(path, &info) != 0) return errno == ENOENT ? UPDATE_OK : UPDATE_IO;
@@ -759,9 +766,7 @@ static UpdateResult recover_locked(const char *root, const uint32_t *startup_hos
         BridgeJournal bridge;
         if (!bridge_read(root, &bridge, &found) || found) return UPDATE_RECOVERY_REQUIRED;
     }
-    if (journal.phase == PREPARED && startup_hos && (journal.existed & (1u << BOOT_FLAG_ID)) &&
-        !roomcircuit_hos_supported_by(*startup_hos, (23u << 16) | (5u << 8)) &&
-        !guarded_module_version(journal.old_version)) {
+    if (journal.phase == PREPARED && rollback_would_reenable_unguarded_module(&journal, current_hos)) {
         // Power can fail after replacing all files but before the commit
         // marker. Complete only a verified guarded build. Otherwise preserve
         // the backups and leave the old module's boot flag alone.
@@ -800,14 +805,9 @@ UpdateResult update_transaction_pending(const char *root) {
     if (closedir(directory) != 0) result = UPDATE_RECOVERY_REQUIRED;
     return result;
 }
-UpdateResult update_recover(const char *root) {
-    if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = recover_locked(root, NULL);
-    atomic_flag_clear(&updater_busy); return result;
-}
 UpdateResult update_recover_for_hos(const char *root, uint32_t current_hos) {
     if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = recover_locked(root, &current_hos);
+    UpdateResult result = recover_locked(root, current_hos);
     atomic_flag_clear(&updater_busy); return result;
 }
 UpdateResult update_pending_version(const char *root, char version[32]) {
@@ -915,12 +915,12 @@ static bool write_recovery_app(const char *root, const Entry *app, bool canonica
 
 static UpdateResult install_locked(const char *root, const UpdateManifest *manifest,
                                   const char *compressed_file, UpdateProgress progress, void *context,
-                                  bool canonical) {
+                                  bool canonical, uint32_t current_hos) {
     UpdateManifest verified;
     if (!manifest) return UPDATE_INVALID;
     UpdateResult result = update_manifest_parse(manifest->raw_manifest, manifest->current_version, &verified);
     if (result != UPDATE_OK && result != UPDATE_NO_UPDATE) return result;
-    result = recover_locked(root, NULL);
+    result = recover_locked(root, current_hos);
     if (result != UPDATE_OK) return result;
     char recovery_path[PATH_MAX];
     struct stat recovery_info;
@@ -1038,7 +1038,9 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
             !path_join(target, root, relative) || !regular_or_missing(target, &exists) ||
             !replace_file(staged, target) || !durable_directory(root) ||
             !matches_file(target, journal.new_size[i], journal.new_hash[i])) {
-            return rollback(root, &journal) ? UPDATE_RECOVERED : UPDATE_RECOVERY_REQUIRED;
+            // Use the same firmware gate for an I/O failure as after a restart.
+            // Keep the prepared journal and backups if the old module must not boot.
+            return recover_locked(root, current_hos);
         }
         if (progress && step + 1 < UPDATE_FILE_COUNT) progress(step + 1, UPDATE_FILE_COUNT, context);
     }
@@ -1048,16 +1050,16 @@ static UpdateResult install_locked(const char *root, const UpdateManifest *manif
     return UPDATE_INSTALLED;
 }
 UpdateResult update_install(const char *root, const UpdateManifest *manifest,
-                            const char *compressed_file, UpdateProgress progress, void *context) {
+                            const char *compressed_file, UpdateProgress progress, void *context, uint32_t current_hos) {
     if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, false);
+    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, false, current_hos);
     atomic_flag_clear(&updater_busy); return result;
 }
 
 UpdateResult update_install_canonical(const char *root, const UpdateManifest *manifest,
-                                      const char *compressed_file, UpdateProgress progress, void *context) {
+                                      const char *compressed_file, UpdateProgress progress, void *context, uint32_t current_hos) {
     if (atomic_flag_test_and_set(&updater_busy)) return UPDATE_RECOVERY_REQUIRED;
-    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, true);
+    UpdateResult result = install_locked(root, manifest, compressed_file, progress, context, true, current_hos);
     atomic_flag_clear(&updater_busy);
     return result;
 }

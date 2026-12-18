@@ -46,13 +46,11 @@ UpdateResult update_manifest_check_hos(const uint8_t raw[UPDATE_MANIFEST_SIZE],
                                        const UpdateManifest *offer, uint32_t current_hos);
 /* root is the absolute "sdmc:/" on Switch, or an isolated directory in host tests. */
 UpdateResult update_install(const char *root, const UpdateManifest *manifest,
-                            const char *compressed_file, UpdateProgress progress, void *context);
+                            const char *compressed_file, UpdateProgress progress, void *context, uint32_t current_hos);
 /* Replace the signed RoomCircuit entrypoints in place and keep recovery outside /switch. */
 UpdateResult update_install_canonical(const char *root, const UpdateManifest *manifest,
-                                      const char *compressed_file, UpdateProgress progress, void *context);
-/* Call before starting the relay-facing UI. Recovery may require a reboot. */
-UpdateResult update_recover(const char *root);
-/* Startup recovery must not re-enable an older module on incompatible HOS. */
+                                      const char *compressed_file, UpdateProgress progress, void *context, uint32_t current_hos);
+/* Recovery must not re-enable an older module on incompatible HOS. It may require a reboot. */
 UpdateResult update_recover_for_hos(const char *root, uint32_t current_hos);
 /* Read-only inspection. An absent or empty transaction directory is clear. */
 UpdateResult update_transaction_pending(const char *root);

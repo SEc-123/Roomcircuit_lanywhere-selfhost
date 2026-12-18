@@ -24,11 +24,11 @@ int main(int argc, char **argv) {
     assert(fclose(file) == 0);
     UpdateManifest manifest;
     assert(update_manifest_parse(raw, "0.0.0", &manifest) == UPDATE_OK);
-    assert(update_install(argv[1], &manifest, argv[3], NULL, NULL) == UPDATE_INSTALLED);
-    assert(update_recover(argv[1]) == UPDATE_INSTALLED);
+    assert(update_install(argv[1], &manifest, argv[3], NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
+    assert(update_recover_for_hos(argv[1], 0x00170500u) == UPDATE_INSTALLED);
     char version[32]; assert(update_pending_version(argv[1], version) == UPDATE_INSTALLED);
     assert(update_acknowledge(argv[1]) == UPDATE_OK);
-    assert(update_recover(argv[1]) == UPDATE_OK);
+    assert(update_recover_for_hos(argv[1], 0x00170500u) == UPDATE_OK);
     printf("Production-key signature, exact bundle, %u managed files and commit verified for %s\n", UPDATE_FILE_COUNT, version);
 }
 '''

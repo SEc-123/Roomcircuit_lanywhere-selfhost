@@ -76,7 +76,7 @@ static UpdateView state;
 static void mutexInit(int *unused){(void)unused;}
 static void mutexLock(int *unused){(void)unused;}
 static void mutexUnlock(int *unused){(void)unused;}
-static const char *core_error(UpdateResult result){(void)result;return "bridge error";}
+static const char *core_error(UpdateResult result);
 
 static Result socketInitializeDefault(void){
  open_calls++;
@@ -325,7 +325,7 @@ harness = harness.replace('/* READ_HOS */', function('static u32 read_hos_versio
 harness = harness.replace('/* STORAGE */', function('static void select_module_storage(', main_source))
 harness = harness.replace('/* STARTUP */', startup).replace('/* VIEW */', view)
 harness = harness.replace('/* FUNCTIONS */', socket_source+'\n'+'\n'.join(function(signature) for signature in [
-    'static void set_state(', 'static bool start_worker(', 'static bool game_closed(', 'static bool running_version_matches(',
+    'static const char *core_error(', 'static void set_state(', 'static bool start_worker(', 'static bool game_closed(', 'static bool running_version_matches(',
     'bool update_ui_initialize(', 'void update_ui_shutdown(',
 ]))
 with tempfile.TemporaryDirectory(prefix='updater-startup-') as temporary:

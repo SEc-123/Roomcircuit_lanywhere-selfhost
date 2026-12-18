@@ -88,17 +88,17 @@ UpdateNetworkResult update_network_download(const char *host,uint16_t port,const
  if(cancel_after_download)atomic_store(&cancel_requested,true);
  return network_result;
 }
-UpdateResult update_install(const char *root,const UpdateManifest *manifest,const char *path,UpdateProgress progress,void *context){
- assert(!strcmp(root,UpdateRoot)&&!strcmp(path,UpdateDownload)&&manifest->bundle_sha256[0]==0x42);
+UpdateResult update_install(const char *root,const UpdateManifest *manifest,const char *path,UpdateProgress progress,void *context,uint32_t hos){
+ assert(hos==current_hos&&!strcmp(root,UpdateRoot)&&!strcmp(path,UpdateDownload)&&manifest->bundle_sha256[0]==0x42);
  assert(state.screen==UpdateInstalling&&!atomic_load(&cancel_requested));
  assert(state.completed==0 && state.total==UPDATE_FILE_COUNT);
  install_calls++;progress(UPDATE_FILE_COUNT,UPDATE_FILE_COUNT,context);return install_result;
 }
-UpdateResult update_install_canonical(const char *root,const UpdateManifest *manifest,const char *path,UpdateProgress progress,void *context){
+UpdateResult update_install_canonical(const char *root,const UpdateManifest *manifest,const char *path,UpdateProgress progress,void *context,uint32_t hos){
  canonical_calls++;
- return update_install(root,manifest,path,progress,context);
+ return update_install(root,manifest,path,progress,context,hos);
 }
-UpdateResult update_recover(const char *root){assert(!strcmp(root,UpdateRoot));return recovery_result;}
+UpdateResult update_recover_for_hos(const char *root,uint32_t hos){assert(hos==current_hos&&!strcmp(root,UpdateRoot));return recovery_result;}
 UpdateResult update_acknowledge(const char *root){assert(!strcmp(root,UpdateRoot));return UPDATE_OK;}
 #define mkdir fake_mkdir
 #define lstat fake_lstat
@@ -175,6 +175,11 @@ int main(void){
  assert(state.screen==UpdateRestart&&must_exit&&install_calls==1&&canonical_calls==0);
  reset("0.7.1");install_result=UPDATE_IO;recovery_result=UPDATE_RECOVERED;install_worker(NULL);
  assert(state.screen==UpdateRestart&&must_exit&&rollback_pending&&install_calls==1);
+ reset("0.7.1");install_result=UPDATE_RECOVERY_REQUIRED;recovery_result=UPDATE_INSTALLED;install_worker(NULL);
+ assert(state.screen==UpdateRestart&&must_exit&&!rollback_pending&&!state.error);
+ reset("0.7.1");current_hos=24u<<16;update_only=true;install_result=UPDATE_RECOVERY_REQUIRED;recovery_result=UPDATE_UNSAFE_ROLLBACK;install_worker(NULL);
+ assert(state.screen==UpdateRecoveryBlocked&&!must_exit&&!rollback_pending);
+ assert(!strcmp(state.error,"Move lanywhere/.update off the SD card, then install the complete SD package."));
  reset("0.7.1");install_result=UPDATE_IO;recovery_result=UPDATE_RECOVERY_REQUIRED;install_worker(NULL);
  assert(state.screen==UpdateRecoveryBlocked&&install_calls==1);
  reset("0.7.1");network_result=UpdateNetworkUnavailable;install_worker(NULL);

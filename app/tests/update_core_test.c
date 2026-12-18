@@ -228,9 +228,9 @@ static void test_canonical_update(const char *base, const UpdateManifest *manife
     // Recovery after installation and kept all three pending acknowledgement.
     prepare_canonical_root(base, 1040);
     assert(visible_update_entries() == 1);
-    assert(update_install(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(visible_update_entries() == 3);
-    assert(update_recover(test_root) == UPDATE_INSTALLED && visible_update_entries() == 3);
+    assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED && visible_update_entries() == 3);
     assert(update_promote_renamed(test_root, true) == UPDATE_OK);
     assert(update_acknowledge(test_root) == UPDATE_OK && visible_update_entries() == 1);
     assert_settings();
@@ -238,12 +238,12 @@ static void test_canonical_update(const char *base, const UpdateManifest *manife
     // A current installer commits to the canonical app and overlay before
     // initial boot acknowledgement. The Recovery copy is outside /switch.
     prepare_canonical_root(base, 1041);
-    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_transaction_pending(test_root) == UPDATE_RECOVERY_REQUIRED);
     assert(visible_update_entries() == 1 && regular_file_at(recovery));
     assert(!regular_file_at("switch/.overlays/lanywhere.ovl"));
     char pending[32];
-    assert(update_recover(test_root) == UPDATE_INSTALLED && visible_update_entries() == 1);
+    assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED && visible_update_entries() == 1);
     assert(update_pending_version(test_root, pending) == UPDATE_INSTALLED && !strcmp(pending, "0.7.1"));
     assert(update_promote_renamed(test_root, true) == UPDATE_OK && visible_update_entries() == 1);
     assert(update_acknowledge(test_root) == UPDATE_OK && update_transaction_pending(test_root) == UPDATE_OK);
@@ -264,14 +264,14 @@ static void test_canonical_update(const char *base, const UpdateManifest *manife
         pid_t child = fork(); assert(child >= 0);
         if (!child) {
             fault_target = targets[i]; mutation_count = 0; fault_at = failure;
-            update_install_canonical(test_root, manifest, download_path, NULL, NULL);
+            update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u);
             _exit(10);
         }
         int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         assert(regular_file_at(recovery));
         assert(regular_file_at(targets[i]) == (failure == 1));
         assert(update_transaction_pending(test_root) == UPDATE_RECOVERY_REQUIRED);
-        assert(update_recover(test_root) == UPDATE_RECOVERED);
+        assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_RECOVERED);
         assert(update_pending_version(test_root, pending) == UPDATE_RECOVERED && !strcmp(pending, "0.7.0"));
         assert(matches_file(target, size, hash) && visible_update_entries() == 1);
         for (unsigned j = 0; j < 2; j++) {
@@ -291,7 +291,7 @@ static void test_guarded_startup_recovery(const char *base, const UpdateManifest
     assert(guarded_module_version("0.10.0") && guarded_module_version("1.0.0"));
     for (unsigned n = 0; n < 4; n++) {
         prepare_canonical_root(base, 1710 + n);
-        assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         Journal journal; bool found; char path[PATH_MAX], backup[PATH_MAX];
         assert(journal_read(test_root, &journal, &found) && found);
         // Replay a power interruption before the commit marker, with the
@@ -325,6 +325,40 @@ static void test_guarded_startup_recovery(const char *base, const UpdateManifest
     puts("PASS: startup recovery never re-enables an unguarded module on newer HOS");
 }
 
+static void test_guarded_install_failure(const char *base, const UpdateManifest *manifest) {
+    const uint32_t firmwares[] = {0, 0x00170600u, 0x00170501u};
+    for (unsigned n = 0; n < sizeof(firmwares) / sizeof(firmwares[0]); n++) {
+        prepare_canonical_root(base, 1750 + n);
+        mutation_count = 0;
+        fault_at = 7;
+        inject_fail = true;
+        const UpdateResult result = update_install_canonical(
+            test_root, manifest, download_path, NULL, NULL, firmwares[n]);
+        inject_fail = false;
+        fault_at = 0;
+        assert(mutation_count >= 7);
+        if (n < 2) {
+            assert(result == UPDATE_UNSAFE_ROLLBACK);
+            assert(!regular_file_at(LanywhereUpdateFiles[BOOT_FLAG_ID]));
+            Journal journal; bool found; char backup[PATH_MAX];
+            assert(journal_read(test_root, &journal, &found) && found && journal.phase == PREPARED);
+            assert(transaction_path(backup, test_root, "old", BOOT_FLAG_ID));
+            assert(matches_file(backup, journal.old_size[BOOT_FLAG_ID], journal.old_hash[BOOT_FLAG_ID]));
+            // A second install attempt must take the same recovery gate before writing.
+            assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, firmwares[n]) ==
+                   UPDATE_UNSAFE_ROLLBACK);
+            assert(!regular_file_at(LanywhereUpdateFiles[BOOT_FLAG_ID]));
+            assert(update_recover_for_hos(test_root, firmwares[n]) == UPDATE_UNSAFE_ROLLBACK);
+            assert(update_recover_for_hos(test_root, firmwares[2]) == UPDATE_RECOVERED);
+        } else {
+            assert(result == UPDATE_RECOVERED);
+        }
+        assert(regular_file_at(LanywhereUpdateFiles[BOOT_FLAG_ID]));
+        assert_settings();
+    }
+    puts("PASS: interrupted installation preserves backups and keeps the legacy boot flag disabled on newer or unknown HOS");
+}
+
 static void test_canonical_update_conflicts(const char *base, const UpdateManifest *manifest) {
     const char recovery[] = "lanywhere/RoomCircuit-Recovery.nro";
     prepare_canonical_root(base, 1047);
@@ -332,7 +366,7 @@ static void test_canonical_update_conflicts(const char *base, const UpdateManife
     const char different[] = "unrelated app"; uint8_t hash[32];
     assert(write_file(unknown, different, sizeof(different)));
     digest(different, sizeof(different), hash);
-    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_RENAMED_APP_CONFLICT);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_RENAMED_APP_CONFLICT);
     assert(matches_file(unknown, sizeof(different), hash));
     assert(update_transaction_pending(test_root) == UPDATE_OK && !regular_file_at(recovery));
     assert_settings();
@@ -348,7 +382,7 @@ static void test_canonical_update_conflicts(const char *base, const UpdateManife
     uint8_t app_hash[32], overlay_hash[32]; uint32_t app_size, overlay_size;
     assert(path_join(app, test_root, BridgePaths[1]) && file_digest(app, &app_size, app_hash));
     assert(path_join(overlay, test_root, BridgePaths[0]) && file_digest(overlay, &overlay_size, overlay_hash));
-    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_ENTRYPOINT_OWNERSHIP_CONFLICT);
     assert(matches_file(marker, sizeof(damaged), hash));
     assert(matches_file(app, app_size, app_hash) && matches_file(overlay, overlay_size, overlay_hash));
     assert(update_transaction_pending(test_root) == UPDATE_OK && !regular_file_at(recovery));
@@ -359,7 +393,7 @@ static void test_canonical_update_conflicts(const char *base, const UpdateManife
     const char existing[] = "unrelated recovery";
     assert(write_file(occupied, existing, sizeof(existing)));
     digest(existing, sizeof(existing), hash);
-    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL) == UPDATE_PRIVATE_RECOVERY_CONFLICT);
+    assert(update_install_canonical(test_root, manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_PRIVATE_RECOVERY_CONFLICT);
     assert(matches_file(occupied, sizeof(existing), hash));
     assert(update_transaction_pending(test_root) == UPDATE_OK && visible_update_entries() == 1);
     assert_settings();
@@ -418,14 +452,15 @@ int main(int argc, char **argv) {
 
     test_canonical_update(argv[1], &manifest);
     test_guarded_startup_recovery(argv[1], &manifest);
+    test_guarded_install_failure(argv[1], &manifest);
     test_canonical_update_conflicts(argv[1], &manifest);
 
     prepare_root(argv[1], 0, false);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_transaction_pending(test_root) == UPDATE_RECOVERY_REQUIRED);
-    assert(update_recover(test_root) == UPDATE_INSTALLED);
+    assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED);
     char version[32]; assert(update_pending_version(test_root, version) == UPDATE_INSTALLED && !strcmp(version, "0.7.1"));
-    assert(update_acknowledge(test_root) == UPDATE_OK && update_recover(test_root) == UPDATE_OK);
+    assert(update_acknowledge(test_root) == UPDATE_OK && update_recover_for_hos(test_root, 0x00170500u) == UPDATE_OK);
     assert(update_transaction_pending(test_root) == UPDATE_OK);
     assert_settings();
 
@@ -434,7 +469,7 @@ int main(int argc, char **argv) {
     // A new process promotes the two entrypoints only after the signed legacy
     // transaction was committed, and removes only its matching legacy files.
     prepare_root(argv[1], 700, false);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, false) == UPDATE_OK);
     for (unsigned i = 0; i < 2; i++) {
         char target[PATH_MAX], original[PATH_MAX]; uint32_t size; uint8_t hash[32];
@@ -463,7 +498,7 @@ int main(int argc, char **argv) {
 
     // An unrelated file at the new destination must not be overwritten.
     prepare_root(argv[1], 701, false);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     char conflict_path[PATH_MAX];
     assert(safe_parent(test_root, BridgePaths[1], true) && path_join(conflict_path, test_root, BridgePaths[1]));
     assert(write_file(conflict_path, "unrelated", 9));
@@ -474,12 +509,12 @@ int main(int argc, char **argv) {
     // committed transaction resumes safely from its immutable bridge journal.
     for (unsigned failure = 1; failure <= 2; failure++) {
         prepare_root(argv[1], 701 + failure, false);
-        assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         pid_t child = fork(); assert(child >= 0);
         if (!child) { mutation_count = 0; fault_at = failure; update_promote_renamed(test_root, false); _exit(10); }
         int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         mutation_count = fault_at = 0;
-        assert(update_recover(test_root) == UPDATE_INSTALLED);
+        assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED);
         assert(update_promote_renamed(test_root, false) == UPDATE_OK);
         assert(update_acknowledge(test_root) == UPDATE_OK);
         assert_settings();
@@ -491,11 +526,11 @@ int main(int argc, char **argv) {
         prepare_root(argv[1], 710 + failure, false);
         for (unsigned i = 0; i < 2; i++) create_known_renamed(test_root, BridgePaths[i], "0.7.0");
         establish_signed_ownership(test_root, "0.7.0");
-        assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         mutation_count = 0; fault_at = failure; inject_fail = true;
         assert(update_promote_renamed(test_root, true) == UPDATE_RECOVERY_REQUIRED);
         fault_at = mutation_count = 0; inject_fail = false;
-        assert(update_recover(test_root) == UPDATE_INSTALLED);
+        assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED);
         assert(update_promote_renamed(test_root, true) == UPDATE_OK);
         assert(update_acknowledge(test_root) == UPDATE_OK); assert_settings();
     }
@@ -505,12 +540,12 @@ int main(int argc, char **argv) {
         prepare_root(argv[1], 720 + failure, false);
         for (unsigned i = 0; i < 2; i++) create_known_renamed(test_root, BridgePaths[i], "0.7.0");
         establish_signed_ownership(test_root, "0.7.0");
-        assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         pid_t child = fork(); assert(child >= 0);
         if (!child) { mutation_count = 0; fault_at = failure; update_promote_renamed(test_root, true); _exit(10); }
         int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         fault_at = mutation_count = 0;
-        assert(update_recover(test_root) == UPDATE_INSTALLED);
+        assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_INSTALLED);
         assert(update_promote_renamed(test_root, true) == UPDATE_OK);
         assert(update_acknowledge(test_root) == UPDATE_OK); assert_settings();
     }
@@ -520,7 +555,7 @@ int main(int argc, char **argv) {
     prepare_root(argv[1], 725, false);
     for (unsigned i = 0; i < 2; i++) create_known_renamed(test_root, BridgePaths[i], "0.7.0");
     establish_signed_ownership(test_root, "0.7.0");
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, false) == UPDATE_OK);
     assert(update_acknowledge(test_root) == UPDATE_OK); assert_settings();
 
@@ -541,7 +576,7 @@ int main(int argc, char **argv) {
     sign_known_entrypoints(test_root, "0.7.0");
     update_record_renamed_ownership(test_root, "0.7.0");
     for (unsigned i = 0; i < 2; i++) { char target[PATH_MAX]; assert(path_join(target, test_root, BridgePaths[i]) && bridge_owned_matches(test_root, i, target)); }
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, true) == UPDATE_OK && update_acknowledge(test_root) == UPDATE_OK);
 
     // Fail or lose power at each owner replacement boundary. The old owner
@@ -605,14 +640,14 @@ int main(int argc, char **argv) {
         update_record_renamed_ownership(test_root, "0.7.0");
         char owner[PATH_MAX]; bool exists;
         assert(path_join(owner, test_root, BRIDGE_OWNER) && regular_or_missing(owner, &exists) && !exists);
-        assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         assert(update_promote_renamed(test_root, true) != UPDATE_OK);
     }
 
     // Even a file with the right name must have a trusted product identity.
     prepare_root(argv[1], 716, false);
     for (unsigned i = 0; i < 2; i++) create_known_renamed(test_root, BridgePaths[i], "0.6.9");
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, true) == UPDATE_RENAMED_OVERLAY_CONFLICT);
 
     // A rollback after replacing existing renamed binaries restores their
@@ -625,11 +660,11 @@ int main(int argc, char **argv) {
         char target[PATH_MAX]; assert(path_join(target, test_root, BridgePaths[i]));
         assert(file_digest(target, &old_renamed_size[i], old_renamed_hash[i]));
     }
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, true) == UPDATE_OK);
     Journal prior; bool prior_found;
     assert(journal_read(test_root, &prior, &prior_found) && prior_found && rollback(test_root, &prior));
-    assert(update_recover(test_root) == UPDATE_RECOVERED);
+    assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_RECOVERED);
     for (unsigned i = 0; i < 2; i++) {
         char target[PATH_MAX]; assert(path_join(target, test_root, BridgePaths[i]));
         assert(matches_file(target, old_renamed_size[i], old_renamed_hash[i]));
@@ -640,13 +675,13 @@ int main(int argc, char **argv) {
     // persistent hash-bound marker resumes every interrupted cleanup safely.
     for (unsigned failure = 1; failure <= 6; failure++) {
         prepare_root(argv[1], 730 + failure, false);
-        assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+        assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
         assert(update_promote_renamed(test_root, false) == UPDATE_OK);
         pid_t child = fork(); assert(child >= 0);
         if (!child) { mutation_count = 0; fault_at = failure; cleanup_fault = true; update_acknowledge(test_root); _exit(10); }
         int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         mutation_count = fault_at = 0; cleanup_fault = false;
-        const UpdateResult recovered = update_recover(test_root);
+        const UpdateResult recovered = update_recover_for_hos(test_root, 0x00170500u);
         if (recovered == UPDATE_INSTALLED) {
             assert(update_promote_renamed(test_root, false) == UPDATE_OK);
             assert(update_acknowledge(test_root) == UPDATE_OK);
@@ -662,12 +697,12 @@ int main(int argc, char **argv) {
     // If the legacy transaction rolls back after promotion, both new targets
     // are restored to their original absence before the rollback is confirmed.
     prepare_root(argv[1], 704, false);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_promote_renamed(test_root, false) == UPDATE_OK);
     Journal bridge_test_journal; bool bridge_found;
     assert(journal_read(test_root, &bridge_test_journal, &bridge_found) && bridge_found);
     assert(rollback(test_root, &bridge_test_journal));
-    assert(update_recover(test_root) == UPDATE_RECOVERED);
+    assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_RECOVERED);
     for (unsigned i = 0; i < 2; i++) {
         char target[PATH_MAX]; bool exists;
         assert(path_join(target, test_root, BridgePaths[i]));
@@ -686,14 +721,14 @@ int main(int argc, char **argv) {
     assert(root_length > 0 && root_length < (int)sizeof(rooted));
     // Switch-style rename still rolls back with the absolute root's final slash.
     mutation_count = 0; fault_at = 7; inject_fail = true;
-    assert(update_install(rooted, &manifest, download_path, NULL, NULL) == UPDATE_RECOVERED);
+    assert(update_install(rooted, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_RECOVERED);
     inject_fail = false; fault_at = 0;
-    assert(update_recover(rooted) == UPDATE_RECOVERED);
+    assert(update_recover_for_hos(rooted, 0x00170500u) == UPDATE_RECOVERED);
     assert_old(false); assert_settings();
     assert(update_acknowledge(rooted) == UPDATE_OK);
-    assert(update_install(rooted, &manifest, download_path, assert_commit_before_complete, rooted) == UPDATE_INSTALLED);
+    assert(update_install(rooted, &manifest, download_path, assert_commit_before_complete, rooted, 0x00170500u) == UPDATE_INSTALLED);
     assert(last_progress == UPDATE_FILE_COUNT);
-    assert(update_recover(rooted) == UPDATE_INSTALLED);
+    assert(update_recover_for_hos(rooted, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_acknowledge(rooted) == UPDATE_OK && update_transaction_pending(rooted) == UPDATE_OK);
     assert_settings();
 
@@ -703,10 +738,10 @@ int main(int argc, char **argv) {
         for (unsigned failure = 1; failure <= mutations; failure++) {
             prepare_root(argv[1], 1 + cases, missing); cases++;
             pid_t child = fork(); assert(child >= 0);
-            if (!child) { mutation_count = 0; fault_at = failure; update_install(test_root, &manifest, download_path, NULL, NULL); _exit(10); }
+            if (!child) { mutation_count = 0; fault_at = failure; update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u); _exit(10); }
             int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
             mutation_count = fault_at = 0;
-            assert(update_recover(test_root) == UPDATE_RECOVERED);
+            assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_RECOVERED);
             assert_old(missing); assert_settings();
             assert(update_pending_version(test_root, version) == UPDATE_RECOVERED && !strcmp(version, "0.7.0"));
             assert(update_acknowledge(test_root) == UPDATE_OK);
@@ -715,25 +750,25 @@ int main(int argc, char **argv) {
     for (unsigned failure = 1; failure <= 43; failure++) {
         prepare_root(argv[1], 300 + failure, false);
         pid_t child = fork(); assert(child >= 0);
-        if (!child) { fault_at = 20; mutation_count = 0; update_install(test_root, &manifest, download_path, NULL, NULL); _exit(10); }
+        if (!child) { fault_at = 20; mutation_count = 0; update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u); _exit(10); }
         int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         child = fork(); assert(child >= 0);
-        if (!child) { fault_at = failure; mutation_count = 0; update_recover(test_root); _exit(10); }
+        if (!child) { fault_at = failure; mutation_count = 0; update_recover_for_hos(test_root, 0x00170500u); _exit(10); }
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 99);
         fault_at = mutation_count = 0;
-        assert(update_recover(test_root) == UPDATE_RECOVERED); assert_old(false); assert_settings();
+        assert(update_recover_for_hos(test_root, 0x00170500u) == UPDATE_RECOVERED); assert_old(false); assert_settings();
         assert(update_acknowledge(test_root) == UPDATE_OK);
     }
     prepare_root(argv[1], 200, false); fault_at = 7; mutation_count = 0; inject_fail = true;
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_RECOVERED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_RECOVERED);
     inject_fail = false; fault_at = 0; assert_old(false); assert_settings();
     assert(update_acknowledge(test_root) == UPDATE_OK);
     prepare_root(argv[1], 201, false);
     char path[PATH_MAX]; assert(path_join(path,test_root,"lanywhere/licenses/LANywhere.txt")); assert(unlink(path) == 0);
     assert(symlink("../../config.ini", path) == 0);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_IO); assert_settings();
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_IO); assert_settings();
     prepare_root(argv[1], 202, false); FILE *f=fopen(download_path,"r+b");assert(f);assert(fputc(0,f)!=EOF);fclose(f);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INVALID); assert_old(false);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INVALID); assert_old(false);
     prepare_root(argv[1], 204, false);
     /* Old files can be larger than the new bundle. This space would pass the
      * former 2*raw+1MiB heuristic while lacking room for its backup and rollback. */
@@ -744,7 +779,7 @@ int main(int argc, char **argv) {
     assert(file_digest(path, &prior_size, prior_hash));
     fake_available = (uint64_t)manifest.raw_size * 2 + 1024 * 1024;
     mutation_count = 0;
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_SPACE);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_SPACE);
     assert(mutation_count == 0 && matches_file(path, prior_size, prior_hash));
     char staged[PATH_MAX]; bool exists;
     assert(transaction_path(staged, test_root, "new", 0) && regular_or_missing(staged, &exists) && !exists);
@@ -765,7 +800,7 @@ int main(int argc, char **argv) {
     assert(update_transaction_pending(NULL) == UPDATE_RECOVERY_REQUIRED);
 
     prepare_root(argv[1], 206, false);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     char recovery_path[PATH_MAX], saved_recovery[PATH_MAX];
     uint32_t recovery_size;
     uint8_t recovery_hash[32];
@@ -776,12 +811,12 @@ int main(int argc, char **argv) {
     assert(update_acknowledge(test_root) == UPDATE_OK);
     // An installer can leave the Recovery NRO behind after removing its journal.
     assert(rename(saved_recovery, recovery_path) == 0);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_RECOVERY_CONFLICT);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_RECOVERY_CONFLICT);
     assert(update_transaction_pending(test_root) == UPDATE_OK);
     assert(matches_file(recovery_path, recovery_size, recovery_hash));
     assert_settings();
     assert(rename(recovery_path, saved_recovery) == 0);
-    assert(update_install(test_root, &manifest, download_path, NULL, NULL) == UPDATE_INSTALLED);
+    assert(update_install(test_root, &manifest, download_path, NULL, NULL, 0x00170500u) == UPDATE_INSTALLED);
     assert(update_acknowledge(test_root) == UPDATE_OK);
 
     prepare_root(argv[1], 203, false);
