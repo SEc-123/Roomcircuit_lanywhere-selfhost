@@ -6,6 +6,7 @@ namespace ams::mitm::storage { inline bool StorageUseCurrent(){ return false; } 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,7 +37,8 @@ void CloseFile(int){}
 }
 namespace util {void Strlcpy(char*out,const char*in,size_t n){std::snprintf(out,n,"%s",in);}}
 namespace ams::os {void GenerateRandomBytes(void*out,size_t n){std::memset(out,0x45,n);}}
-void svcSleepThread(long){}
+static std::function<void()> physical_step;
+void svcSleepThread(long){if(physical_step)physical_step();}
 extern "C" int connect(int,const sockaddr*,socklen_t){++effects;++physical_connects;return 0;}
 namespace ams::mitm::lanywhere {
 /* ACTUAL_ROUTES */
@@ -93,7 +95,13 @@ constexpr int ModuleID=0xfd,LdnModuleId=0xcb;
 enum class LANPacketType {Scan,Connect};
 struct MacLess {bool operator()(const MacAddress&a,const MacAddress&b)const{return std::memcmp(&a,&b,sizeof(a))<0;}};
 struct FakeUdp {std::map<MacAddress,NetworkInfo,MacLess>scanResults;int sendBroadcast(LANPacketType){++effects;++physical_calls;if(have_offer)scanResults.emplace(offered.common.bssid,offered);return 0;}};
-struct FakeTcp {int getFd(){return -1;}int sendPacket(LANPacketType,const void*,size_t){++effects;return 0;}};
+struct FakeTcp {
+ bool closed=false;
+ int getFd(){return closed?-1:8;}
+ void close(){closed=true;}
+ bool isClosed(){return closed;}
+ int sendPacket(LANPacketType,const void*,size_t){++effects;return 0;}
+};
 class LANDiscovery {public:
  u64 hostProgramId=0,loggedWireLcid=0,loggedCanonicalLcid=0;bool loggedLcid=false;
  ScanFilter activeScanFilter{};
@@ -149,11 +157,43 @@ int main(){
  unknown.game_id=shared;lanywhere::AddCachedIdentity(unknown);assert(lanywhere::identity_lookups==1&&unknown.metadata_flags==2);
  unknown.game_id=UINT64_MAX;std::strcpy(unknown.title_en,"Accurate host metadata");lanywhere::AddCachedIdentity(unknown);
  assert(lanywhere::identity_lookups==1&&!std::strcmp(unknown.title_en,"Accurate host metadata"));
+ // Missing localized names do not invalidate an explicit host application ID.
+ lanywhere::GroupSummaryV2 claimed{};
+ claimed.game_id=shared;claimed.metadata_flags=1;claimed.application_id=0x01008F6008C5E000ULL;
+ lanywhere::AddCachedIdentity(claimed);
+ assert(claimed.application_id==0x01008F6008C5E000ULL && claimed.metadata_flags==1 && !claimed.title_en[0]);
  // Public mode is relay-only; no physical broadcast/fallback can mix wire identities.
  reset();encode({vr});LANDiscovery online;online.hostProgramId=violet;sf.flag=1;sf.networkId.intentId.localCommunicationId=UINT64_MAX;count=8;assert(online.scan(out,&count,sf)==0&&page_calls==1&&physical_calls==0);NetworkInfo unbound{};unbound.ldn.nodeCount=1;unbound.networkId.intentId.localCommunicationId=shared;assert(online.connect(&unbound,&user,7)!=0&&physical_connects==0);
  // With no active room and public mode off, all physical-LAN values stay raw,
  // even without a cache. No relay matching, lookup or room operation occurs.
- for(u64 raw:{UINT64_MAX,u64(0),u64(42)}){reset();cache_open=false;lanywhere::current.discovery.public_enabled=false;LANDiscovery local;local.hostProgramId=violet;local.state=CommState::Station;sf.flag=1;sf.networkId.intentId.localCommunicationId=raw;have_offer=true;offered.ldn.nodeCount=1;offered.networkId.intentId.localCommunicationId=raw;count=8;assert(local.scan(out,&count,sf)==0&&count==1&&physical_calls==1&&page_calls==0&&match_calls==0&&lookups==0);assert(local.connect(&out[0],&user,7)==0&&physical_connects==1&&seen_join==0&&lookups==0);}
+ for(u64 raw:{UINT64_MAX,u64(0),u64(42)}){
+  for(int reply=0;reply<6;reply++){
+   reset();cache_open=false;lanywhere::current.discovery.public_enabled=false;
+   LANDiscovery local;local.hostProgramId=violet;local.state=CommState::Station;
+   sf.flag=1;sf.networkId.intentId.localCommunicationId=raw;have_offer=true;
+   offered.ldn.nodeCount=1;offered.ldn.nodes[0].localCommunicationVersion=7;
+   offered.networkId.intentId.localCommunicationId=raw;count=8;
+   assert(local.scan(out,&count,sf)==0&&count==1&&physical_calls==1&&page_calls==0&&match_calls==0&&lookups==0);
+   int ticks=0;
+   physical_step=[&]{
+    ++ticks;
+    if(reply==0)return; // TCP connected, but no LDN SYNC arrived.
+    if(reply==1){local.tcp->close();return;}
+    local.networkInfo=offered;
+    if(reply==2)++local.networkInfo.networkId.sessionId.low;
+    if(reply==3)++local.networkInfo.common.bssid.raw[0];
+    if(reply==4)++local.networkInfo.ldn.nodes[0].localCommunicationVersion;
+    local.state=CommState::StationConnected;
+   };
+   const auto rc=local.connect(&out[0],&user,7);physical_step={};
+   if(!reply&&!rc){std::puts("FAIL: physical TCP without LDN SYNC reported a successful join");return 1;}
+   assert((!rc)==(reply==5)&&physical_connects==1&&seen_join==0&&lookups==0);
+   assert((local.state==CommState::StationConnected)==(reply==5));
+   assert(local.tcp->isClosed()==(reply!=5));
+   assert(ticks>0&&ticks<=10&&(!reply||ticks==1));
+  }
+ }
+ std::puts("PASS physical LDN join requires matching SYNC, with timeout, peer close and identity mismatch handling");
  // A unified external selection only accepts its exact room and game, including the legacy sentinel.
  for(bool same_room : {false,true}) {
     reset("lanplay-cn-jax");encode({vr});LANDiscovery selected;selected.hostProgramId=violet;

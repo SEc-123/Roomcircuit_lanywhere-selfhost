@@ -178,6 +178,22 @@ int main(void) {
     target_missing = false;
     publisher = (HostGameVersionPublisher){0};
     assert(publish_host_game_version(&publisher, &v, 9000) && alternate_checks == 3);
+    installed = false;
+    local_lcid = v.groups[0].game_id = active.application_id;
+    assert(!block_incompatible_game_update(&v, 0)); /* Violet matches its Scarlet peer. */
+    strcpy(alternate_version,"3.0.1");
+    assert(block_incompatible_game_update(&v, 0));
+    v.groups[0].game_id = UINT64_C(0x01008F6008C5E000); /* Missing in local NACP. */
+    assert(!block_incompatible_game_update(&v, 0));
+    local_lcid = v.groups[0].game_id = 1; /* Same number, outside the documented shared pair. */
+    assert(!block_incompatible_game_update(&v, 0));
+    active.application_id = v.groups[0].application_id = UINT64_C(0x0100000011D90000);
+    local_lcid = v.groups[0].game_id = active.application_id;
+    strcpy(v.room_versions[0], "1.2.0");
+    strcpy(alternate_version, "1.1.3");
+    assert(block_incompatible_game_update(&v, 0)); /* Pearl only. */
+    installed = true;
+    assert(!block_incompatible_game_update(&v, 0)); /* Both installed. */
     puts("PASS fresh NS version, stale-room rejection, old-module fallback, exact incompatibility and dual-edition bypass");
 }
 '''

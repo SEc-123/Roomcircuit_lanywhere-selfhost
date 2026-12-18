@@ -15,13 +15,16 @@ namespace ams::mitm::ldn {
 
     static const int ModuleID = 0xFD;
     static const int LdnModuleId = 0xCB;
+    static_assert(StationFilter::Open == LdnAcceptPolicy_AlwaysAccept &&
+                  StationFilter::Closed == LdnAcceptPolicy_AlwaysReject &&
+                  StationFilter::DenyListed == LdnAcceptPolicy_BlackList &&
+                  StationFilter::AllowListed == LdnAcceptPolicy_WhiteList);
 
     static bool MatchesScanFilter(const ScanFilter &filter, const NetworkInfo &info) {
         return MatchesPublicFilter(filter, info, ScanFilterFlag_LocalCommunicationId, ScanFilterFlag_SessionId,
                                    ScanFilterFlag_NetworkType, ScanFilterFlag_Ssid, ScanFilterFlag_SceneId);
     }
 
-    const char *LANDiscovery::FakeSsid = "12345678123456781234567812345678";
     const LANDiscovery::LanEventFunc LANDiscovery::EmptyFunc = [](){};
 
 
@@ -34,18 +37,22 @@ namespace ams::mitm::ldn {
 			AMS_UNUSED(reply);
             if (type == LANPacketType::Connect) {
                 LogFormat("on connect");
-                if (this->status != NodeStatus::Connected &&
-                    this->discovery->networkInfo.ldn.stationAcceptPolicy == LdnAcceptPolicy_AlwaysReject) {
-                    return -1;
-                }
-                NodeInfo *info = (decltype(info))data;
-                if (size != sizeof(*info)) {
+                NodeInfo node{};
+                if (size != sizeof(node)) {
                     LogFormat("NodeInfo size is wrong");
                     return -1;
                 }
-                if (lanywhere::InRoom() || info->localCommunicationVersion !=
+                std::memcpy(&node, data, sizeof(node));
+                if (lanywhere::InRoom() || node.localCommunicationVersion !=
                         this->discovery->networkInfo.ldn.nodes[0].localCommunicationVersion) return -1;
-                *this->nodeInfo = *info;
+                if (this->status == NodeStatus::Connected) {
+                    if (node.ipv4Address != this->nodeInfo->ipv4Address ||
+                        !(node.macAddress == this->nodeInfo->macAddress)) return -1;
+                } else if (!this->discovery->acceptFilter.allows(
+                               this->discovery->networkInfo.ldn.stationAcceptPolicy, node.macAddress)) {
+                    return -1;
+                }
+                *this->nodeInfo = node;
                 this->status = NodeStatus::Connected;
 
                 this->discovery->updateNodes();
@@ -165,11 +172,25 @@ namespace ams::mitm::ldn {
     }
 
     void LANDiscovery::onSyncNetwork(NetworkInfo *info) {
+        const bool update = this->state == CommState::StationConnected;
+        if (update) {
+            if (std::memcmp(&this->networkInfo, info, sizeof(NetworkInfo)) == 0) return;
+            // A departing peer and its replacement can arrive in a single SYNC.
+            // Comparing only isConnected would hide both edges from the game.
+            for (int i = 0; i < NodeCountMax; ++i) {
+                const auto &old = this->networkInfo.ldn.nodes[i];
+                const auto &next = info->ldn.nodes[i];
+                if (old.isConnected && next.isConnected &&
+                    (old.ipv4Address != next.ipv4Address || !(old.macAddress == next.macAddress))) {
+                    this->nodeChanges[i].stateChange |= NodeStateChange_DisconnectAndConnect;
+                }
+            }
+        }
         this->networkInfo = *info;
         if (this->state == CommState::Station) {
             this->setState(CommState::StationConnected);
         }
-        this->onNetworkInfoChanged();
+        this->onNetworkInfoChanged(update);
     }
 
     void LANDiscovery::onConnect(int new_fd) {
@@ -203,9 +224,10 @@ namespace ams::mitm::ldn {
         }
     }
 
-    void LANDiscovery::onNetworkInfoChanged() {
+    void LANDiscovery::onNetworkInfoChanged(bool contentChanged) {
         this->refreshTcpBinding();
-        if (this->isNodeStateChanged()) {
+        // Update the per-node flags even if the advertisement also changed.
+        if (this->isNodeStateChanged() || contentChanged) {
             if (this->lanEvent) this->lanEvent();
         }
         return;
@@ -221,33 +243,81 @@ namespace ams::mitm::ldn {
             return MAKERESULT(ModuleID, 10);
         }
 
+        const bool changed = size != this->networkInfo.ldn.advertiseDataSize ||
+            (size && std::memcmp(this->networkInfo.ldn.advertiseData, data, size));
         if (size > 0 && data != nullptr) {
             std::memcpy(this->networkInfo.ldn.advertiseData, data, size);
         } else {
             LogFormat("LANDiscovery::setAdvertiseData data %p size %lu", data, size);
         }
+        // SYNC and discovery both transfer the full fixed-size NetworkInfo.
+        // Never send the previous advertisement beyond a shorter payload.
+        if (size < AdvertiseDataSizeMax) {
+            std::memset(this->networkInfo.ldn.advertiseData + size, 0, AdvertiseDataSizeMax - size);
+        }
         this->networkInfo.ldn.advertiseDataSize = size;
 
         // Games may set their advertisement after OpenAccessPoint, before
         // CreateNetwork. Keep it for creation and publish only an active network.
-        if (this->state == CommState::AccessPointCreated) this->updateNodes();
+        if (this->state == CommState::AccessPointCreated) this->updateNodes(changed);
 
         return 0;
+    }
+
+    Result LANDiscovery::addAcceptFilterEntry(MacAddress address) {
+        std::scoped_lock lifecycle(this->lifecycleMutex);
+        std::scoped_lock lock(this->pollMutex);
+        if (!this->initialized || (this->state != CommState::AccessPoint && this->state != CommState::AccessPointCreated))
+            return MAKERESULT(LdnModuleId, 32);
+        if (!this->acceptFilter.add(address)) return MAKERESULT(LdnModuleId, 32);
+        return ResultSuccess();
+    }
+
+    Result LANDiscovery::clearAcceptFilter() {
+        std::scoped_lock lifecycle(this->lifecycleMutex);
+        std::scoped_lock lock(this->pollMutex);
+        if (!this->initialized || (this->state != CommState::AccessPoint && this->state != CommState::AccessPointCreated))
+            return MAKERESULT(LdnModuleId, 32);
+        this->acceptFilter.clear();
+        return ResultSuccess();
+    }
+
+    Result LANDiscovery::rejectStation(u32 address) {
+        std::scoped_lock lifecycle(this->lifecycleMutex);
+        std::scoped_lock lock(this->pollMutex);
+        if (!this->initialized || this->state != CommState::AccessPointCreated || !address ||
+            address == this->networkInfo.ldn.nodes[0].ipv4Address) return MAKERESULT(LdnModuleId, 32);
+        LanStation *target = nullptr;
+        for (auto &station : this->stations) {
+            if (station.getStatus() != NodeStatus::Connected || station.nodeInfo->ipv4Address != address) continue;
+            if (target) return MAKERESULT(LdnModuleId, 32);
+            target = &station;
+        }
+        if (!target) return MAKERESULT(LdnModuleId, 32);
+        // Notify the exact relay member before publishing the vacant seat.
+        // Local stations own their TCP connection and reset closes it.
+        if (target->member >= 0 &&
+            (lanywhere::MemberOfIp(address) != target->member ||
+             !lanywhere::SendControl(target->member, lanywhere::LdnMsg::Disconnect, nullptr, 0)))
+            return MAKERESULT(LdnModuleId, 32);
+        target->reset();
+        this->updateNodes();
+        return ResultSuccess();
     }
 
     Result LANDiscovery::setStationAcceptPolicy(u8 policy) {
         std::scoped_lock lifecycle(this->lifecycleMutex);
         std::scoped_lock lock(this->pollMutex);
-        if (this->state != CommState::AccessPoint && this->state != CommState::AccessPointCreated) {
+        if (!this->initialized || (this->state != CommState::AccessPoint && this->state != CommState::AccessPointCreated)) {
             return MAKERESULT(LdnModuleId, 32);
         }
-        if (policy != LdnAcceptPolicy_AlwaysAccept && policy != LdnAcceptPolicy_AlwaysReject) {
+        if (policy > StationFilter::AllowListed) {
             return sf::ResultNotSupported();
         }
         if (this->networkInfo.ldn.stationAcceptPolicy != policy) {
             this->networkInfo.ldn.stationAcceptPolicy = policy;
             if (this->state == CommState::AccessPointCreated) {
-                this->updateNodes();
+                this->updateNodes(true);
             }
         }
         return ResultSuccess();
@@ -261,12 +331,11 @@ namespace ams::mitm::ldn {
         this->networkInfo.common.channel = 6;
         this->networkInfo.common.linkLevel = 3;
         this->networkInfo.common.networkType = 2;
-        this->networkInfo.common.ssid = FakeSsid;
 
         auto nodes = this->networkInfo.ldn.nodes;
         for (int i = 0; i < NodeCountMax; i++) {
+            nodes[i] = {};
             nodes[i].nodeId = i;
-            nodes[i].isConnected = 0;
         }
 
         return 0;
@@ -599,7 +668,7 @@ namespace ams::mitm::ldn {
         return count;
     }
 
-    void LANDiscovery::updateNodes() {
+    void LANDiscovery::updateNodes(bool contentChanged) {
         int count = 0;
         for (auto &i : this->stations) {
             bool connected = i.getStatus() == NodeStatus::Connected;
@@ -624,7 +693,7 @@ namespace ams::mitm::ldn {
             }
         }
 
-        this->onNetworkInfoChanged();
+        this->onNetworkInfoChanged(contentChanged);
     }
 
     int LANDiscovery::loopPoll() {
@@ -795,7 +864,9 @@ namespace ams::mitm::ldn {
                     if (i.member == from) { slot = &i; break; }
                 }
                 const bool rejoin = slot != nullptr;
-                if (!rejoin && this->networkInfo.ldn.stationAcceptPolicy == LdnAcceptPolicy_AlwaysReject) {
+                if (rejoin ? (slot->nodeInfo->ipv4Address != node.ipv4Address ||
+                              !(slot->nodeInfo->macAddress == node.macAddress))
+                           : !this->acceptFilter.allows(this->networkInfo.ldn.stationAcceptPolicy, node.macAddress)) {
                     lanywhere::SendControl(from, lanywhere::LdnMsg::Disconnect, nullptr, 0);
                     break;
                 }
@@ -878,6 +949,12 @@ namespace ams::mitm::ldn {
 
     // El anfitrión cierra el grupo: las estaciones de la sala tienen que enterarse (en LAN lo hace el cierre del TCP).
     void LANDiscovery::roomCloseStations() {
+        // A game can close its station without calling Disconnect first.
+        // A manually joined relay room stays open, so free the host's LDN slot.
+        if (this->onlineGame && !this->autoRoom && this->state == CommState::StationConnected && this->hostMember >= 0) {
+            lanywhere::SendControl(this->hostMember, lanywhere::LdnMsg::Disconnect, nullptr, 0);
+        }
+        this->hostMember = -1;
         if (this->state != CommState::AccessPointCreated) {
             return;
         }
@@ -1043,6 +1120,18 @@ namespace ams::mitm::ldn {
         if (!lanywhere::PrepareDirectHostIdentity(gameRoute, &this->networkInfo.networkId.sessionId, sizeof(SessionId)))
             ams::os::GenerateRandomBytes(&this->networkInfo.networkId.sessionId, sizeof(SessionId));
         this->networkInfo.networkId.intentId = networkConfig->intentId;
+        // Games can alternate hosting and searching, then filter by SSID.
+        // Keep it stable for this session only, including on direct routes.
+        static_assert(2 * sizeof(SessionId) == SsidLengthMax);
+        constexpr char hex[] = "0123456789abcdef";
+        const auto *session = reinterpret_cast<const u8 *>(&this->networkInfo.networkId.sessionId);
+        auto &ssid = this->networkInfo.common.ssid;
+        ssid.length = SsidLengthMax;
+        for (size_t i = 0; i < sizeof(SessionId); ++i) {
+            ssid.raw[2 * i] = hex[session[i] >> 4];
+            ssid.raw[2 * i + 1] = hex[session[i] & 15];
+        }
+        ssid.raw[SsidLengthMax] = 0;
 
         NodeInfo *node0 = &this->networkInfo.ldn.nodes[0];
         rc = this->getNodeInfo(node0, userConfig, networkConfig->localCommunicationVersion);
@@ -1079,7 +1168,7 @@ namespace ams::mitm::ldn {
         this->resetStations();
 
         {
-            std::scoped_lock lock(this->pollMutex);
+            this->acceptFilter.clear();
             this->networkInfo.ldn.stationAcceptPolicy = LdnAcceptPolicy_AlwaysAccept;
         }
         this->setState(CommState::AccessPoint);
@@ -1120,10 +1209,11 @@ namespace ams::mitm::ldn {
         }
         this->resetStations();
 
-        {
-            std::scoped_lock lock(this->pollMutex);
-            this->networkInfo.ldn.stationAcceptPolicy = LdnAcceptPolicy_AlwaysAccept;
-        }
+        // A previous station session may have copied another host's complete
+        // SYNC. Start clean here so data supplied before CreateNetwork survives.
+        this->networkInfo = {};
+        this->acceptFilter.clear();
+        this->networkInfo.ldn.stationAcceptPolicy = LdnAcceptPolicy_AlwaysAccept;
         this->setState(CommState::AccessPoint);
 
         return 0;
@@ -1157,6 +1247,7 @@ namespace ams::mitm::ldn {
         if (this->state == CommState::None) {
             return MAKERESULT(LdnModuleId, 32);
         }
+        this->roomCloseStations();
         this->leaveAutoRoom();
 
         if (this->tcp) {
@@ -1176,6 +1267,7 @@ namespace ams::mitm::ldn {
         if (this->state == CommState::None) {
             return MAKERESULT(LdnModuleId, 32);
         }
+        this->roomCloseStations();
         this->leaveAutoRoom();
 
         if (this->tcp) {
@@ -1212,6 +1304,14 @@ namespace ams::mitm::ldn {
                 if (this->haveScanRoute) gameRoute = this->lastScanRoute;
                 for (size_t i = 0; i < this->publicGroupCount; i++) {
                     if (this->publicGroups[i].bssid == networkInfo->common.bssid) {
+                        // A pairing game can rescan while the previous result is
+                        // still visible. The same host may now advertise a new session.
+                        const auto found = this->udp->scanResults.find(networkInfo->common.bssid);
+                        if (found == this->udp->scanResults.end() ||
+                            std::memcmp(&found->second.networkId, &networkInfo->networkId, sizeof(NetworkId)) ||
+                            found->second.ldn.nodes[0].ipv4Address != networkInfo->ldn.nodes[0].ipv4Address) {
+                            return MAKERESULT(ModuleID, 31);
+                        }
                         util::Strlcpy(code, this->publicGroups[i].code, sizeof(code));
                         gameRoute.discovery = this->publicGroups[i].route;
                         break;
@@ -1283,24 +1383,41 @@ namespace ams::mitm::ldn {
         int ret = ::connect(this->tcp->getFd(), (struct sockaddr *)&addr, sizeof(addr));
         if (ret != 0) {
             LogFormat("connect failed");
+            this->tcp->close();
             return MAKERESULT(ModuleID, 31);
         }
 
         NodeInfo myNode{};
         rc = this->getNodeInfo(&myNode, userConfig, localCommunicationVersion);
         if (R_FAILED(rc)) {
+            this->tcp->close();
             return rc;
         }
         ret = this->tcp->sendPacket(LANPacketType::Connect, &myNode, sizeof(myNode));
         if (ret < 0) {
             LogFormat("sendPacket failed");
+            this->tcp->close();
             return MAKERESULT(ModuleID, 32);
         }
         this->initNodeStateChange();
 
-        state_lock.unlock();
-        svcSleepThread(1000000000L); // 1sec
-
+        // A TCP connection alone does not mean the host admitted this guest.
+        // Keep the original one-second SYNC budget, ending early on close.
+        for (int i = 0; i < 10 && this->state == CommState::Station && !this->tcp->isClosed(); ++i) {
+            state_lock.unlock();
+            svcSleepThread(100000000L);
+            state_lock.lock();
+        }
+        const auto &actual = this->networkInfo;
+        if (this->state != CommState::StationConnected || this->tcp->isClosed() ||
+            std::memcmp(&actual.networkId, &networkInfo->networkId, sizeof(NetworkId)) ||
+            !(actual.common.bssid == networkInfo->common.bssid) ||
+            actual.ldn.nodes[0].ipv4Address != hostIp ||
+            static_cast<u16>(actual.ldn.nodes[0].localCommunicationVersion) != localCommunicationVersion) {
+            this->tcp->close();
+            if (this->state == CommState::StationConnected) this->setState(CommState::Station);
+            return MAKERESULT(ModuleID, 31);
+        }
         return 0;
     }
 
@@ -1364,10 +1481,15 @@ namespace ams::mitm::ldn {
         if (!lanywhere::SendControl(host, lanywhere::LdnMsg::Connect, &myNode, sizeof(myNode), match)) {
             tcpstream::Global().EndBinding(this->tcpBindingId);
             this->hostMember = -1;
+            this->onlineGame = false;
             return MAKERESULT(ModuleID, 32);
         }
         state_lock.unlock();
-        for (int i = 0; i < 30 && this->getState() != CommState::StationConnected; i++) {
+        for (int i = 0; i < 30; i++) {
+            {
+                std::scoped_lock lock(this->pollMutex);
+                if (this->state != CommState::Station || this->hostMember != host) break;
+            }
             if (match && !lanywhere::MatchJoinPending(*match)) break;
             svcSleepThread(100000000L); // 100ms
         }
@@ -1375,6 +1497,7 @@ namespace ams::mitm::ldn {
         if (this->state != CommState::StationConnected) {
             tcpstream::Global().EndBinding(this->tcpBindingId);
             this->hostMember = -1;
+            this->onlineGame = false;
             return MAKERESULT(ModuleID, 31);
         }
         return 0;

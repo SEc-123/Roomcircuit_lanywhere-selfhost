@@ -50,7 +50,11 @@ You can also choose the hosting node from the RoomCircuit overlay in Ultrahand. 
 
 While in a game, open **RoomCircuit → Join room** in Ultrahand and choose a public room. Return to the game's **Local Wireless** menu and search.
 
-If the game uses link codes instead of a room list, choose the same node, enter the same code in the game, and start local matchmaking on both consoles.
+### Pair in a game
+
+1. On both consoles, press **Y** in RoomCircuit and choose the same node. Skip room selection.
+2. In the game, choose local communication and the same activity. For [Pokémon Scarlet and Violet](https://en-americas-support.nintendo.com/app/answers/detail/a_id/60279/), use **Offline Mode → Poké Portal → Link Trade**.
+3. Enter the same link code if prompted, then start searching together. Check your partner’s name before confirming a trade.
 
 ### LAN Play nodes
 

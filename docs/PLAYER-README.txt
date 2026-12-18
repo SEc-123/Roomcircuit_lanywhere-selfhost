@@ -41,7 +41,7 @@ https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/blob/main/docs/LAN-PLA
 约局与双人配对
 • 在大厅按 − 或点「约局」安排游戏。约局页按 A 参加或退出、L 发起、Y 准备、X 找房，按 B 回大厅。
 • 用「主服务器」开房可发出约局提醒。游戏内弹窗需要 Ultrahand 启用 API 通知。
-• 宝可梦连接交换等双人配对，两边在游戏里选本地通信，输入相同连接码并开始搜索。
+• 宝可梦连接交换无需在大厅建房。双方按 Y 选同一节点，在游戏里选本地通信和连接交换。如需连接码，填相同的码，一起搜索。确认对方名字再交换。
 
 English
 
@@ -85,7 +85,7 @@ https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/blob/main/docs/LAN-PLA
 Appointments and pairing
 • Press − or tap Appointments in the lobby to schedule a game. Press A to join or leave, L to create, Y for Ready, X to find rooms or B to return.
 • Rooms on Main server can send appointment alerts. In-game alerts require Ultrahand with API notifications enabled.
-• For pairing such as Pokémon Link Trade, both players choose local communication, use the same in-game code and start searching.
+• For Pokémon Link Trade, press Y on both consoles to select the same node. Choose local communication and Link Trade in the game. Use the same code if prompted, search together and check your partner’s name.
 
 游戏候选示例 / Candidate games
 Dying Light: Platinum Edition · Mario Kart 8 Deluxe · Monster Hunter Rise · Monster Hunter Generations Ultimate

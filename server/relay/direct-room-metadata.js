@@ -136,7 +136,12 @@ function create({ now = () => performance.now() } = {}) {
         return get(node, hostIp, identity)?.version || '';
     }
 
-    return { exchange, decorate, gameVersion, shutdown: () => {
+    function filterTitle(node, hostIp, identity) {
+        const title = get(node, hostIp, identity)?.title;
+        return title && title.applicationId === title.programId ? title.applicationId : 0n;
+    }
+
+    return { exchange, decorate, gameVersion, filterTitle, shutdown: () => {
         for (const [id, entry] of entries) forget(id, entry);
     } };
 }

@@ -17,6 +17,7 @@
 #include "transport_recovery.hpp"
 #include "room_control_frame.hpp"
 #include "udp_inbox.hpp"
+#include "relay_queue.hpp"
 namespace udp = ams::mitm::udp;
 using namespace ams::mitm::lanywhere;
 using u8 = uint8_t;
@@ -77,7 +78,16 @@ static void Enqueue(const u8 *data, size_t size, udp::Delivery delivery) {
     assert(size==14 && data[13]==0x5a); checkDelivery(delivery); ++enqueued;
 }
 static unsigned reassembled = 0;
+static RelayQueue peer_queue;
+static constexpr u64 wildcard = udp::ListenerKey(1,0), connected = udp::ListenerKey(2,1);
 static void EnqueueDatagram(u32 ip, u16 src, u16 dst, const u8 *data, size_t size, udp::Delivery delivery) {
+    if (mode == 11) {
+        assert(size == 1472 && ip >= 0x0a0d0001 && ip <= 0x0a0d0007 && src == 2 && dst == 3);
+        assert(delivery == (data[0] % 2 ? udp::Delivery::Unicast : udp::Delivery::Broadcast));
+        assert(peer_queue.Push(ip, src, dst, data, size, delivery));
+        ++reassembled;
+        return;
+    }
     checkDelivery(delivery);
     assert((mode == 8 || mode == 9 || mode == 10) && ip == 1 && src == 2 && dst == 3 && size == 1472);
     assert(std::all_of(data, data + size, [](u8 byte) { return byte == 0x78; }));
@@ -149,6 +159,65 @@ template<typename Predicate> static void awaitProgress(Predicate done) {
         assert(std::chrono::steady_clock::now() < until);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+// One real relay socket carries seven other stations. All first fragments
+// arrive before any final fragment. Each station reuses the same two IDs.
+static void interleavedPeer() {
+    sockaddr_in local{};
+    socklen_t len = sizeof(local);
+    assert(!::getsockname(g_udp, reinterpret_cast<sockaddr *>(&local), &len));
+    auto emit = [&](const u8 *packet, size_t size) {
+        assert(::sendto(peer_udp, packet, size, 0, reinterpret_cast<sockaddr *>(&local), len) ==
+               static_cast<ssize_t>(size));
+    };
+    for (unsigned part : {0u, 1u}) {
+        for (unsigned station = 1; station <= 7; ++station) {
+            for (unsigned message = 1; message <= 2; ++message) {
+                u8 packet[21 + 1100]{};
+                put32(packet, UdpMagic);
+                packet[4] = message == 1 ? U_DataFragmentIn : U_BroadcastFragmentIn;
+                put32(packet + 5, 0x0a0d0000 + station);
+                packet[9] = 2; packet[11] = 3;
+                put32(packet + 13, message);
+                const bool tail = part == (station & 1u);
+                put32(packet + 17, 1472u | ((tail ? 1100u : 0u) << 16));
+                std::memset(packet + 21, station * 2 + message, 1100);
+                emit(packet, 21 + (tail ? 372 : 1100));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    awaitProgress([] { std::scoped_lock lock(g_lock); return g_received == 14; });
+    { std::scoped_lock lock(g_lock); g_state = RelayState::Idle; }
+    u8 wake[5]{};
+    emit(wake, sizeof(wake));
+}
+
+static void checkInterleaved() {
+    // Connected listener takes the peer's unicast and broadcast. The
+    // wildcard gets that broadcast plus both datagrams from each other peer.
+    assert(reassembled == 14 && !peer_queue.Dropped());
+    for (u64 key : {wildcard, connected}) {
+        bool seen[8][2]{};
+        u32 ip; u16 port;
+        u8 data[1472];
+        while (peer_queue.Has(3, 0, 0, key)) {
+            assert(peer_queue.Take(3, data, sizeof(data), &ip, &port, false, 0, 0, key) == 1472);
+            const unsigned station = ip - 0x0a0d0000;
+            assert(station >= 1 && station <= 7 && port == 2);
+            const unsigned index = data[0] - 2 * station - 1;
+            assert(index <= 1 && !seen[station][index]);
+            assert(std::all_of(data, data + sizeof(data), [&](u8 byte) { return byte == data[0]; }));
+            seen[station][index] = true;
+        }
+        for (unsigned i = 1; i <= 7; ++i) {
+            assert(seen[i][0] == (key == connected ? i == 1 : i != 1));
+            assert(seen[i][1] == (key == wildcard || i == 1));
+        }
+    }
+    assert(peer_queue.Consumed() == 14);
+    std::puts("PASS 7 senders, 14 concurrent UDP messages, 15 reads on two same-port listeners");
 }
 
 static void partialControlPeer() {
@@ -267,7 +336,12 @@ int main(int argc,char **argv) {
     assert(argc==2); mode=std::atoi(argv[1]);
     if(mode==4) g_udp_features=CapabilityFragment;
     if(mode==8 || mode==9 || mode==10) g_udp_features=CapabilityHeartbeat | CapabilityFragment;
-    if(mode==9) ClockScale=1;
+    if(mode==9 || mode==11) ClockScale=1;
+    if(mode==11) {
+        g_udp_features=CapabilityFragment | CapabilityDelivery;
+        udp::listeners.Set(wildcard, 3, 0, 0, false);
+        udp::listeners.Set(connected, 3, 0x0a0d0001, 2, false);
+    }
     if(mode==10) g_udp_features |= CapabilityDelivery;
     const int listener=::socket(AF_INET,SOCK_STREAM,0);
     assert(listener>=0);
@@ -287,13 +361,14 @@ int main(int argc,char **argv) {
     initial_port=local.sin_port;
     u8 stale[5]; put32(stale,UdpMagic); stale[4]=U_Registered;
     ::sendto(peer_udp,stale,sizeof(stale),0,reinterpret_cast<sockaddr *>(&local),sizeof(local));
-    std::thread peer(mode==9 ? partialControlPeer : peerLoop);
+    std::thread peer(mode==11 ? interleavedPeer : mode==9 ? partialControlPeer : peerLoop);
     Worker(nullptr);
     stop_peer=true; peer.join();
     close(peer_tcp); close(peer_udp); close(spoof_udp);
     const bool should_recover=mode==2 || mode==3 || mode==5;
     assert(reconnect_calls==static_cast<unsigned>(should_recover));
-    if (mode!=9) assert(control_pings>= (mode==6 ? 2u : 8u));
+    if (mode==11) checkInterleaved();
+    if (mode!=9 && mode!=11) assert(control_pings>= (mode==6 ? 2u : 8u));
     if (mode==9) assert(enqueued>=1 && reassembled==1 && completed_control==1);
     if(should_recover) assert(enqueued>=4 && restored_port && restored_port!=initial_port);
     if(mode==1 || mode==7) assert(registrations>=8 && enqueued>=8);

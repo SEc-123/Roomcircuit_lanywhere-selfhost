@@ -106,6 +106,16 @@ test('browser, emulator UI and Switch share events, readiness, room lookup and a
     const options = await (await fetch(http + '/api/appointments/options')).json();
     assert.equal(options.nativeApi, 1);
     assert.deepEqual(options.endpoints.map(({ id, port }) => [id, port]), [['switch', nativePort], ['ryuldn', ryu]]);
+    // The browser and native clients must use the same default LCID as
+    // Switch. An edition's AppID may be different from its first LCID.
+    const { observations } = require('../../compatibility/title-catalog/lcid-observations.json');
+    for (const { appid, lcids } of observations) {
+        const [game, ...others] = options.games.filter(row => row.app === appid);
+        assert.equal(game?.game, lcids[0], appid);
+        assert.equal(others.length, 0);
+        assert.match(game.name, /[A-Za-z]/);
+        assert.match(game.zh, /\p{Script=Han}/u);
+    }
     await native('list', {}, { 'X-RoomCircuit-Client': 'unknown' }, 403);
     await native('list', {}, { Origin: http }, 403);
     await native('list', {}, { 'Sec-Fetch-Mode': 'cors' }, 403);
@@ -149,4 +159,39 @@ test('browser, emulator UI and Switch share events, readiness, room lookup and a
     assert.equal((await native('rooms', { id: created.id })).rooms[1]?.host, 'EmulatorHost');
     const stopped = await native('leave', { id: created.id });
     assert.equal(stopped.rows.find(row => row.id === created.id).interested, 1);
+
+    // Scarlet and Violet can publish on the same LCID. Keep the host title
+    // intact and honor the selected appointment even across editions.
+    const { game, app: violet } = options.games.find(row => row.name === 'Pokémon Violet');
+    assert.equal(game, '0100A3D008C5C000');
+    assert.equal(violet, '01008F6008C5E000');
+    const scheduled = (await post('create', { starts, game, app: violet })).created;
+    const other = (await native('create', { starts, game, app: game })).created;
+    assert.notEqual(scheduled.id, other.id);
+    const host = new ConsolePeer('ScarletHost', nativePort);
+    peers.push(host);
+    await host.open({ udp: false });
+    const lcid = BigInt('0x' + game);
+    await host.create(lcid);
+    const metadata = Buffer.alloc(272);
+    metadata.writeBigUInt64LE(lcid);
+    metadata.writeBigUInt64LE(lcid, 8);
+    host.send(0x21, metadata);
+    const info = networkInfo([host], 2, lcid);
+    await host.publish(Buffer.concat([info, u64(BigInt(scheduled.id))]));
+    const rooms = (await post('rooms', { id: scheduled.id })).rooms;
+    assert.equal(rooms[0]?.host, host.name);
+    assert.equal(rooms[0].appointmentBound, true);
+    assert.equal(rooms[0].titleConfirmed, false);
+    assert.deepEqual((await native('rooms', { id: other.id })).rooms, []);
+    subscription.writeBigUInt64LE(BigInt(scheduled.id), 8);
+    watcher.send(0x29, subscription);
+    assert.equal((await watcher.frame(0xa9)).readBigUInt64LE(8), 0n);
+    const paired = await watcher.frame(0xa9);
+    assert.equal(paired.readBigUInt64LE(8), BigInt(scheduled.id));
+    assert.equal(paired.readBigUInt64LE(40), lcid);
+    info[16]++;
+    await host.publish(info);
+    assert.equal((await watcher.frame(0xa9)).readBigUInt64LE(8), BigInt(scheduled.id));
+    assert.equal((await native('rooms', { id: scheduled.id })).rooms[0]?.appointmentBound, false);
 });

@@ -213,6 +213,11 @@ function create({ rooms, frame, forwardData, isOpen, allocateIp, memberAt, pause
                 session = null;
                 stations.clear();
             },
+            hasStation(remoteIp) {
+                const host = socket.member, station = memberAt(remoteIp);
+                return host?.index === 0 && station?.room === host.room &&
+                    stations.has(station.index);
+            },
             kick(remoteIp) {
                 const member = socket.member;
                 if (!budget() || member?.index !== 0) return false;

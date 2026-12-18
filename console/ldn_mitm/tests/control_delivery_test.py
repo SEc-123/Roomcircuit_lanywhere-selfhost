@@ -44,6 +44,8 @@ static std::mutex g_queue_lock;
 /* ENQUEUE */
 /* TAKE */
 static unsigned sent=0;static bool refill=false;
+static bool can_send=true;
+static int last_rejected=-1;
 void Queue(u8 from,LdnMsg kind,const void* data,size_t size){
  if(g_direct_session){auto*p=lanplay::Peek();std::scoped_lock lock(p->mutex);p->Queue(from,static_cast<u8>(kind),data,size);}
  else EnqueueControl(from,kind,static_cast<const u8*>(data),size);
@@ -56,14 +58,24 @@ void Reset(bool direct){
 }
 '''.replace('/* ENQUEUE */', extract.function(relay, 'void EnqueueControl(')).replace('/* TAKE */', extract.function(relay, 'ssize_t TakeControl('))
 fixture=fixture.replace('ssize_t TakeControl(u8*,LdnMsg*,void*,size_t,ControlSelector=nullptr,const void* =nullptr){return -1;}',queue_source)
-fixture=fixture.replace('bool SendControl(u8,LdnMsg,const void*,size_t){return true;}', '''bool SendControl(u8,LdnMsg,const void*,size_t){
+fixture=fixture.replace('bool SendControl(u8,LdnMsg,const void*,size_t){return true;}', '''bool SendControl(u8 to,LdnMsg kind,const void*,size_t){
+ if(!can_send)return false;
+ if(kind==LdnMsg::Disconnect)last_rejected=to;
  ++sent;if(refill)Queue(1,LdnMsg::Scan,nullptr,0);return true;
 }''').replace('int MemberOfIp(u32){return 0;}', 'int MemberOfIp(u32 ip){return static_cast<int>(ip);}')
 fixture=fixture.replace('int stationCount(){return 0;}void updateNodes(){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}', '''int stationCount(){int result=0;for(const auto& s:stations)result+=s.status==NodeStatus::Connected;return result;}
- void updateNodes(){notifications++;}void onSyncNetwork(NetworkInfo*);void onDisconnectFromHost();''')
+ void updateNodes(bool=false){notifications++;}void onSyncNetwork(NetworkInfo*);void onDisconnectFromHost();
+ std::mutex lifecycleMutex;
+ Result rejectStation(u32);Result setStationAcceptPolicy(u8);
+ Result addAcceptFilterEntry(MacAddress);Result clearAcceptFilter();''')
+fixture=fixture.replace('/* FILTER */', '''int ResultSuccess(){return 0;}
+namespace sf{int ResultNotSupported(){return 99;}}
+/* FILTER */''')
 selector=source[source.index('    struct ControlRequest {'):source.index('    // LANywhere: con una sala activa,',source.index('    struct ControlRequest {'))]
 functions=selector+'\n'+'\n'.join(extract.function(source,signature) for signature in [
  'void LANDiscovery::pollRoom(', 'void LANDiscovery::onRoomMessage(',
+ 'Result LANDiscovery::rejectStation(', 'Result LANDiscovery::setStationAcceptPolicy(',
+ 'Result LANDiscovery::addAcceptFilterEntry(', 'Result LANDiscovery::clearAcceptFilter(',
  'Result LANDiscovery::getNetworkInfo(NetworkInfo *pOutNetwork) {',
  'Result LANDiscovery::getNetworkInfo(NetworkInfo *pOutNetwork,',
  'void LANDiscovery::onSyncNetwork(', 'void LANDiscovery::onDisconnectFromHost(',
@@ -119,6 +131,47 @@ int main(){
   host.pollRoom();assert(host.stationCount()==1&&lanywhere::sent==1&&lanywhere::Pending()==2);
   lanywhere::Queue(1,lanywhere::LdnMsg::MemberLeft,nullptr,0);host.pollRoom();
   assert(host.stationCount()==0&&lanywhere::Pending()==2);cases++;
+  // Actual policy and rejection methods, with both relay and direct queueing.
+  lanywhere::Reset(direct);
+  auto connect=[&](u8 id,u8 address){
+   NodeInfo guest{};guest.ipv4Address=id;guest.macAddress.raw[5]=address;
+   guest.localCommunicationVersion=7;lanywhere::last_rejected=-1;
+   lanywhere::Queue(id,lanywhere::LdnMsg::Connect,&guest,sizeof(guest));
+   host.pollRoom();assert(!lanywhere::Pending());
+   return lanywhere::last_rejected<0;
+  };
+  MacAddress first{};first.raw[5]=10;
+  host.state=CommState::Station;
+  assert(host.setStationAcceptPolicy(3)&&host.addAcceptFilterEntry(first)&&host.clearAcceptFilter()&&host.rejectStation(1));
+  host.state=CommState::AccessPoint;
+  assert(!host.addAcceptFilterEntry(first)&&!host.addAcceptFilterEntry(first));
+  assert(!host.setStationAcceptPolicy(3)&&host.setStationAcceptPolicy(4));
+  host.state=CommState::AccessPointCreated;
+  assert(!connect(1,11)&&host.stationCount()==0);
+  assert(connect(1,10)&&host.stationCount()==1);
+  assert(!host.clearAcceptFilter()&&!connect(2,10)&&host.stationCount()==1);
+  assert(!host.setStationAcceptPolicy(1)&&connect(1,10)&&!connect(2,12));
+  assert(host.rejectStation(0)&&host.rejectStation(3));
+  lanywhere::can_send=false;
+  assert(host.rejectStation(1)&&host.stationCount()==1);
+  lanywhere::can_send=true;
+  assert(!host.rejectStation(1)&&host.stationCount()==0&&lanywhere::last_rejected==1);
+  assert(host.rejectStation(1));
+  assert(!host.addAcceptFilterEntry(first)&&!host.setStationAcceptPolicy(2));
+  assert(!connect(2,10)&&connect(2,11)&&host.stationCount()==1);
+  assert(!host.clearAcceptFilter()&&connect(1,10)&&host.stationCount()==2);
+  assert(!host.rejectStation(1)&&host.stationCount()==1);
+  assert(!host.rejectStation(2)&&host.stationCount()==0);
+  // A full list must fail explicitly without evicting its earliest entry.
+  for(unsigned k=0;k<32;k++){MacAddress a{};a.raw[5]=k;assert(!host.addAcceptFilterEntry(a));}
+  MacAddress last{};last.raw[5]=32;
+  assert(host.addAcceptFilterEntry(last)&&!host.addAcceptFilterEntry(first));
+  assert(!connect(1,0)&&!connect(1,31)&&connect(1,32));
+  assert(!host.clearAcceptFilter()&&!host.setStationAcceptPolicy(0));
+  host.stations[0].member=-1;
+  const auto sentBefore= lanywhere::sent;
+  assert(!host.rejectStation(1)&&host.stationCount()==0&&lanywhere::sent==sentBefore);
+  cases++;
   // A disconnect changes the selector immediately. Later SYNC cannot revive it.
   lanywhere::Reset(direct);Visitor(visitor,info);visitor.state=CommState::StationConnected;
   lanywhere::Queue(0,lanywhere::LdnMsg::Disconnect,nullptr,0);

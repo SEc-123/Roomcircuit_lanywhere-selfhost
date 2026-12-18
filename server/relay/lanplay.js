@@ -724,7 +724,11 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
     let forkFragmentId = 0;
     function sendForkIp(client, packet, route = 0) {
         if (!route && packet.length <= MAX_WIRE_IPV4) return sendTo(client, P.IPV4, packet);
-        const pmtu = 1024, total = Math.ceil(packet.length / pmtu);
+        // Older clients infer byte order from the length alone. Avoid
+        // symmetric tails, or use a symmetric stride on a single part.
+        const tail = packet.length % 1024;
+        const pmtu = tail && tail % 257 === 0 ? (packet.length < 1024 ? packet.length : 1016) : 1024;
+        const total = Math.ceil(packet.length / pmtu);
         if (total > 8) return false;
         const id = forkFragmentId++ & 0xffff;
         for (let part = 0; part < total; part++) {
@@ -996,8 +1000,9 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         if (ldnControl) deliverIpv4(p.dst, pkt, client);
         else rawGame(client, p.src, p.dst, P.IPV4, pkt);
     }
-    function reassemble(client, p) {
-        const key = `${client.id}-${p.src}-${p.dst}-${p.id}-${p.proto}`;
+    function reassemble(client, p, route = 0) {
+        // One broadcast may be wrapped separately for several room members.
+        const key = `${client.id}-${p.src}-${p.dst}-${p.id}-${p.proto}-${route}`;
         const end = p.off + p.body.length;
         if (!p.body.length || end > MAX_IP_BODY || (p.mf && p.body.length % 8)) { dropAssembly(key); return null; }
         let r = reassembly.get(key);
@@ -1024,40 +1029,48 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
         return { proto: p.proto, src: p.src, dst: p.dst, body };
     }
 
-    // Cabecera de 16 bytes de un fragmento de LAN Play: origen, destino, id (u16), parte, total de partes, longitud
-    // (u16) y MTU del camino (u16). El orden de bytes de los u16 se deduce de la longitud, que debe cuadrar.
+    // Full parts give the stride. A short final part can have a symmetric
+    // length (e.g. 257) and arrive first, so keep both valid byte orders.
     function relayFragment(payload) {
-        if (payload.length < 16) return null;
-        const le = payload.readUInt16LE(12) === payload.length - 16;
-        if (!le && payload.readUInt16BE(12) !== payload.length - 16) return null;
-        const u16 = (o) => (le ? payload.readUInt16LE(o) : payload.readUInt16BE(o));
-        const id = u16(8), part = payload[10], total = payload[11], len = u16(12), pmtu = u16(14);
-        if (!total || part >= total || !pmtu || (total - 1) * pmtu >= 65535 ||
-            part * pmtu + len > 65535 ||
-            !len || len > pmtu || (part < total - 1 && len !== pmtu)) return null;
-        return { id, part, total, len, pmtu };
+        const len = payload.length - 16;
+        if (len <= 0) return null;
+        const part = payload[10], total = payload[11];
+        if (!total || part >= total) return null;
+        const valid = (n, step) => n === len && len <= step && (part + 1 === total || len === step) &&
+            (total - 1) * step < 65535 && part * step + len <= 65535;
+        const pmtu = payload.readUInt16BE(14), leStep = payload.readUInt16LE(14);
+        const be = valid(payload.readUInt16BE(12), pmtu), le = valid(payload.readUInt16LE(12), leStep);
+        if (!be && !le) return null;
+        const capacity = Math.min(65535, total * Math.max(be ? pmtu : 0, le ? leStep : 0));
+        return { id:payload.readUInt16BE(8), part, total, len, pmtu, capacity, orders:(be ? 1 : 0) | (le ? 2 : 0) };
     }
     function relayReassemble(client, payload, fragment) {
-        const { id, part, total, len, pmtu } = fragment;
+        const { id, part, total, len, pmtu, capacity, orders } = fragment;
         const key = `f-${client.id}-${payload.readUInt32BE(0)}-${payload.readUInt32BE(4)}-${id}`;
         let r = reassembly.get(key);
         if (!r) {
-            const capacity = Math.min(65535, pmtu * total);
             if (reassembly.size >= MAX_REASSEMBLY || reassemblyBytes + capacity + total > MAX_REASSEMBLY_BYTES) return null;
             r = { at: Date.now(), client, buf: Buffer.alloc(capacity), seen: new Uint8Array(total),
-                received: 0, total, pmtu, size: 0, bytes: capacity + total };
+                received: 0, total, pmtu, orders, prefix: 0, tail: 0, bytes: capacity + total };
             reassembly.set(key, r);
             reassemblyBytes += r.bytes;
         }
-        if (r.total !== total || r.pmtu !== pmtu) { dropAssembly(key); return null; }
+        if (r.total !== total || r.pmtu !== pmtu || !(r.orders & orders)) { dropAssembly(key); return null; }
         if (r.seen[part]) return null;
-        payload.copy(r.buf, pmtu * part, 16, 16 + len);
+        r.orders &= orders;
+        if (part + 1 === total) {
+            payload.copy(r.buf, r.buf.length - len, 16);
+            r.tail = len;
+        } else {
+            payload.copy(r.buf, part * len, 16);
+            r.prefix = (total - 1) * len;
+        }
         r.seen[part] = 1;
         r.received++;
-        r.size = Math.max(r.size, pmtu * part + len);
         if (r.received !== total) return null;
         dropAssembly(key);
-        return r.buf.subarray(0, r.size);
+        r.buf.copy(r.buf, r.prefix, r.buf.length - r.tail);
+        return r.buf.subarray(0, r.prefix + r.tail);
     }
 
     function reassembledGame(packet, ipId) {
@@ -1194,14 +1207,19 @@ function create({ port, log, rooms, count, paused, frame, forwardData, memberAt,
             if (toConsole || broadcast || directedBroadcast(lanMember(src), dst) || (!upstream && dst === gatewayIp)) {
                 const whole = relayReassemble(client, payload, fragment);
                 const p = whole && parseIpv4(whole);
-                if (p && p.src === src && !p.mf && !p.off) {
-                    if (p.dst === dst) reassembledGame(p, p.id);
-                    else if (toConsole && (p.dst === BCAST || p.dst === 0xffffffff) && p.proto === 17 && p.body.length >= 8) {
+                if (p && p.src === src && p.proto === 17 &&
+                    (p.dst === dst || (toConsole && (p.dst === BCAST || p.dst === 0xffffffff)))) {
+                    // Reassemble the inner IPv4 datagram as well as the LAN Play
+                    // envelope. Preserve the unicast route of a room broadcast.
+                    const datagram = p.mf || p.off ? reassemble(client, p, dst) : p;
+                    if (!datagram) return;
+                    if (datagram.dst === dst) reassembledGame(datagram, p.id);
+                    else if (datagram.body.length >= 8) {
                         // A unicast fragment envelope preserves the game's local
                         // broadcast without exposing it to another room's endpoint.
-                        const length = p.body.readUInt16BE(4), dport = p.body.readUInt16BE(2);
-                        if (length >= 8 && length <= p.body.length && dport !== LDN_PORT && dport !== 11453)
-                            gameData(src, dst, p.body.readUInt16BE(0), dport, p.body.subarray(8, length), p.id, true);
+                        const length = datagram.body.readUInt16BE(4), dport = datagram.body.readUInt16BE(2);
+                        if (length >= 8 && length <= datagram.body.length && dport !== LDN_PORT && dport !== 11453)
+                            gameData(src, dst, datagram.body.readUInt16BE(0), dport, datagram.body.subarray(8, length), p.id, true);
                     }
                 }
             }

@@ -4,6 +4,93 @@
 #include <cassert>
 #include <vector>
 
+static void testInterleaved(ams::mitm::lanywhere::FragmentAssembly &assembly) {
+    // Up to seven other consoles, each with two messages in flight and the
+    // same numeric IDs. Alternate unicast/broadcast and tail-first delivery.
+    using namespace ams::mitm::lanywhere;
+    for (unsigned peers : {1u, 3u, 7u}) {
+        for (unsigned bytes : {1472u, 4096u, 8192u}) {
+            assembly.Reset();
+            unsigned delivered = 0;
+            for (unsigned round = 0; round < 8; ++round) {
+                const unsigned chunks = (bytes + FragmentChunk - 1) / FragmentChunk;
+                for (unsigned part = 0; part < chunks; ++part) {
+                    for (unsigned message = 0; message != 2; ++message) {
+                        for (unsigned i = 1; i <= peers; ++i) {
+                            const uint32_t id = 2 * round + message;
+                            const uint32_t source = 0x0a0d0000u + i;
+                            const unsigned offset = FragmentChunk * ((part + i + message) % chunks);
+                            const auto length = std::min<std::size_t>(FragmentChunk, bytes - offset);
+                            std::vector<uint8_t> data(bytes);
+                            for (unsigned n = 0; n < bytes; ++n) data[n] = uint8_t(n * 31 + id * 7 + i);
+                            auto receive = [&](const uint8_t *p, std::size_t size, uint32_t ip, uint16_t src, uint16_t dst) {
+                                ++delivered;
+                                assert(ip == source && src == 4000 && dst == 5000);
+                                assert(part + 1 == chunks && size == bytes && !std::memcmp(data.data(), p, size));
+                            };
+                            const auto push = [&]() {
+                                return assembly.Push(source, 4000, 5000, id, bytes, offset, data.data() + offset,
+                                                     length, round * 20 + part, receive, message != 0);
+                            };
+                            assert(push());
+                            if (part == 0) assert(push()); // benign duplicate
+                            if (part + 1 == chunks) assert(!push()); // completed ID
+                        }
+                    }
+                }
+                assert(delivered == (round + 1) * peers * 2);
+            }
+        }
+    }
+}
+
+static void testBytePressure(ams::mitm::lanywhere::FragmentAssembly &assembly) {
+    using namespace ams::mitm::lanywhere;
+    assembly.Reset();
+    std::vector<uint8_t> data(MaxUdpPayload);
+    for (unsigned i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 37 + 1);
+    auto discard = [](auto...) {};
+    // Two maximum datagrams cannot consume the space reserved for all
+    // twelve ordinary transfers. Repeated smaller transfers force compaction.
+    for (unsigned id : {1u, 2u})
+        assert(assembly.Push(1, 2, 3, id, MaxUdpPayload, 0, data.data(), FragmentChunk, 0, discard));
+    assert(!assembly.Push(2, 2, 3, 10, 2049, 0, data.data(), FragmentChunk, 0, discard));
+    unsigned delivered = 0;
+    auto receive = [&](const uint8_t *p, std::size_t n, uint32_t source, uint16_t, uint16_t) {
+        assert((n == MaxUdpPayload && source == 1) || (n == 2048 && source >= 2 && source <= 7));
+        assert(!std::memcmp(p, data.data(), n));
+        ++delivered;
+    };
+    for (unsigned part : {0u, 1100u}) {
+        for (unsigned peer = 2; peer <= 7; ++peer) {
+            for (unsigned id : {3u, 4u})
+                assert(assembly.Push(peer, 2, 3, id, 2048, part, data.data() + part,
+                                     part ? 948 : 1100, part ? 1 : 0, receive));
+        }
+    }
+    assert(delivered == 12);
+    for (unsigned offset = FragmentChunk; offset < MaxUdpPayload; offset += FragmentChunk)
+        assert(assembly.Push(1, 2, 3, 1, MaxUdpPayload, offset, data.data() + offset,
+                             std::min(FragmentChunk, MaxUdpPayload - offset), 2, receive));
+    // The second maximum message must survive relocation.
+    assert(assembly.Push(3, 2, 3, 9, 2048, 0, data.data(), FragmentChunk, 3, receive));
+    for (unsigned offset = FragmentChunk; offset < MaxUdpPayload; offset += FragmentChunk)
+        assert(assembly.Push(1, 2, 3, 2, MaxUdpPayload, offset, data.data() + offset,
+                             std::min(FragmentChunk, MaxUdpPayload - offset), 4, receive));
+    assert(assembly.Push(3, 2, 3, 9, 2048, 1100, data.data() + 1100, 948, 5, receive));
+    assert(delivered == 15);
+
+    // Do not steal another station's active reservation. An old duplicate
+    // does not advance the stall clock, but genuinely new bytes do.
+    assembly.Reset();
+    for (unsigned peer : {1u, 2u})
+        assert(assembly.Push(peer, 2, 3, 11, MaxUdpPayload, 0, data.data(), FragmentChunk, 0, discard));
+    assert(assembly.Push(2, 2, 3, 11, MaxUdpPayload, 1100, data.data() + 1100, FragmentChunk, 140, discard));
+    assert(!assembly.Push(3, 2, 3, 12, MaxUdpPayload, 0, data.data(), FragmentChunk, 160, discard));
+    assert(assembly.Push(3, 2, 3, 12, MaxUdpPayload, 0, data.data(), FragmentChunk, 291, discard));
+    assert(!assembly.Push(1, 2, 3, 11, MaxUdpPayload, 1100, data.data() + 1100, FragmentChunk, 292, discard));
+}
+
 int main() {
     using namespace ams::mitm::lanywhere;
     for (std::size_t n : {1101u, 1200u, 1400u, 1455u}) {
@@ -14,7 +101,11 @@ int main() {
     assert(ChooseSendMode(1456,false) == SendMode::TooLarge);
     assert(ChooseSendMode(65507,true) == SendMode::Fragment);
     assert(ChooseSendMode(65508,true) == SendMode::TooLarge);
+    static_assert(sizeof(FragmentAssembly) <= 197680, "Keep within the previous two-slot memory budget");
     static FragmentAssembly assembly;
+    testInterleaved(assembly);
+    testBytePressure(assembly);
+    assembly.Reset();
     std::vector<uint8_t> original(65507), actual;
     for (std::size_t i=0;i<original.size();++i) original[i]=static_cast<uint8_t>(i * 37);
     unsigned delivered=0;
@@ -34,8 +125,14 @@ int main() {
     // A conflicting overlap discards the whole incomplete assembly.
     assert(assembly.Push(1,2,3,10,8,0,original.data(),4,4,deliver));
     assert(!assembly.Push(1,2,3,10,8,2,original.data()+2,4,5,deliver));
+    assert(!assembly.Push(1,2,3,10,8,4,original.data()+4,4,6,deliver));
+    assert(!assembly.Push(1,2,3,10,8,0,original.data(),4,7,deliver));
     assert(assembly.Push(1,2,3,99,8,0,original.data(),6,5,deliver));
     assert(!assembly.Push(1,2,3,99,8,2,original.data()+2,2,5,deliver));
+    assert(assembly.Push(1,2,3,100,8,0,original.data(),4,6,deliver));
+    assert(!assembly.Push(1,2,3,100,8,7,original.data()+4,4,7,deliver));
+    assert(!assembly.Push(1,2,3,100,8,4,original.data()+4,4,8,deliver));
+    assert(assembly.Push(1,2,3,100,8,0,original.data(),4,2007,deliver)); // quarantine expired
     assembly.Reset();
     assert(assembly.Push(1,2,3,11,8,0,original.data(),4,10,deliver));
     assert(assembly.Push(1,2,3,12,8,0,original.data(),4,10,deliver));
@@ -66,15 +163,16 @@ int main() {
         assembly.Reset(); delivered = 0;
         for (unsigned id : {1u, 2u})
             assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,deliver));
-        assert(!assembly.Push(1,2,3,3,1472,0,original.data(),1100,149,deliver));
-        assert(!assembly.Push(1,2,3,3,1472,1100,original.data()+1100,372,149,deliver));
+        const bool independent = stalled != 1;
+        assert(assembly.Push(1,2,3,3,1472,0,original.data(),1100,149,discard) == independent);
+        assert(assembly.Push(1,2,3,3,1472,1100,original.data()+1100,372,149,discard) == independent);
         for (unsigned n : {1472u,4096u}) {
             for (unsigned off=0; off<n; off+=1100)
                 assert(assembly.Push(1,2,3,n,n,off,original.data()+off,std::min(1100u,n-off),151,deliver));
             assert(actual.size()==n && !std::memcmp(original.data(),actual.data(),n));
         }
         assert(delivered==2);
-        assert(!assembly.Push(stalled,2,3,1,1472,1100,original.data()+1100,372,152,deliver));
+        assert(assembly.Push(stalled,2,3,1,1472,1100,original.data()+1100,372,152,discard) == independent);
         assert(!assembly.Push(stalled,2,3,1,1472,0,original.data(),1100,153,deliver));
     }
 
@@ -85,7 +183,7 @@ int main() {
         for (unsigned id : {1u, 2u})
             assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,discard));
         assert(assembly.Push(1,2,3,3,2205,2200,original.data()+2200,5,150,deliver));
-        assert(!assembly.Push(stalled,2,3,4,1472,1100,original.data()+1100,372,151,discard));
+        assert(assembly.Push(stalled,2,3,4,1472,1100,original.data()+1100,372,151,discard) == (stalled != 1));
         assert(assembly.Push(1,2,3,3,2205,1100,original.data()+1100,1100,152,deliver));
         assert(assembly.Push(1,2,3,3,2205,0,original.data(),1100,153,deliver));
         assert(delivered==1 && actual.size()==2205 && !std::memcmp(original.data(),actual.data(),2205));
@@ -108,7 +206,8 @@ int main() {
     assert(assembly.Push(2,2,3,2,1472,0,original.data(),1100,0,discard));
     assert(assembly.Push(1,2,3,1,2205,2200,original.data()+2200,5,140,deliver));
     assert(assembly.Push(2,2,3,2,1472,0,original.data(),1100,140,discard));
-    assert(!assembly.Push(3,2,3,3,1,0,original.data(),1,160,discard));
+    assert(assembly.Push(3,2,3,3,1,0,original.data(),1,160,discard));
+    assert(assembly.Push(2,2,3,4,1472,0,original.data(),1100,160,discard));
     assert(assembly.Push(2,2,3,3,1,0,original.data(),1,160,discard));
     assert(assembly.Push(1,2,3,1,2205,0,original.data(),1100,170,deliver));
     assert(actual.size()==2205 && !std::memcmp(original.data(),actual.data(),2205));

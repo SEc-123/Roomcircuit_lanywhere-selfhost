@@ -329,9 +329,20 @@ static LobbyPage lanywhere_list_nodes(NodeRoomsRequest request, LobbyGroup *grou
     memset(rows,0,sizeof(*rows)*NODE_LOBBY_PAGE_SIZE);
     memset(versions, 0, sizeof(*versions) * NODE_LOBBY_PAGE_SIZE);
     VersionedNodeRoomWire versioned[NODE_LOBBY_PAGE_SIZE] = {0};
+    // Only the lobby picker requests both editions. Selecting a result keeps
+    // its original room identity, including the exact advertised LCID.
+    if (room_game_filter_id(request.game_id))
+        request.reserved = ROOM_GAME_FAMILY_IPC_FLAG;
     Result result=serviceDispatchInOut(&g_lanywhere_list,ROOM_GAME_VERSION_LIST_IPC,request,*page,
         .buffer_attrs={SfBufferAttr_HipcMapAlias|SfBufferAttr_Out},
         .buffers={{versioned,sizeof(versioned)}});
+    if (request.reserved && R_SUCCEEDED(result) && page->count == -1 && page->status == ListStatusProtocol) {
+        // An older module rejects the reserved word before making a request.
+        request.reserved = 0;
+        result=serviceDispatchInOut(&g_lanywhere_list,ROOM_GAME_VERSION_LIST_IPC,request,*page,
+            .buffer_attrs={SfBufferAttr_HipcMapAlias|SfBufferAttr_Out},
+            .buffers={{versioned,sizeof(versioned)}});
+    }
     const bool versioned_api = !unified_ipc_missing(result);
     bool annotated = true;
     if (versioned_api) {
@@ -339,6 +350,7 @@ static LobbyPage lanywhere_list_nodes(NodeRoomsRequest request, LobbyGroup *grou
             for (unsigned i = 0; i < NODE_LOBBY_PAGE_SIZE; ++i)
                 memcpy(&rows[i], &versioned[i].room, sizeof(rows[i]));
     } else {
+        request.reserved = 0;
         result=serviceDispatchInOut(&g_lanywhere_list,DIRECT_ROOM_LIST_IPC,request,*page,
             .buffer_attrs={SfBufferAttr_HipcMapAlias|SfBufferAttr_Out},
             .buffers={{rows,sizeof(*rows)*NODE_LOBBY_PAGE_SIZE}});
@@ -362,7 +374,9 @@ static LobbyPage lanywhere_list_nodes(NodeRoomsRequest request, LobbyGroup *grou
     for(int i=0;i<page->count;i++){
         if(rows[i].node_id>=NODE_SHARED_CAPACITY || !nodes_ui_valid(rows[i].node_id) || !(request.node_mask&(1u<<rows[i].node_id)) ||
            (rows[i].flags!=NodeRoomDirect && rows[i].flags!=NodeRoomGateway) ||
-           (request.game_id && rows[i].group.game_id!=request.game_id) ||
+           !room_game_filter_accepts(request.game_id,rows[i].group.game_id,request.reserved==ROOM_GAME_FAMILY_IPC_FLAG,
+               rows[i].node_id>=2 && rows[i].flags==NodeRoomDirect,rows[i].group.metadata_flags,
+               rows[i].group.application_id,rows[i].group.program_id) ||
            !rows[i].group.game_id || rows[i].group.code[6] || rows[i].group.code[7] ||
            !rows[i].group.max_players || rows[i].group.max_players>8 || rows[i].group.players>rows[i].group.max_players ||
            rows[i].group.room_access>RoomAccessHidden ||
@@ -2267,18 +2281,18 @@ typedef struct {
 
 static bool read_installed_game_version(u64 application_id, const LobbyGroup *room, LobbyGameVersion version)
 {
-    bool installed = false;
+    bool installed = false, other_installed = false;
     const u64 alternate = room ? room_game_update_alternate(application_id) : 0;
-    /* A shared LCID does not identify which installed edition the player will use. */
-    if (alternate && (R_FAILED(nsIsAnyApplicationEntityInstalled(alternate, &installed)) || installed))
+    if (alternate && R_FAILED(nsIsAnyApplicationEntityInstalled(alternate, &other_installed)))
         return false;
-    if (R_FAILED(nsIsAnyApplicationEntityInstalled(application_id, &installed)) || !installed)
-        return false;
+    if (R_FAILED(nsIsAnyApplicationEntityInstalled(application_id, &installed))) return false;
+    const u64 local_id = room_game_update_local_id(application_id, room ? room->game_id : 0, installed, other_installed);
+    if (!local_id) return false;
     NsApplicationControlData *control = malloc(sizeof(*control));
     if (!control) return false;
     u64 size = 0;
     const Result result = nsGetApplicationControlData(NsApplicationControlSource_StorageOnly,
-        application_id, control, sizeof(*control), &size);
+        local_id, control, sizeof(*control), &size);
     memset(version, 0, ROOM_GAME_VERSION_SIZE);
     if (R_SUCCEEDED(result) && size >= sizeof(control->nacp) && size <= sizeof(*control) &&
         (!room || lobby_application_matches(room, application_id, control->nacp.local_communication_id))) {

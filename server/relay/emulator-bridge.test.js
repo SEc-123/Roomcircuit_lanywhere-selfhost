@@ -139,12 +139,13 @@ async function ryuldn(port) {
     await once(socket, 'connect');
     const client = {
         send(type, body) { socket.write(Ryu.frame(type, body)); },
+        batch(...frames) { socket.write(Buffer.concat(frames)); },
         pending(type) { return frames.some(frame => frame.type === type); },
         wait(type) {
             return until(() => take(frames, f => f.type === type)?.body, `RyuLDN frame ${type} missing`);
         },
-        async scan() {
-            client.send(Ryu.TYPE.SCAN, Buffer.alloc(Ryu.SIZE.SCAN));
+        async scan(query = Buffer.alloc(Ryu.SIZE.SCAN)) {
+            client.send(Ryu.TYPE.SCAN, query);
             await client.wait(Ryu.TYPE.SCAN_END);
             return frames.splice(0).filter(f => f.type === Ryu.TYPE.SCAN_REPLY).map(f => f.body);
         },
@@ -248,7 +249,7 @@ async function lanClient(port, ip) {
     };
 }
 
-test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native to RyuLDN TCP stream', { timeout: 20000 }, async t => {
+async function startRelay(t) {
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'roomcircuit-emulator-'));
     const ryuPort = await freeTcpPort();
     const lanPort = await freeTcpPort();
@@ -277,6 +278,11 @@ test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native t
         const found = logs.match(/datos UDP en (\d+)/);
         if (found) return Number(found[1]);
     }, 'relay start failed');
+    return { clients, port, ryuPort, lanPort };
+}
+
+test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native to RyuLDN TCP stream', { timeout: 20000 }, async t => {
+    const { clients, port, ryuPort, lanPort } = await startRelay(t);
     const host = await native(port, 'host'); clients.push(host);
     const other = await native(port, 'other floor'); clients.push(other);
     const emu = await ryuldn(ryuPort); clients.push(emu);
@@ -444,4 +450,114 @@ test('Switch, RyuLDN and LAN Play share an isolated game with UDP and a native t
 
     host.send(T.LEAVE);
     assert.equal((await emu.wait(Ryu.TYPE.SYNC))[NODE_COUNT], 3);
+});
+
+test('RyuLDN SSID filters keep concurrent rooms distinct across updates and rehosting', { timeout: 20000 }, async t => {
+    const { clients, ryuPort } = await startRelay(t);
+    const a = await ryuldn(ryuPort), b = await ryuldn(ryuPort), guest = await ryuldn(ryuPort);
+    clients.push(a, b, guest);
+    async function createRoom(host) {
+        const create = Buffer.alloc(Ryu.SIZE.CREATE);
+        NAME.copy(create, 0x44);
+        create.writeBigUInt64LE(GAME, 0x74);
+        create[0x86] = 4;
+        create.writeUInt16LE(9, 0x88);
+        host.send(Ryu.TYPE.CREATE, create);
+        await host.wait(Ryu.TYPE.PROXY_CONFIG);
+        return host.wait(Ryu.TYPE.CONNECTED);
+    }
+    function filter(info) {
+        const query = Buffer.alloc(Ryu.SIZE.SCAN);
+        query[0x5c] = 16;
+        info.copy(query, 0x2a, Ryu.OFFSET.SSID, Ryu.OFFSET.SSID + 33);
+        return query;
+    }
+    const first = await createRoom(a), second = await createRoom(b);
+    assert.deepEqual(await guest.scan(filter(first)), [first]);
+    assert.deepEqual(await guest.scan(filter(second)), [second]);
+    a.send(Ryu.TYPE.ADVERTISE, Buffer.from('new trade details'));
+    const updated = await a.wait(Ryu.TYPE.SYNC);
+    assert.deepEqual(await guest.scan(filter(first)), [updated]);
+    a.send(Ryu.TYPE.DISCONNECT, Buffer.alloc(4));
+    const replacement = await createRoom(a);
+    // Each RyuLDN endpoint can issue four scans per second.
+    assert.deepEqual(await b.scan(filter(first)), []);
+    assert.deepEqual(await b.scan(filter(replacement)), [replacement]);
+});
+
+test('RyuLDN frees all rejected seats in one batch and keeps other guests connected', { timeout: 20000 }, async t => {
+    const { clients, port, ryuPort } = await startRelay(t);
+    const host = await ryuldn(ryuPort);
+    clients.push(host);
+    const create = Buffer.alloc(Ryu.SIZE.CREATE);
+    NAME.copy(create, 0x44);
+    create.writeBigUInt64LE(GAME, 0x74);
+    create[0x86] = 4;
+    create.writeUInt16LE(9, 0x88);
+    host.send(Ryu.TYPE.CREATE, create);
+    host.ip = (await host.wait(Ryu.TYPE.PROXY_CONFIG)).readUInt32LE();
+    const info = await host.wait(Ryu.TYPE.CONNECTED);
+    const game = info.subarray(0, 8);
+
+    async function join(count) {
+        const guest = await ryuldn(ryuPort);
+        clients.push(guest);
+        const [picked] = await guest.scan();
+        assert.deepEqual(picked?.subarray(0, 0x26), info.subarray(0, 0x26));
+        const connection = Buffer.alloc(Ryu.SIZE.CONNECT);
+        NAME.copy(connection, 0x44);
+        connection.writeUInt32LE(9, 0x74);
+        picked.copy(connection, 0x7c);
+        guest.send(Ryu.TYPE.CONNECT, connection);
+        guest.ip = (await guest.wait(Ryu.TYPE.PROXY_CONFIG)).readUInt32LE();
+        assert.equal((await guest.wait(Ryu.TYPE.CONNECTED))[NODE_COUNT], count);
+        assert.equal((await host.wait(Ryu.TYPE.SYNC))[NODE_COUNT], count);
+        return guest;
+    }
+
+    const survivor = await native(port, 'native guest');
+    clients.push(survivor);
+    survivor.send(T.FIND, game);
+    const code = (await survivor.wait(T.GROUPS)).subarray(1, 7);
+    survivor.send(T.JOIN, Buffer.concat([code, nickname('Switch'), game, Buffer.from([3])]));
+    await survivor.membership();
+    const node = Ryu.nodeInfo({ ip: survivor.ip, mac: Buffer.from('020001020304', 'hex'), name: NAME, version: 9 });
+    survivor.send(T.RELAY, Buffer.concat([Buffer.from([0, LDN.CONNECT]), node]));
+    assert.equal((await host.wait(Ryu.TYPE.SYNC))[NODE_COUNT], 2);
+    await survivor.wait(T.CONTROL, f => f[1] === LDN.SYNC && f[2 + NODE_COUNT] === 2);
+
+    function reject(slot) {
+        const body = Buffer.alloc(8);
+        body.writeUInt32LE(slot);
+        return Ryu.frame(Ryu.TYPE.REJECT, body);
+    }
+    for (const advertise of [false, true]) {
+        const a = await join(3), b = await join(4);
+        const payload = Buffer.from('still playing');
+        const commands = [reject(2), reject(3)];
+        if (advertise) commands.push(Ryu.frame(Ryu.TYPE.ADVERTISE, payload));
+        host.batch(...commands);
+        await host.wait(Ryu.TYPE.REJECT_REPLY);
+        await host.wait(Ryu.TYPE.REJECT_REPLY);
+        await a.wait(Ryu.TYPE.DISCONNECT);
+        await b.wait(Ryu.TYPE.DISCONNECT);
+        // TCP can split the batch. Order the scan after all commands, including
+        // the advertisement, and compare the final snapshot on all three paths.
+        host.send(Ryu.TYPE.PING, Buffer.from([1, 3]));
+        await host.wait(Ryu.TYPE.PING);
+        const [available] = await a.scan();
+        assert.ok(available, 'the room still appears full after both guests leave');
+        assert.equal(available[NODE_COUNT], 2);
+        assert.equal(Ryu.node(available, 1).readUInt32LE(), survivor.ip);
+        for (const index of [2, 3]) assert.deepEqual(Ryu.node(available, index), Buffer.alloc(NODE_SIZE));
+        if (advertise) assert.deepEqual(available.subarray(Ryu.OFFSET.ADVERTISE, Ryu.OFFSET.ADVERTISE + payload.length), payload);
+        await survivor.wait(T.CONTROL, f => f[1] === LDN.SYNC && f.subarray(2).equals(available));
+        let last = await host.wait(Ryu.TYPE.SYNC);
+        while (host.pending(Ryu.TYPE.SYNC)) last = await host.wait(Ryu.TYPE.SYNC);
+        assert.deepEqual(last, available);
+        host.sendData(BCAST, payload);
+        await survivor.waitData(payload);
+        assert.equal(a.pending(Ryu.TYPE.PROXY_DATA), false);
+        assert.equal(b.pending(Ryu.TYPE.PROXY_DATA), false);
+    }
 });

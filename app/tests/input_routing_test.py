@@ -27,7 +27,7 @@ def function(source, signature):
     start = source.index(signature)
     # Mask literals/comments without changing offsets, so translated strings and
     # comments containing braces cannot corrupt the extracted function body.
-    masked = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    masked = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|(?<![0-9])\'(?:\\.|[^\'\\\n])*\'',
                     lambda match: ' ' * len(match.group()), source, flags=re.S)
     opening = masked.index('{', start)
     depth = 0

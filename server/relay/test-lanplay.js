@@ -221,9 +221,13 @@ async function main() {
     });
     const logs = [];
     server.stdout.on('data', (d) => logs.push(String(d)));
-    await until(() => logs.join('').includes('lan play en UDP'), 5000, 'arranque');
     const ok = (m) => console.log('  ok', m);
     try {
+        // LAN Play may be listening before the native TCP and UDP sockets.
+        await until(() => {
+            const output = logs.join('');
+            return output.includes('lan play en UDP') && output.includes(`datos UDP en ${PORT}`);
+        }, 5000, 'arranque');
         // ---------- A: grupo de una consola, un emulador se une ----------
         const host = new Console('Zorro Audaz 12');
         await host.connect();

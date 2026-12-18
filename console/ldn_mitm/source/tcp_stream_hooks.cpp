@@ -62,7 +62,21 @@ Reply Forward::Flags(int fd){const int32_t input[3]={fd,3,0};return Call(20,inpu
 Reply Forward::Type(int fd){const int32_t input[3]={fd,0xffff,0x1008};int32_t value=0;const IpcBuffer b{&value,sizeof(value),true};auto r=Call(17,input,sizeof(input),&b,1,true);if(!Failed(r)){if(r.length<4){r.ret=-1;r.error=NativeInvalid;}else r.ret=value;}return r;}
 Reply Forward::Close(int fd){const int32_t input=fd;return Call(26,&input,sizeof(input));}
 Reply Forward::PollOne(int fd,int events,int timeout,int *revents){const struct {uint32_t n;int32_t timeout;} input{1,timeout};NativePollFd in{fd,static_cast<int16_t>(events),0},out{};const IpcBuffer b[2]={{&in,sizeof(in),false},{&out,sizeof(out),true}};auto r=Call(6,&input,sizeof(input),b,2);if(!Failed(r))*revents=out.revents;return r;}
-Reply Forward::Timeout(int fd,bool write,int64_t *milliseconds){const int32_t input[3]={fd,0xffff,write?0x1005:0x1006};struct {int64_t sec,usec;} value{};const IpcBuffer b{&value,sizeof(value),true};auto r=Call(17,input,sizeof(input),&b,1,true);if(!Failed(r)){if(r.length!=sizeof(value)||value.sec<0||value.usec<0||value.usec>=1000000||value.sec>86400){r.ret=-1;r.error=NativeInvalid;}else *milliseconds=value.sec*1000+value.usec/1000;}return r;}
+Reply Forward::Timeout(int fd, bool write, int64_t *milliseconds) {
+    const int32_t input[3] = {fd, 0xffff, write ? 0x1005 : 0x1006};
+    struct { int64_t sec, usec; } value{};
+    const IpcBuffer b{&value, sizeof(value), true};
+    auto r = Call(17, input, sizeof(input), &b, 1, true);
+    if (Failed(r)) return r;
+    if (r.length != sizeof(value) || value.sec < 0 || value.usec < 0 || value.usec >= 1000000 || value.sec > 86400) {
+        r.ret = -1;
+        r.error = NativeInvalid;
+    } else {
+        // Zero means no deadline. Keep even a sub-millisecond timeout finite.
+        *milliseconds = value.sec * 1000 + (value.usec + 999) / 1000;
+    }
+    return r;
+}
 
 Outcome ConnectGame(Proxy &proxy,Owner owner,Forward &forward,int fd,Endpoint destination,bool virtual_destination){
     if(!virtual_destination)return {};

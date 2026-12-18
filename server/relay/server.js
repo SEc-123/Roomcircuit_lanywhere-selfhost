@@ -107,7 +107,7 @@ const SELF_CAPABILITIES = (process.env.LANYWHERE_LANPLAY_REALM ? 65536 : 0) | 3 
     (process.env.LANYWHERE_LANPLAY_REALM ? 0 : upstreamGateway.ROOM_PASSCODE_CAPABILITY |
         upstreamGateway.ROOM_ACCESS_CAPABILITY | upstreamGateway.UNIFIED_LOBBY_CAPABILITY |
         pushProtocol.CAPABILITY | nodeDirectory.CAPABILITY | directRoomMetadata.CAPABILITY | customNodeRegistry.CAPABILITY |
-        customNodeRegistry.REGION_CAPABILITY | roomGameVersion.CAPABILITY |
+        customNodeRegistry.REGION_CAPABILITY | roomGameVersion.CAPABILITY | nodeDirectory.FAMILY_CAPABILITY |
         (regionalEndpoint ? regionalDirectory.CAPABILITY : 0) |
         (communityEndpoint ? regionalDirectory.COMMUNITY_LOBBY_CAPABILITY : 0));
 const IDLE_MS = 20000;
@@ -823,22 +823,34 @@ function relayControl(member, body) {
     if (body.length < 2) return;
     const { room } = member;
     const dest = body[0], type = body[1];
-    if (dest === member.index || (dest !== 0xff && !active(room.members[dest]))) return;
     const publicRoom = room.gameId !== 0n;
+    const target = room.members[dest];
+    // A host can reject a public station after its control socket has dropped.
+    // Only that explicit decision ends the guest's reconnect grace early.
+    const hostReject = publicRoom && member.index === 0 && type === LDN.DISCONNECT && !!target;
+    if (dest === member.index || (dest !== 0xff && !active(target) && !hostReject)) return;
     let payload = body.subarray(2);
     switch (type) {
         case LDN.SCAN:
             if (dest !== 0xff || payload.length !== 0) return;
             break;
         case LDN.SCAN_RESP:
-        case LDN.SYNC:
+        case LDN.SYNC: {
             if (payload.length !== NETWORK_INFO_SIZE) return;
             if (rejectUnresolvedLcid(member.socket, payload.readBigUInt64LE(0))) return;
-            if (dest === 0xff || (publicRoom && member.index !== 0) || !networkMembers(member, payload)) return;
-            if (publicRoom && type === LDN.SCAN_RESP && (!room.published ||
-                !payload.subarray(0, 0x26).equals(room.published.info.subarray(0, 0x26)))) return;
+            if (dest === 0xff || (publicRoom && member.index !== 0)) return;
+            const connected = networkMembers(member, payload);
+            if (!connected) return;
+            if (publicRoom) {
+                const publication = room.published;
+                if (!publication || !payload.subarray(0, 0x26).equals(publication.info.subarray(0, 0x26))) return;
+                // SYNC tells the game that it can start sending data. Check
+                // both the advertised snapshot and the actual relay admission.
+                if (type === LDN.SYNC && (!connected.has(target) || !publication.connected.has(target))) return;
+            }
             payload = sanitizeNetworkInfo(room, payload);
             break;
+        }
         case LDN.CONNECT:
             if (dest === 0xff || (publicRoom && (dest !== 0 || !room.published)) || payload.length !== NODE_SIZE ||
                 payload[11] !== 1 || payload.readUInt32LE(0) !== member.ip) return;
@@ -857,10 +869,7 @@ function relayControl(member, body) {
         if (dest === 0xff || m.index === dest) send(m.socket, T.RELAY_IN, out);
     // The public-room host is authoritative. A kicked guest cannot retain the
     // relay seat merely by ignoring DISCONNECT and continuing to send PING.
-    if (publicRoom && member.index === 0 && type === LDN.DISCONNECT) {
-        const guest = room.members[dest];
-        if (guest) evict(guest, 'el anfitrión rechazó la conexión');
-    }
+    if (hostReject && room.members[dest] === target) evict(target, 'el anfitrión rechazó la conexión');
 }
 
 const updates = updateDistribution.create({
@@ -1080,7 +1089,7 @@ function onFrame(socket, type, body) {
                     const requested = body.readBigUInt64LE(NETWORK_INFO_SIZE);
                     const event = appointments.activeAppointment(requested, Math.floor(Date.now() / 1000));
                     const app = roomMetadata.applicationId(room);
-                    if (event?.game === room.gameId && (!app || !event.app || app === event.app))
+                    if (pushProtocol.matchesAppointment(event, room.gameId, app))
                         appointmentId = requested;
                 }
                 room.published = { member, info, lcid: room.gameId, connected, gameAccess, appointmentId };
@@ -1213,7 +1222,10 @@ function onFrame(socket, type, body) {
     }
 }
 
+let transportReady = false;
 const tcp = net.createServer((socket) => {
+    // Do not accept a room before its UDP listener owns the same port.
+    if (!transportReady) { socket.destroy(); return; }
     const ip = plainIp(socket.remoteAddress);
     const open = (connections.get(ip) || 0) + 1;
     if (open > LIMITS.connectionsPerIp || totalConnections >= LIMITS.connectionsTotal) {
@@ -1482,7 +1494,7 @@ function appointmentWebRooms(id, now) {
         if (publication.gameAccess?.shared) continue;
         if (publication.appointmentId && publication.appointmentId !== id) continue;
         const app = roomMetadata.applicationId(room);
-        if (event.app && app && event.app !== app) continue;
+        if (!pushProtocol.matchesAppointment(event, room.gameId, app)) continue;
         result.push({ host: host.nick, players: describeGameAccess(room).players, max: publication.info[NODE_MAX],
             appointmentBound: publication.appointmentId === id, crossplay: Boolean(room.net13),
             titleConfirmed: Boolean(event.app && app === event.app) });
@@ -1606,13 +1618,29 @@ setInterval(() => { checkMonth(); saveTraffic(); }, 60000).unref();
 process.on('SIGUSR2', beginDrain);
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, beginShutdown);
 
-tcp.listen({ port: PORT, ...(CONTROL_BIND_ADDRESS ? { host: CONTROL_BIND_ADDRESS } : {}) }, () => {
-    const port = tcp.address().port;
-    log(`control TCP en ${port}; tráfico del mes ${(traffic.bytes / 1e9).toFixed(2)} GB de ${CAP_BYTES / 1e9} GB`);
-    udp.bind(port, UDP_BIND_ADDRESS, () => {
-        listenersReady.then(() => { ready = true; realmNativePort = port; realmReady(); }, () => {});
-        log(`datos UDP en ${port}`);
+function listenForGames(retries) {
+    tcp.listen({ port: PORT, ...(CONTROL_BIND_ADDRESS ? { host: CONTROL_BIND_ADDRESS } : {}) }, () => {
+        const port = tcp.address().port;
+        const bindFailed = (error) => {
+            // The OS may assign a TCP port that is in use by unrelated UDP.
+            // Only an ephemeral listener can safely choose a different port.
+            if (!PORT && error.code === 'EADDRINUSE' && retries > 0 && !draining) {
+                tcp.close(() => listenForGames(retries - 1));
+                return;
+            }
+            console.error('UDP bind failed on port %d (%s)', port, error.code || error.message);
+            process.exit(1);
+        };
+        udp.once('error', bindFailed);
+        udp.bind(port, UDP_BIND_ADDRESS, () => {
+            udp.off('error', bindFailed);
+            transportReady = true;
+            listenersReady.then(() => { ready = true; realmNativePort = port; realmReady(); }, () => {});
+            log(`control TCP en ${port}; tráfico del mes ${(traffic.bytes / 1e9).toFixed(2)} GB de ${CAP_BYTES / 1e9} GB`);
+            log(`datos UDP en ${port}`);
+        });
     });
-});
+}
+listenForGames(8);
 
 module.exports = { rooms, cleanNick, lanplay };

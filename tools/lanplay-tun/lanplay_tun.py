@@ -117,13 +117,18 @@ class RelayReceiver:
         if source[:2] != PREFIX or dest not in (self.client, BROADCAST, LIMITED_BROADCAST):
             return None
         data = frame[17:]
+        # ID and stride are invariant wire bytes. A short final fragment (e.g.
+        # 257 bytes) may decode in both orders before a full part arrives.
+        ident, part, total = frame[9:11], frame[11], frame[12]
+        stride = frame[15:17]
+        orders = set()
         for order in ("<", ">"):
-            ident, part, total, length, mtu = struct.unpack_from(order + "HBBHH", frame, 9)
+            length, mtu = struct.unpack_from(order + "HH", frame, 13)
             if length == len(data) and 0 < length <= mtu and part < total and part * mtu + length <= 65535 and (
                 part == total - 1 or length == mtu
             ) and mtu * (total - 1) + 1 <= 65535:
-                break
-        else:
+                orders.add(order)
+        if not orders:
             return None
         now = time.monotonic()
         for key in list(self.pending):
@@ -134,17 +139,29 @@ class RelayReceiver:
         if record is None:
             if len(self.pending) >= 32:
                 return None
-            record = self.pending[key] = (now + 5, mtu, [None] * total)
-        _, first_mtu, pieces = record
-        if mtu != first_mtu or total != len(pieces):
+            record = self.pending[key] = (now + 5, stride, orders, [None] * total)
+        _, first_stride, possible, pieces = record
+        possible.intersection_update(orders)
+        if stride != first_stride or total != len(pieces) or not possible:
             del self.pending[key]
+            return None
+        if pieces[part] is not None:
+            if pieces[part] != data:
+                del self.pending[key]
             return None
         pieces[part] = data
         if any(piece is None for piece in pieces):
             return None
         del self.pending[key]
         packet = b"".join(pieces)
-        if unpack(packet) != (source, dest):
+        endpoints = unpack(packet)
+        if not endpoints or endpoints[0] != source:
+            return None
+        # The relay sends a room broadcast to each admitted gateway using
+        # that client's outer address and the game's original UDP destination.
+        if endpoints[1] != dest and not (
+            dest == self.client and endpoints[1] in (BROADCAST, LIMITED_BROADCAST) and packet[9] == 17
+        ):
             return None
         return from_relay(IPV4 + packet, self.client)
 

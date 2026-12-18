@@ -43,8 +43,9 @@ function runReference(box, role, lanPort, echo = false) {
     return once(command,'close').then(([code])=>assert.equal(code,0,output));
 }
 
-async function session(family, role, driver = runReference, label = 'NX Pocket LDN') {
+async function session(family, role, driver = runReference, label = 'NX Pocket LDN', broadcastReply = false) {
     const state = mkdtempSync(path.join(tmpdir(), 'rc-nx-review-'));
+    const replyAddress = broadcastReply ? uint(0x0a0dffff, 4) : nx;
     const nativePort = await freeTcpPort(), ryuPort = await freeTcpPort();
     const lanPort = await reserveUdpPort(), edenPort = await reserveUdpPort();
     const relay = spawn(process.execPath, ['server/relay/server.js','--port',String(nativePort)], {
@@ -84,7 +85,7 @@ async function session(family, role, driver = runReference, label = 'NX Pocket L
                 assert.equal(pkt.readUInt32LE(5),nx.readUInt32BE());
                 assert.equal(pkt.readUInt16LE(11),5511);
                 assert.equal(pkt.subarray(13).toString(),'nx-game');
-                p.datagram(nx,Buffer.from('peer-ok'));
+                p.datagram(replyAddress,Buffer.from('peer-ok'));
             };
         } else if(family==='Ryu') {
             const p=await ryuPeer(ryuPort,'RyuTest',peers);
@@ -94,7 +95,7 @@ async function session(family, role, driver = runReference, label = 'NX Pocket L
                 else {p.join(await find(async()=>(await p.rooms())[0]));await p.membership();}
                 const pkt=await p.wait(ryu.TYPE.PROXY_DATA);
                 assert.equal(pkt.subarray(ryu.SIZE.PROXY_DATA).toString(),'nx-game');
-                const hdr=ryu.encodeProxyInfo({src:p.ip.readUInt32BE(),dst:nx.readUInt32BE(),sport:5511,dport:7788,protocol:17},ryu.SIZE.PROXY_DATA);
+                const hdr=ryu.encodeProxyInfo({src:p.ip.readUInt32BE(),dst:replyAddress.readUInt32BE(),sport:5511,dport:7788,protocol:17},ryu.SIZE.PROXY_DATA);
                 hdr.writeUInt32LE(7,ryu.SIZE.PROXY_INFO);
                 p.send(ryu.TYPE.PROXY_DATA,Buffer.concat([hdr,Buffer.from('peer-ok')]));
             };
@@ -104,7 +105,7 @@ async function session(family, role, driver = runReference, label = 'NX Pocket L
         } else {
             const enetPeer=family==='Yuzu'?yuzuPeer:edenPeer;
             const p=await enetPeer(edenPort,'EmulatorTest',peers);
-            const info=networkInfo(nodeInfo(p.ip,'EdenTest'),1);
+            let info=networkInfo(nodeInfo(p.ip,'EdenTest'),1);
             let polling;
             if(guest) {
                 await recvLdn(p,0);ldn(p,1,POLL_SOURCE,info);
@@ -114,8 +115,9 @@ async function session(family, role, driver = runReference, label = 'NX Pocket L
                 try {
                     if(guest) {
                         const conn=await recvLdn(p,2,nx);
-                        const sync=withStations(info,conn.subarray(15));
-                        ldn(p,3,nx,sync);
+                        // Keep periodic scan replies in sync with the admitted guest.
+                        info=withStations(info,conn.subarray(15));
+                        ldn(p,3,nx,info);
                     } else {
                         await find(async()=>{
                             ldn(p,0,anyIp,Buffer.alloc(0),1); await delay(170);
@@ -125,13 +127,14 @@ async function session(family, role, driver = runReference, label = 'NX Pocket L
                     }
                     const pkt=await waitFor(()=>take(p.messages,b=>b[0]===5),'NX UDP at Eden');
                     assert.equal(zstdDecompressSync(pkt.subarray(21)).toString(),'nx-game');
-                    game(p,nx,Buffer.from('peer-ok'));
+                    game(p,broadcastReply ? anyIp : nx,Buffer.from('peer-ok'),broadcastReply);
                 } finally {clearInterval(polling);}
             };
         }
         try { await Promise.all([exchange(),driver(box,role,lanPort)]); }
         catch(e) { console.error(logs.slice(-1500));throw e; }
-        console.log('PASS '+label+' '+role+' ↔ '+family+' (kernel TCP join and game UDP both ways)');
+        console.log('PASS '+label+' '+role+' ↔ '+family+' (kernel TCP join and game UDP both ways'+
+            (broadcastReply ? ', directed broadcast reply' : '')+')');
     } finally {
         for(const peer of peers) await peer.close();
         spawnSync('docker',['rm','-f',box,box+'-echo'],{stdio:'ignore'});
@@ -142,4 +145,6 @@ module.exports = { session };
 if (require.main === module) (async()=>{
     for(const family of ['Switch','Ryu','Eden','Yuzu','NX'])
         for(const role of ['guest','host']) await session(family,role);
+    for(const family of ['Switch','Ryu','Eden','Yuzu'])
+        for(const role of ['guest','host']) await session(family,role,undefined,undefined,true);
 })().catch(e=>{console.error(e);process.exitCode=1;});

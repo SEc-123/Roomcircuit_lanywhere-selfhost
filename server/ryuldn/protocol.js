@@ -92,12 +92,14 @@ function nodeInfo({ ip, mac, name, version }) {
 function hostInfo(body, ownNode) {
     const info = Buffer.alloc(SIZE.NETWORK);
     body.copy(info, 0, 0x74, 0x84);
-    randomBytes(16).copy(info, OFFSET.SESSION);
+    const session = randomBytes(16);
+    session.copy(info, OFFSET.SESSION);
     ownNode.copy(info, OFFSET.NODES);
     ownNode.copy(info, OFFSET.BSSID, OFFSET.NODE_MAC, OFFSET.NODE_MAC + 6);
-    const ssid = Buffer.from('12345678123456781234567812345678');
+    // SSID-only game filters must select this session, including after a rehost.
+    const ssid = session.toString('hex');
     info[OFFSET.SSID] = ssid.length;
-    ssid.copy(info, OFFSET.SSID + 1);
+    info.write(ssid, OFFSET.SSID + 1, 'ascii');
     body.copy(info, OFFSET.CHANNEL, 0x84, 0x86);
     info[OFFSET.LINK_LEVEL] = 3;
     info[OFFSET.NETWORK_TYPE] = 2;

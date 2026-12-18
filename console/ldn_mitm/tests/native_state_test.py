@@ -17,6 +17,7 @@ code=r'''
 #include <mutex>
 #include <memory>
 #include "ldn_types.hpp"
+#include "station_filter.hpp"
 #include "control_selector.hpp"
 #include "public_scan_pages.hpp"
 using Result=int;
@@ -46,6 +47,7 @@ struct LanStation {
 struct Less {bool operator()(const MacAddress&a,const MacAddress&b)const{return std::memcmp(a.raw,b.raw,6)<0;}};
 struct Udp {std::map<MacAddress,NetworkInfo,Less>scanResults;};
 class LANDiscovery {public:
+ StationFilter acceptFilter{};
  static constexpr size_t MaxScanResults=8;
  std::recursive_mutex pollMutex,scanResultsMutex,tcpBindingLock;
  bool initialized=true,onlineGame=true,autoRoom=true,roomScanActive=false;
@@ -57,7 +59,7 @@ class LANDiscovery {public:
  Result getNetworkInfo(NetworkInfo*);Result getNetworkInfo(NetworkInfo*,NodeLatestUpdate*,int);
  void resetStations(){for(auto&s:stations)s.reset();}
  void leaveAutoRoom(){onlineGame=false;autoRoom=false;leaves++;}
- void onNetworkInfoChanged(){notifications++;}void setState(CommState s){state=s;notifications++;}
+ void onNetworkInfoChanged(bool=false){notifications++;}void setState(CommState s){state=s;notifications++;}
  void refreshTcpBinding(){bindings++;}
  int stationCount(){return 0;}void updateNodes(){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}
 };

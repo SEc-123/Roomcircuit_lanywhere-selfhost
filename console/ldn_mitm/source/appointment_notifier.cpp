@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "appointment_notifier.hpp"
 #include "storage_migration.hpp"
+#include "../../../common/game_family.h"
 #include "../../../common/roomcircuit_paths.h"
 #include <algorithm>
 #include <cstdio>
@@ -335,8 +336,9 @@ namespace ams::mitm::lanywhere {
         }
 
         bool CanNotify(const GroupSummaryV2 &room, const AppointmentWatchRequest &event, const Status &current) {
-            const bool different_title = event.app_id && room.application_id && (room.metadata_flags & 1) &&
-                event.app_id != room.application_id;
+            // A local cache guess on a shared LCID cannot identify the host.
+            const bool different_title = event.app_id && room.application_id && room.metadata_flags == 1 &&
+                event.app_id != room.application_id && !room_game_family_pair(event.game_id, event.app_id, room.application_id);
             return room.game_id == event.game_id && !different_title && room.room_access != RoomAccessHidden && room.players &&
                 room.players < room.max_players && std::memcmp(room.code, current.code, CodeLength) != 0;
         }

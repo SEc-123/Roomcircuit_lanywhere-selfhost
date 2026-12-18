@@ -327,6 +327,13 @@ are in `common/node_lobby.h`.
   status:u8, reserved:u32`, followed by up to six 408-byte rows. Status 1 is an
   expired/mismatched snapshot. `next=0xffffffff` ends pagination. Snapshots are
   bounded to 16 cached views and 30 seconds, scoped to the exact game/node filter.
+- `0x3a → 0xba` (capability `1 << 20`) uses the same request and header.
+  Each row adds a 16-byte display version. With capability `1 << 22`,
+  the app can set bit 31 of the wire mask to search paired editions by
+  application ID. Bits 0–23 select nodes. Direct rooms without an LCID
+  can match a current, session-bound title declaration. The flag is part
+  of the snapshot key. Joining still requires the original room ID and
+  locator. Clients without this flag retain exact LCID filtering.
 
 A row is `summary[336], node_id:u32, flags:u32, locator[64]`. Flag 1 selects the
 actual public node; flag 2 retains the existing hub gateway path. A locator is

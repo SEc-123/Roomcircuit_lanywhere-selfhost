@@ -30,7 +30,8 @@ typedef struct {
     uint64_t game_id;
     CatalogMatch title;
 } CatalogGameChoice;
-/* Known LCIDs followed by catalog title IDs; each choice filters the exact raw ID.
+/* Known LCIDs followed by catalog title IDs. Documented paired editions use
+ * one choice keyed by the shared broadcast ID. All others stay exact.
  * Offset/next are opaque cursors. Search normalizes accents, punctuation and
  * spacing, then matches prefixes or keywords across both title languages. */
 size_t game_catalog_choices(const GameCatalog *catalog, const char *query, size_t offset,

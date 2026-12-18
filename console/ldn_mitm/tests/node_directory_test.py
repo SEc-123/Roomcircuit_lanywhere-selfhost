@@ -33,7 +33,7 @@ constexpr u32 LanPlayNet=0x0a0d0000;constexpr u8 T_Error=0x85;constexpr size_t M
 namespace util {void Strlcpy(char *out,const char *in,size_t n){if(n)snprintf(out,n,"%s",in);}}
 '''+struct('DiscoveryRoute')+'\n'+struct('GroupSummaryV2')+'\n'+''.join(extract.function(source,s)+'\n' for s in ('u32 le32(', 'u64 le64(', 'void put32(', 'void put64('))+r'''
 static bool configured=true,current=true,capable=true,annotated=false,wants_annotations=false,bad_hash=false,dynamic=false;
-static bool versions=false,wants_versions=false;
+static bool versions=false,wants_versions=false,family_capable=false;
 struct VerifiedNodeRoom {NodeRoomSelection selection;NodeDynamicEntry entry;u64 expires_at;};
 static std::mutex g_verified_rooms_lock;static VerifiedNodeRoom g_verified_rooms[48]{};
 static u32 g_verified_snapshot=0;static size_t g_verified_next=0;static constexpr u64 SelectionLifetimeMs=180000;
@@ -51,7 +51,7 @@ static bool AppointmentBackendCurrent(const DiscoveryRoute&){return current;}
 static int ConnectServer(sockaddr_in,const char**,int,const char*,u32*){return dup(STDOUT_FILENO);}
 static bool QueryCapabilities(int,u32 *caps,int,u32*){
  *caps=(capable?NODE_LOBBY_CAPABILITY:0)|(annotated?DIRECT_ROOM_CAPABILITY:0)|(dynamic?NODE_DYNAMIC_CAPABILITY:0)|
-  (versions?ROOM_GAME_VERSION_CAPABILITY:0);return true;
+  (versions?ROOM_GAME_VERSION_CAPABILITY:0)|(family_capable?ROOM_GAME_FAMILY_CAPABILITY:0);return true;
 }
 static bool SendFrameTo(int,u8 command,const void *data,size_t size,const void*,size_t){
  last_command=command;
@@ -122,6 +122,45 @@ int main(){NodeRoomsRequest req{};req.node_mask=0x1fff;UnifiedPage page{};NodeRo
  assert(last_command==ROOM_GAME_VERSION_LIST_REQUEST&&!strcmp(extended[0].game_version,"3.0.5"));
  wire.back()='x';FindVersionedNodeRooms(req,&page,extended,6);
  assert(page.status==ListStatusOk&&page.count==1&&!extended[0].game_version[0]);
+ // The wire flag is negotiated separately from the IPC request. A local
+ // configuration error in the input node mask cannot request grouped rows.
+ const u64 scarlet=0x0100A3D008C5C000, violet=0x01008F6008C5E000;
+ req.game_id=scarlet;req.reserved=ROOM_GAME_FAMILY_IPC_FLAG;
+ auto partner=custom;
+ put64(partner.group+8,violet);put64(partner.locator.network_id,violet);
+ response(partner);wire[10]=14;wire.resize(wire.size()+16);
+ FindVersionedNodeRooms(req,&page,extended,6);
+ assert(page.status==ListStatusProtocol && received.node_mask==req.node_mask);
+ family_capable=true;
+ FindVersionedNodeRooms(req,&page,extended,6);
+ assert(page.status==ListStatusOk && page.count==1 && received.node_mask==(req.node_mask|ROOM_GAME_FAMILY_WIRE_FLAG));
+ assert(received.game_id==scarlet && le64(extended[0].room.group+8)==violet);
+ assert(g_verified_rooms[0].selection.game_id==violet && le64(g_verified_rooms[0].selection.locator.network_id)==violet);
+ req.reserved=0;FindVersionedNodeRooms(req,&page,extended,6);
+ assert(page.status==ListStatusProtocol && received.node_mask==req.node_mask);
+ int before=queries;
+ req.reserved=ROOM_GAME_FAMILY_IPC_FLAG;req.node_mask|=NODE_LOCAL_CONFIG_INVALID;
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol&&queries==before);
+ req.node_mask=0x3fff;req.game_id=3;
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol&&queries==before);
+ req.game_id=scarlet;req.reserved=2;
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol&&queries==before);
+ req.reserved=ROOM_GAME_FAMILY_IPC_FLAG;
+ put64(partner.group+8,0x0100ABF008968000);put64(partner.locator.network_id,0x0100ABF008968000);
+ response(partner);wire[10]=14;wire.resize(wire.size()+16);
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol);
+ put64(partner.group+8,UINT64_MAX);put64(partner.locator.network_id,UINT64_MAX);
+ put64(partner.group+16,violet);put64(partner.group+24,violet);partner.group[34]=1;
+ response(partner);wire[10]=14;wire.resize(wire.size()+16);
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusOk && page.count==1);
+ assert(le64(extended[0].room.group+8)==UINT64_MAX && g_verified_rooms[0].selection.game_id==UINT64_MAX);
+ put64(partner.group+24,scarlet);
+ response(partner);wire[10]=14;wire.resize(wire.size()+16);
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol);
+ put64(partner.group+24,violet);partner.group[34]=0;
+ response(partner);wire[10]=14;wire.resize(wire.size()+16);
+ FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol);
+ family_capable=false;req.game_id=0;req.reserved=0;cases++;
  response(custom);wire[10]=14;
  FindVersionedNodeRooms(req,&page,extended,6);assert(page.status==ListStatusProtocol);
  versions=false;wants_versions=false;

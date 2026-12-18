@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include "node_lobby.h"
+#include "game_family.h"
 
 #define ROOM_GAME_VERSION_CAPABILITY 1048576u
 #define ROOM_GAME_VERSION_LIST_REQUEST 0x3au
@@ -11,6 +12,14 @@
 #define ROOM_GAME_VERSION_HOST_IPC 54u
 #define ROOM_GAME_VERSION_PUBLISH_IPC 55u
 #define ROOM_GAME_VERSION_SIZE 16u
+
+/* An opt-in edition filter for the versioned list only. IPC uses the
+ * reserved word. The wire request uses a flag outside the low 24 node
+ * bits only after negotiation. An invalid local configuration is never
+ * a wire option and fails the normal IPC mask check. */
+#define ROOM_GAME_FAMILY_CAPABILITY (1u << 22)
+#define ROOM_GAME_FAMILY_IPC_FLAG 1u
+#define ROOM_GAME_FAMILY_WIRE_FLAG (1u << 31)
 
 typedef struct {
     NodeRoomWire room;

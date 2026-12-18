@@ -80,6 +80,18 @@ function create({ bridge, host = '127.0.0.1', port = 30456, maxConnections = 256
             send(TYPE.PROXY_CONFIG, config);
             send(TYPE.CONNECTED, info);
         }
+        function hostSnapshot() {
+            const next = Buffer.from(info);
+            // Several departures can precede the first queued callback. Publishing
+            // even one departed seat would invalidate the entire host update.
+            for (let i = 1; i < MAX_NODES; i++) {
+                const row = node(next, i);
+                if (!row[OFFSET.NODE_ONLINE] || peer.hasStation(row.readUInt32LE(0))) continue;
+                row.fill(0);
+                next[OFFSET.NODE_COUNT]--;
+            }
+            return next;
+        }
         function control(event) {
             if (state === 'idle') return;
             const joining = state === 'joining';
@@ -101,15 +113,16 @@ function create({ bridge, host = '127.0.0.1', port = 30456, maxConnections = 256
                 }
                 return;
             }
-            if (state !== 'host') return;
-            const next = Buffer.from(info);
+            if (state !== 'host' || (event.type !== 'connect' && event.type !== 'disconnect')) return;
+            const next = hostSnapshot();
             if (event.type === 'connect') {
+                if (!peer.hasStation(event.ip)) return;
                 const version = event.node.readUInt16LE(OFFSET.NODE_VERSION);
                 if (info[OFFSET.ACCEPT_POLICY] !== 0 ||
                     version !== node(info, 0).readUInt16LE(OFFSET.NODE_VERSION)) return void peer.kick(event.ip);
                 let slot = 1;
                 for (; slot < info[OFFSET.MAX_NODES]; slot++) {
-                    const existing = node(info, slot);
+                    const existing = node(next, slot);
                     if (!existing[OFFSET.NODE_ONLINE] || existing.readUInt32LE(0) === event.ip) break;
                 }
                 if (slot >= info[OFFSET.MAX_NODES]) return void peer.kick(event.ip);
@@ -119,18 +132,7 @@ function create({ bridge, host = '127.0.0.1', port = 30456, maxConnections = 256
                 row.writeUInt32LE(event.ip);
                 row[OFFSET.NODE_INDEX] = slot;
                 row[OFFSET.NODE_ONLINE] = 1;
-            } else if (event.type === 'disconnect') {
-                let removed = false;
-                for (let i = 1; i < MAX_NODES; i++) {
-                    const row = node(next, i);
-                    if (!row[OFFSET.NODE_ONLINE] || row.readUInt32LE(0) !== event.ip) continue;
-                    row.fill(0);
-                    next[OFFSET.NODE_COUNT]--;
-                    removed = true;
-                    break;
-                }
-                if (!removed) return;
-            } else return;
+            } else if (next[OFFSET.NODE_COUNT] === info[OFFSET.NODE_COUNT]) return;
             if (peer.sync(next)) {
                 info = next;
                 send(TYPE.SYNC, info);
@@ -215,7 +217,7 @@ function create({ bridge, host = '127.0.0.1', port = 30456, maxConnections = 256
         }
         function setHostInfo(type, body) {
             if (state !== 'host') return;
-            const next = Buffer.from(info);
+            const next = hostSnapshot();
             if (type === TYPE.ADVERTISE) setAdvertise(next, body);
             else if (body[0] <= 3) next[OFFSET.ACCEPT_POLICY] = body[0];
             else return;

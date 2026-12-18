@@ -299,6 +299,42 @@ async function announceApp(host, app) {
     await host.barrier();
 }
 
+test('appointment push honors exact bindings and only documented LCID/edition pairs', () => {
+    const push = require('./appointment-push');
+    function delivered(game, host, wanted, bound = 0n) {
+        const room = { gameId: game, published: { info: Buffer.alloc(0x480), appointmentId: bound } };
+        const ids = [];
+        const dispatcher = push.create({
+            rooms: () => [room], isEligible: () => true, applicationId: () => host,
+            activeAppointment: id => wanted[Number(id) - 1], summarize: () => Buffer.alloc(336),
+            send: (socket, type, body) => { ids.push(body.readBigUInt64LE(8)); return true; },
+        });
+        const client = { writableLength: 0, end() {} };
+        try {
+            dispatcher.subscribe(client, '127.0.0.1', new Set(wanted.map((_, i) => BigInt(i + 1))));
+            assert.equal(ids.shift(), 0n);
+            return ids;
+        } finally { dispatcher.shutdown(); }
+    }
+    for (const [shared, alternate] of [
+        [0x0100ABF008968000n, 0x01008DB008C2C000n], [0x0100000011D90000n, 0x010018E011D92000n],
+        [0x010003F003A34000n, 0x0100187003A36000n], [0x0100A3D008C5C000n, 0x01008F6008C5E000n],
+    ]) {
+        for (const app of [shared, alternate]) {
+            const host = app === shared ? alternate : shared;
+            const pair = { game: shared, app }, exact = { game: shared, app: host };
+            assert.deepEqual(delivered(shared, host, [pair]), [1n]);
+            assert.deepEqual(delivered(shared, host, [pair, exact]), [2n]);
+            assert.deepEqual(delivered(shared, host, [pair, exact], 1n), [1n]);
+            assert.deepEqual(delivered(shared, host, [pair, exact], 3n), []);
+            assert.deepEqual(delivered(shared, host, [{ game: alternate, app }]), []);
+            assert.deepEqual(delivered(shared, host, [{ game: shared, app: GAME }]), []);
+            assert.deepEqual(delivered(alternate, host, [{ game: alternate, app }]),
+                alternate === 0x01008F6008C5E000n ? [1n] : []);
+        }
+    }
+});
+
 test('appointment push binds a real host to one event and reports each open-room generation once', {timeout: 16000}, async t => {
     const state = await fs.mkdtemp(path.join(os.tmpdir(), 'lanywhere-appointment-push-'));
     const server = await boot(state), clients = [];

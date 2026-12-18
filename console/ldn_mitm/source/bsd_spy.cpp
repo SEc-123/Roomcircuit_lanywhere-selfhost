@@ -1299,12 +1299,22 @@ namespace ams::mitm::bsd {
         const bool valid = eligible && mmsg::Validate(in, input.vlen, largest, [&](const mmsg::Message &msg) {
             ancillary |= msg.control_size != 0;
         });
-        // An ordinary receive started on an unbound wildcard fd can cross a
-        // concurrent bind. Let RecvFrom watch both routes throughout that wait.
-        // Keep native handling for special flags and physical control messages.
-        const bool wait_before_bind = eligible && !socket.bound_port && valid && !ancillary &&
+        // An ordinary wildcard wait may cross either bind or LDN room entry.
+        // A forwarded blocking recvmmsg cannot wake on a later relay packet.
+        const bool ordinary = valid && !ancillary &&
             !(input.flags & ~(NativePeek | NativeDontWait | mmsg::WaitForOne));
-        if (!socket.roomReadsOnly() && (!socket.watchesRoomPort() || !lanywhere::InRoom()) && !wait_before_bind) {
+        bool room_seen = lanywhere::InRoom();
+        bool watch = socket.roomReadsOnly() || (room_seen && socket.watchesRoomPort()) ||
+                     (ordinary && !socket.bound_port);
+        if (!watch && ordinary && !(input.flags & NativeDontWait)) {
+            // Bound wildcard outside a room. Preserve native nonblocking batches.
+            tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
+            const auto flags = forward.Flags(input.fd);
+            R_TRY(flags.ipc);
+            if (flags.ret < 0) { ret.SetValue(-1); error.SetValue(flags.error); R_SUCCEED(); }
+            watch = !(flags.ret & NativeNonblock);
+        }
+        if (!watch) {
             Out out{};
             R_TRY(serviceDispatchInOut(m_forward_service.get(), 29, input, out,
                 .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
@@ -1319,7 +1329,7 @@ namespace ams::mitm::bsd {
             ret.SetValue(!done && err ? -1 : done);
             error.SetValue(done ? 0 : err);
         };
-        if (!wait_before_bind && !lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
+        if (socket.roomReadsOnly() && !room_seen) { finish(ErrnoHost); R_SUCCEED(); }
         if (input.seconds < 0 || input.seconds > 86400 || input.nanoseconds < 0 || input.nanoseconds >= 1000000000 || !valid) {
             finish(22); R_SUCCEED();
         }
@@ -1329,9 +1339,12 @@ namespace ams::mitm::bsd {
         auto *out = in.data;
         const auto start = os::GetSystemTick();
         const s64 deadline = input.seconds * 1000 + (input.nanoseconds + 999999) / 1000000;
+        // Keep observing transitions even without a batch deadline. Once
+        // joined, a room loss must return to the game rather than wait again.
+        const bool sliced = deadline || !socket.roomReadsOnly();
         bool immediate = (input.flags & NativeDontWait) != 0;
         s64 socket_timeout = 0;
-        if (deadline && !immediate) {
+        if (sliced && !immediate) {
             tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
             const auto flags = forward.Flags(input.fd);
             R_TRY(flags.ipc);
@@ -1354,18 +1367,20 @@ namespace ams::mitm::bsd {
             for (;;) {
                 const auto current = UdpSocket(owner, input.fd);
                 if (current.descriptor_serial != socket.descriptor_serial) { finish(9); R_SUCCEED(); }
-                if ((!wait_before_bind || current.roomReadsOnly()) && !lanywhere::InRoom()) { finish(ErrnoHost); R_SUCCEED(); }
-                // Only an explicit batch timeout needs extra deadline accounting.
-                // The ordinary receive path already handles SO_RCVTIMEO and O_NONBLOCK.
-                const s32 flags = (input.flags & ~mmsg::WaitForOne) | ((deadline || immediate) ? NativeDontWait : 0);
+                const bool joined = lanywhere::InRoom();
+                if (!joined && (room_seen || current.roomReadsOnly())) { finish(ErrnoHost); R_SUCCEED(); }
+                room_seen |= joined;
+                const s32 flags = (input.flags & ~mmsg::WaitForOne) | ((sliced || immediate) ? NativeDontWait : 0);
                 const Result rc = RecvFrom({&bytes}, {&err}, {&length}, input.fd, flags,
                     {payload.get(), size}, {address.bytes, sizeof(address)});
                 if (R_FAILED(rc)) { if (!done) return rc; finish(5); R_SUCCEED(); }
-                if (bytes >= 0 || err != NativeAgain || immediate || !deadline) break;
+                if (bytes >= 0 || err != NativeAgain || immediate || !sliced) break;
                 const auto now = os::GetSystemTick();
-                if ((now - start).ToTimeSpan().GetMilliSeconds() >= deadline) { finish(0); R_SUCCEED(); }
-                if (socket_timeout && (now - record_start).ToTimeSpan().GetMilliSeconds() >= socket_timeout) break;
-                os::SleepThread(TimeSpan::FromMilliSeconds(1));
+                if (deadline && (now - start).ToTimeSpan().GetMilliSeconds() >= deadline) { finish(0); R_SUCCEED(); }
+                const s64 elapsed = (now - record_start).ToTimeSpan().GetMilliSeconds();
+                if (socket_timeout && elapsed >= socket_timeout) break;
+                const s64 slice = deadline ? 1 : PollSliceMs;
+                os::SleepThread(TimeSpan::FromMilliSeconds(socket_timeout ? std::min(slice, socket_timeout - elapsed) : slice));
             }
             if (bytes < 0) { finish(err); R_SUCCEED(); }
             if (static_cast<size_t>(bytes) > size || length > sizeof(address) ||

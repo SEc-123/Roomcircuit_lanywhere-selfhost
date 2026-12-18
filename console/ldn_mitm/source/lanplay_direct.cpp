@@ -121,6 +121,7 @@ struct Control {
 };
 struct FragmentPacket {
     uint16_t size = 0;
+    uint8_t targets = 0; // Nonzero for a shared, room-scoped broadcast envelope.
     uint8_t data[1201]{};
 };
 
@@ -137,7 +138,8 @@ struct ScanEntry {
 struct Assembly {
     uint32_t source = 0, destination = 0;
     uint16_t id = 0, pmtu = 0;
-    uint8_t count = 0;
+    uint8_t count = 0, orders = 0;
+    uint16_t tail = 0;
     uint32_t mask = 0;
     size_t bytes = 0;
     uint64_t at = 0;
@@ -181,7 +183,7 @@ struct Impl {
     uint32_t node = 0, self = 0, sent = 0, received = 0, next_id = 1;
     uint64_t epoch = 0, game = 0, last_ping = 0, last_pong = 0, last_beacon = 0;
     uint16_t relay_fragment_id = 0, wire_id = 0, sequence = 0;
-    uint32_t wire_route = 0;
+    uint8_t wire_targets = 0;
     uint8_t own_member = 0, host_flavor = NodeFlavorNone;
     uint8_t pending_join[NodeBytes + 6]{};
     uint64_t join_retry_at = 0;
@@ -283,7 +285,7 @@ struct Impl {
             data[11] = data[12] = 0;
             PutBe16(data + 11, Fold(Sum(data + 1, (data[1] & 15) * 4)));
         }
-        return self->SendIp(data + 1, packet->tot_len, self->wire_route) ? ERR_OK : ERR_IF;
+        return self->SendIp(data + 1, packet->tot_len, self->wire_targets) ? ERR_OK : ERR_IF;
     }
     bool SendRaw(const void *data, size_t size) {
         if (socket < 0)
@@ -295,15 +297,16 @@ struct Impl {
         const ssize_t count = ::sendto(socket, data, size, 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
         return count == static_cast<ssize_t>(size);
     }
-    bool SendIp(const uint8_t *packet, size_t size, uint32_t route = 0) {
+    bool SendIp(const uint8_t *packet, size_t size, uint8_t targets = 0) {
         if (size < 20 || size > 65535)
             return false;
-        if (size <= 1200 && !route) {
+        if (size <= 1200 && !targets) {
             if (packet[9] == IP_PROTO_UDP && (Be16(packet + 6) & 0x3fff)) {
                 if (fragment_count == outgoing_fragments.size())
                     return false;
                 auto &fragment =
                     outgoing_fragments[(fragment_head + fragment_count++) % outgoing_fragments.size()];
+                fragment.targets = 0;
                 fragment.size = size + 1;
                 fragment.data[0] = 1;
                 std::memcpy(fragment.data + 1, packet, size);
@@ -314,18 +317,20 @@ struct Impl {
             std::memcpy(data + 1, packet, size);
             return SendRaw(data, size + 1);
         }
-        constexpr size_t part_bytes = 1024;
+        // Older receivers infer byte order from the part length alone.
+        // For 0x0101, 0x0202 or 0x0303 tails, shift full parts by eight
+        // bytes. A single-part envelope can declare its exact length.
+        constexpr size_t MaxPart = 1024;
+        const size_t tail = size % MaxPart;
+        const size_t part_bytes = tail && tail % 257 == 0 ? (size < MaxPart ? size : MaxPart - 8) : MaxPart;
         const size_t count = (size + part_bytes - 1) / part_bytes;
         if (count > 8)
             return false;
         const uint16_t id = ++relay_fragment_id;
         for (size_t part = 0; part < count; part++) {
-            uint8_t data[17 + part_bytes]{};
+            uint8_t data[17 + MaxPart]{};
             data[0] = 3;
             std::memcpy(data + 1, packet + 12, 8);
-            // Existing LAN Play fragment envelopes route to one room member.
-            // Their reconstructed IP packet retains the game's broadcast address.
-            if (route) PutBe32(data + 5, route);
             PutBe16(data + 9, id);
             data[11] = part;
             data[12] = count;
@@ -333,11 +338,20 @@ struct Impl {
             PutBe16(data + 13, bytes);
             PutBe16(data + 15, part_bytes);
             std::memcpy(data + 17, packet + part * part_bytes, bytes);
-            if (route && packet[9] == IP_PROTO_UDP && (Be16(packet + 6) & 0x3fff)) {
+            if (targets && packet[9] == IP_PROTO_UDP && (Be16(packet + 6) & 0x3fff)) {
+                // Keep one copy per fragment, even in an eight-player room.
+                // Fill the outer destination as each copy leaves the queue.
                 if (fragment_count == outgoing_fragments.size()) return false;
                 auto &queued = outgoing_fragments[(fragment_head + fragment_count++) % outgoing_fragments.size()];
+                queued.targets = targets;
                 queued.size = 17 + bytes;
                 std::memcpy(queued.data, data, queued.size);
+            } else if (targets) {
+                for (unsigned i = 0; i < peers.size(); ++i) {
+                    if (!(targets & (1u << i))) continue;
+                    PutBe32(data + 5, peers[i].address);
+                    if (!SendRaw(data, 17 + bytes)) return false;
+                }
             } else if (!SendRaw(data, 17 + bytes)) {
                 return false;
             }
@@ -353,20 +367,30 @@ struct Impl {
         // UDP fragments; control packets and TCP retain their own scheduling.
         for (unsigned budget = 0; budget < 4 && fragment_count; budget++) {
             auto &fragment = outgoing_fragments[fragment_head];
-            if (!SendRaw(fragment.data, fragment.size))
+            if (fragment.targets) {
+                const unsigned index = __builtin_ctz(static_cast<unsigned>(fragment.targets));
+                const auto &peer = peers[index];
+                if (peer.address && peer.admitted && !peer.fork) {
+                    PutBe32(fragment.data + 5, peer.address);
+                    if (!SendRaw(fragment.data, fragment.size)) break;
+                }
+                fragment.targets &= ~(1u << index);
+                if (fragment.targets) continue;
+            } else if (fragment.size && !SendRaw(fragment.data, fragment.size)) {
                 break;
+            }
             fragment_head = (fragment_head + 1) % outgoing_fragments.size();
             fragment_count--;
         }
     }
     bool Udp(uint32_t destination, uint16_t source_port, uint16_t destination_port, const void *data,
-             size_t size, uint16_t marker = 0, uint32_t route = 0) {
+             size_t size, uint16_t marker = 0, uint8_t targets = 0) {
         if (size > GameBytes || (size && !data))
             return false;
         if (!marker && size + 28 > interface.mtu) {
             const size_t payload = (interface.mtu - 20) & ~size_t(7);
             const size_t fragments = (size + 8 + payload - 1) / payload;
-            if (fragments * (route ? 2u : 1u) > outgoing_fragments.size() - fragment_count)
+            if (fragments * (targets ? 2u : 1u) > outgoing_fragments.size() - fragment_count)
                 return false;
         }
         pbuf *packet = pbuf_alloc(PBUF_IP, static_cast<u16_t>(size + 8), PBUF_RAM);
@@ -386,10 +410,12 @@ struct Impl {
         if (marker)
             interface.mtu = 65535;
         wire_id = marker;
-        wire_route = route;
+        wire_targets = targets;
+        const size_t queued_before = fragment_count;
         const err_t result = ip4_output_if(packet, &source, &target, 64, 0, IP_PROTO_UDP, &interface);
         wire_id = 0;
-        wire_route = 0;
+        wire_targets = 0;
+        if (result != ERR_OK) fragment_count = queued_before;
         interface.mtu = mtu;
         pbuf_free(packet);
         return result == ERR_OK;
@@ -820,6 +846,16 @@ struct Impl {
         if (member >= peers.size() || !peers[member].address)
             return;
         const uint32_t address = peers[member].address;
+        // Queued data belongs to the original member, never a later occupant.
+        for (size_t i = 0; i < fragment_count; i++) {
+            auto &item = outgoing_fragments[(fragment_head + i) % outgoing_fragments.size()];
+            if (item.targets) {
+                item.targets &= ~(1u << member);
+                if (!item.targets) item.size = 0;
+            } else if (item.size >= 21 && Be32(item.data + 17) == address) {
+                item.size = 0;
+            }
+        }
         peers[member] = {};
         Queue(member, 0xff, nullptr, 0);
         for (auto &flow : flows)
@@ -1071,8 +1107,16 @@ struct Impl {
             flow.fin_reported = true;
         }
         if (flow.fin_sent && flow.fin_reported && flow.rx_acked == flow.rx_sent &&
-            flow.tx_acked == flow.tx_received)
-            ReleaseFlow(flow, false);
+            flow.tx_acked == flow.tx_received) {
+            // tcp_shutdown has already sent FIN. Let lwIP finish the final ACK
+            // and TIME_WAIT without turning an orderly close into a reset.
+            tcp_arg(flow.pcb, nullptr);
+            tcp_recv(flow.pcb, nullptr);
+            tcp_sent(flow.pcb, nullptr);
+            tcp_err(flow.pcb, nullptr);
+            flow.pcb = nullptr;
+            flow.used = false;
+        }
     }
     bool WriteLdn(Flow &flow, uint8_t kind, const void *data, size_t size) {
         uint8_t bytes[FrameBytes];
@@ -1293,15 +1337,19 @@ struct Impl {
     void InputFragment(const uint8_t *bytes, size_t size) {
         if (size < 16)
             return;
-        const bool little = Le16(bytes + 12) == size - 16;
-        if (!little && Be16(bytes + 12) != size - 16)
-            return;
-        const uint16_t id = little ? Le16(bytes + 8) : Be16(bytes + 8),
-                       part_bytes = little ? Le16(bytes + 14) : Be16(bytes + 14);
         const uint8_t part = bytes[10], count = bytes[11];
-        if (!part_bytes || !count || count > 8 || part >= count || size == 16 || size - 16 > part_bytes ||
-            size_t(part_bytes) * count > 8192 || (part + 1 < count && size - 16 != part_bytes))
-            return;
+        const size_t length = size - 16;
+        if (!count || count > 8 || part >= count || !length) return;
+        // A final length such as 0x0101 cannot identify byte order. Match the
+        // raw ID and stride, then require one consistent encoding for all parts.
+        const uint16_t id = Be16(bytes + 8), stride = Be16(bytes + 14);
+        const auto valid = [&](size_t len, size_t step) {
+            return len == length && length <= step && step * count <= sizeof(Assembly::data) &&
+                   (part + 1 == count || length == step);
+        };
+        const uint8_t orders = (valid(Be16(bytes + 12), stride) ? 1 : 0) |
+                               (valid(Le16(bytes + 12), Le16(bytes + 14)) ? 2 : 0);
+        if (!orders) return;
         const uint32_t source = Be32(bytes), destination = Be32(bytes + 4);
         if (!Virtual(source) ||
             (destination != self && destination != Broadcast && destination != UINT32_MAX))
@@ -1320,24 +1368,34 @@ struct Impl {
                     item.source = source;
                     item.destination = destination;
                     item.id = id;
-                    item.pmtu = part_bytes;
+                    item.pmtu = stride;
+                    item.orders = orders;
                     item.count = count;
                     item.at = monotonic_ms();
                     break;
                 }
         if (!assembly)
             return;
-        if (assembly->count != count || assembly->pmtu != part_bytes) {
+        if (assembly->count != count || assembly->pmtu != stride || !(assembly->orders & orders)) {
             *assembly = {};
             return;
         }
         if (assembly->mask & (1u << part))
             return;
-        std::memcpy(assembly->data + size_t(part) * part_bytes, bytes + 16, size - 16);
+        assembly->orders &= orders;
         assembly->mask |= 1u << part;
-        assembly->bytes = std::max(assembly->bytes, size_t(part) * part_bytes + size - 16);
+        // Keep the tail at the end until the stride of a full part is known.
+        if (part + 1 == count) {
+            assembly->tail = length;
+            std::memcpy(assembly->data + sizeof(assembly->data) - length, bytes + 16, length);
+        } else {
+            std::memcpy(assembly->data + size_t(part) * length, bytes + 16, length);
+            assembly->bytes = (count - 1) * length;
+        }
         if (assembly->mask == (1u << count) - 1) {
-            InputIp(assembly->data, assembly->bytes);
+            std::memmove(assembly->data + assembly->bytes,
+                         assembly->data + sizeof(assembly->data) - assembly->tail, assembly->tail);
+            InputIp(assembly->data, assembly->bytes + assembly->tail);
             *assembly = {};
         }
     }
@@ -2048,15 +2106,23 @@ bool SendData(uint32_t destination, uint16_t sport, uint16_t dport, const void *
     const bool broadcast = destination == Broadcast || destination == UINT32_MAX ||
         (!assigned && (destination == (impl->self | 255u) || (host && destination == (host | 255u))));
     bool sent = false;
-    for (const auto &peer : impl->peers) {
+    uint8_t targets = 0;
+    for (unsigned i = 0; i < impl->peers.size(); ++i) {
+        const auto &peer = impl->peers[i];
         if (!peer.address || peer.address == impl->self || !peer.admitted ||
             (!broadcast && destination != peer.address))
             continue;
+        if (broadcast && !peer.fork) {
+            targets |= 1u << i;
+            continue;
+        }
         const bool ok = peer.fork ? impl->ForkData(peer.address, sport, dport, data, size, broadcast)
-                                  : impl->Udp(broadcast ? Broadcast : peer.address, sport, dport, data, size,
-                                              0, broadcast ? peer.address : 0);
-        if (!ok)
-            return false;
+                                  : impl->Udp(peer.address, sport, dport, data, size);
+        if (!ok) return false;
+        sent = true;
+    }
+    if (targets) {
+        if (!impl->Udp(Broadcast, sport, dport, data, size, 0, targets)) return false;
         sent = true;
     }
     if (sent)

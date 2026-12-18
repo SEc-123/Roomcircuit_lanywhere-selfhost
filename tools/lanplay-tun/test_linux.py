@@ -6,7 +6,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from lanplay_tun import LDN_SCAN
+from lanplay_tun import LDN_SCAN, RelayReceiver
 
 CLIENT = "10.13.50.9"
 GATEWAY = "10.13.254.254"
@@ -36,6 +36,31 @@ def ip(*args):
     subprocess.run(["ip", *args], check=True)
 
 
+def envelope(packet, outer, ident, stride=1024, order=">", source=None):
+    total = (len(packet) + stride - 1) // stride
+    for part in range(total):
+        chunk = packet[part * stride:(part + 1) * stride]
+        yield (bytes([3]) + (source or packet[12:16]) + socket.inet_aton(outer) +
+               struct.pack(order + "HBBHH", ident, part, total, len(chunk), stride) + chunk)
+
+
+def check_fragment_identity():
+    # Both stride interpretations are plausible here. A byte-swapped tail
+    # length must not be accepted if it contradicts the first fragment.
+    packet = datagram("10.13.5.80", CLIENT, 5521, b"m" * 1100)
+    first, last = envelope(packet, CLIENT, 0x1234, 0x0405)
+    inconsistent = last[:13] + last[13:15][::-1] + last[15:]
+    conflict = first[:-1] + bytes([first[-1] ^ 1])
+    for pieces in ((first, inconsistent), (inconsistent, first), (first, conflict, last)):
+        receiver = RelayReceiver(socket.inet_aton(CLIENT))
+        assert all(receiver.receive(part) is None for part in pieces)
+    receiver = RelayReceiver(socket.inet_aton(CLIENT))
+    assert receiver.receive(first) is None
+    assert receiver.receive(first) is None
+    assert receiver.receive(last) == packet
+
+
+check_fragment_identity()
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
     relay.bind(("127.0.0.1", 0))
     relay.settimeout(3)
@@ -65,6 +90,35 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
             assert client.recvfrom(128) == (b"scan", (GATEWAY, DISCOVERY_PORT))
             relay.sendto(b"\1" + datagram("10.13.5.80", CLIENT, port, b"game"), bridge)
             assert client.recvfrom(128) == (b"game", ("10.13.5.80", DISCOVERY_PORT))
+
+            # A room broadcast is carried in a unicast LAN Play envelope.
+            # Foreign envelopes, substituted sources and unrelated inner
+            # destinations must not be accepted as a side effect.
+            peer, other, broadcast = "10.13.5.80", "10.13.50.10", "10.13.255.255"
+            wrong = datagram(peer, broadcast, port, b"wrong-peer")
+            relay.sendto(next(envelope(wrong, other, 1)), bridge)
+            relay.sendto(next(envelope(wrong, CLIENT, 2, source=socket.inet_aton(other))), bridge)
+            relay.sendto(next(envelope(datagram(peer, other, port, b"wrong-inner"), CLIENT, 3)), bridge)
+            for ident, inner in enumerate((broadcast, "255.255.255.255"), 4):
+                for payload in (b"room-only", b"room-only" * 200):
+                    packet = datagram(peer, inner, port, payload)
+                    for part in reversed(list(envelope(packet, CLIENT, ident))):
+                        relay.sendto(part, bridge)
+                    assert client.recvfrom(4096) == (payload, (peer, DISCOVERY_PORT))
+
+            # A 257-byte tail has the same length in either byte order.
+            # First and last fragments must agree even when the tail arrives first.
+            ident = 0x1234
+            for order in (">", "<"):
+                for stride in (1024, 1200, 0x0405):
+                    for reverse in (False, True):
+                        payload = b"x" * (stride + 257 - 28)
+                        parts = list(envelope(datagram(peer, CLIENT, port, payload), CLIENT, ident, stride, order))
+                        for part in reversed(parts) if reverse else parts:
+                            relay.sendto(part, bridge)
+                        assert client.recv(4096) == payload, (order, stride, reverse)
+                        ident += 1
+            print("Linux TUN: directed UDP broadcasts, address checks and out-of-order LAN Play tails passed")
             large = (b"match-data" * 6600)[:65507]
             fragmented = datagram("10.13.5.80", CLIENT, port, large)
             chunk = 1200

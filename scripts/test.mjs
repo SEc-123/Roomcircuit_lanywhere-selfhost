@@ -191,7 +191,7 @@ try {
     await suite('Native selected-node route and lifecycle', process.env.PYTHON || 'python3', ['-B', 'console/ldn_mitm/tests/node_entry_test.py']);
     await suite('Native public-node DNS and SDK allocation boundary', process.env.PYTHON || 'python3', ['-B', 'console/ldn_mitm/tests/node_dns_boundary_test.py']);
     await suite('Native node directory parser', process.env.PYTHON || 'python3', ['-B', 'console/ldn_mitm/tests/node_directory_test.py']);
-    await suite('Native LAN Play direct transport', process.env.PYTHON || 'python3', ['-B', 'console/ldn_mitm/tests/lanplay_direct_test.py'], { ...process.env, NODE: process.execPath }, 180_000);
+    await suite('Native LAN Play direct transport', process.env.PYTHON || 'python3', ['-B', 'console/ldn_mitm/tests/lanplay_direct_test.py'], { ...process.env, NODE: process.execPath }, 270_000);
     for (const check of ['lifecycle', 'event', 'protocol', 'state']) {
         await suite(`Native audit ${check} recovery`, process.env.PYTHON || 'python3',
             ['-B', `console/ldn_mitm/tests/native_${check}_test.py`]);

@@ -189,7 +189,8 @@ Result nsIsAnyApplicationEntityInstalled(u64 id,bool *installed){
     return 0;
 }
 Result nsGetApplicationControlData(NsApplicationControlSource source,u64 id,NsApplicationControlData *out,size_t size,u64 *used){
-    assert(source==NsApplicationControlSource_StorageOnly&&id==installed_app_id&&size==sizeof(*out));
+    assert(source==NsApplicationControlSource_StorageOnly&&size==sizeof(*out));
+    assert(id==installed_app_id||(id==alternate_app_id&&alternate_installed&&!version_installed));
     std::memset(out,0,size);std::memcpy(out->nacp.display_version,local_version,sizeof(local_version));
     out->nacp.local_communication_id[0]=installed_lcid;*used=size;++version_reads;return 0;
 }
@@ -381,6 +382,16 @@ static void testRoomVersions() {
     assert(findItem(ui.get(),"Pokémon Scarlet · 3.0.1")->onClick(HidNpadButton_A));
     runThread(&g_room_worker.thread);chooser.update();
     assert(findItem(ui.get(),"Search in Local Wireless.")&&select_count==before+3);
+
+    // If only Violet is installed, read its own version and verify its NACP.
+    alternate_check_failed=false;alternate_installed=true;version_installed=false;
+    char checked[ROOM_GAME_VERSION_SIZE]{};
+    assert(lanywhereOverlayReadGameVersion(scarlet,scarlet,checked)&&!std::strcmp(checked,local_version));
+    assert(!lanywhereOverlayReadGameVersion(scarlet,0,checked)); // Never invent a host version.
+    assert(!lanywhereOverlayReadGameVersion(scarlet,violet,checked));
+    installed_lcid=42;
+    assert(!lanywhereOverlayReadGameVersion(scarlet,42,checked));
+    installed_lcid=scarlet;version_installed=true;
 
     // The host is identified by the live ProgramID, even if both games are installed.
     alternate_installed=true;alternate_check_failed=false;

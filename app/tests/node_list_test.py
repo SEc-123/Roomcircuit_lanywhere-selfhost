@@ -27,13 +27,19 @@ static LobbyNodeRoom rows[6];
 static Result result;
 static bool legacy_api;
 static bool versioned_api;
+static bool reject_family;
+static unsigned grouped_queries;
 static LobbyGameVersion listed_version;
 static unsigned last_command;
 static bool nodes_ui_valid(uint32_t id) { return id < NODE_CATALOG_COUNT || id == 13; }
 static const char *nodes_ui_provider(uint32_t id) { return id == 13 ? "custom-13" : LanywhereNodes[id].provider; }
 
 static Result dispatch(unsigned command, NodeRoomsRequest request, UnifiedPage *out, Io io){
- assert(!request.reserved);
+ if(request.reserved){
+  assert(command==ROOM_GAME_VERSION_LIST_IPC && request.reserved==ROOM_GAME_FAMILY_IPC_FLAG);
+  ++grouped_queries;
+  if(reject_family){*out=(UnifiedPage){.count=-1,.next=NODE_LOBBY_END,.status=ListStatusProtocol};return 0;}
+ }
  last_command=command;
  if(command==ROOM_GAME_VERSION_LIST_IPC){
   assert(io.buffers[0].size==sizeof(VersionedNodeRoomWire)*6);
@@ -61,6 +67,32 @@ int main(void){
  strcpy(listed_version,"3.0.5");
  assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1 && !strcmp(versions[0],"3.0.5"));
  assert(last_command==ROOM_GAME_VERSION_LIST_IPC && !versions[1][0] && out[0].locator.host_ip==rows[0].locator.host_ip);
+ const uint64_t scarlet=0x0100A3D008C5C000, violet=0x01008F6008C5E000;
+ request.game_id=scarlet;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).reserved==ListStatusProtocol);
+ rows[0].group.game_id=violet;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1);
+ assert(groups[0].game_id==violet && out[0].group.game_id==violet && grouped_queries==2);
+ reject_family=true;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).reserved==ListStatusProtocol);
+ rows[0].group.game_id=scarlet;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1 && grouped_queries==4);
+ reject_family=false;versioned_api=false;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1 && last_command==DIRECT_ROOM_LIST_IPC);
+ versioned_api=true;
+ rows[0].group.game_id=UINT64_MAX;rows[0].group.application_id=violet;rows[0].group.program_id=violet;
+ rows[0].group.metadata_flags=LOBBY_META_HOST;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1);
+ assert(groups[0].game_id==UINT64_MAX && groups[0].application_id==violet);
+ rows[0].group.program_id=scarlet;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).reserved==ListStatusProtocol);
+ rows[0].group.program_id=violet;rows[0].group.metadata_flags=LOBBY_META_LOCAL;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).reserved==ListStatusProtocol);
+ rows[0].group.metadata_flags=LOBBY_META_HOST;rows[0].flags=NodeRoomGateway;
+ assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).reserved==ListStatusProtocol);
+ rows[0].flags=NodeRoomDirect;rows[0].group.metadata_flags=0;
+ rows[0].group.application_id=rows[0].group.program_id=0;
+ request.game_id=0;rows[0].group.game_id=17;versioned_api=true;
  memset(listed_version,'2',sizeof(listed_version)); /* No terminator. */
  assert(lanywhere_list_nodes(request,groups,sources,out,versions,&page,&supported).count==1 && !versions[0][0]);
  memset(listed_version,0,sizeof(listed_version));

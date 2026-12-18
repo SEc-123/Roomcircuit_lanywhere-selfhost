@@ -39,15 +39,17 @@ namespace ams::mitm::ldn {
         return rc;
     }
 
-    Result ICommunicationService::InitializeSystem2(u64 unk, const sf::ClientProcessId &client_process_id) {
-        LogFormat("ICommunicationService::InitializeSystem2 unk: %" PRIu64, unk);
-        this->error_state = unk;
+    Result ICommunicationService::InitializeWithVersion(s32 version, const sf::ClientProcessId &client_process_id) {
+        // ldn:u command 402 carries the SDK interface version, then a PID.
+        if (version < 0) return MAKERESULT(0xCB, 32);
+        LogFormat("ICommunicationService::InitializeWithVersion version=%" PRId32, version);
         return this->Initialize(client_process_id);
     }
 
     Result ICommunicationService::Finalize() {
         std::scoped_lock lifecycle(this->lifecycle_mutex);
         Result rc = lanDiscovery.finalize();
+        this->radio = {};
         std::scoped_lock event_lock(this->event_mutex);
         if (this->state_event) {
             delete this->state_event;
@@ -87,6 +89,7 @@ namespace ams::mitm::ldn {
     }
 
     Result ICommunicationService::CreateNetwork(CreateNetworkConfig data) {
+        if (data.networkConfig.localCommunicationVersion > INT16_MAX) return MAKERESULT(0xCB, 32);
         LogFormat("ldn ap.create.begin");
         const Result rc = this->lanDiscovery.createNetwork(&data.securityConfig, &data.userConfig, &data.networkConfig);
         LogFormat("ldn ap.create.done rc=%#x", rc.GetValue());
@@ -99,15 +102,10 @@ namespace ams::mitm::ldn {
     }
 
     Result ICommunicationService::GetState(sf::Out<u32> state) {
+        // The SDK discards command 0's output on IPC failure. Return the
+        // actual state (including Error) and keep the reason on command 3.
         state.SetValue(static_cast<u32>(this->lanDiscovery.getState()));
-
-        if (this->error_state) {
-            if (this->lanDiscovery.getDisconnectReason() != DisconnectReason::None) {
-                return MAKERESULT(0x10, static_cast<u32>(this->lanDiscovery.getDisconnectReason()));
-            }
-        }
-
-        return 0;
+        return ResultSuccess();
     }
 
     Result ICommunicationService::GetIpv4Address(sf::Out<u32> address, sf::Out<u32> netmask) {
@@ -143,12 +141,9 @@ namespace ams::mitm::ldn {
         return lanDiscovery.getNetworkInfo(buffer.GetPointer());
     }
 
-    Result ICommunicationService::GetDisconnectReason(sf::Out<u32> reason) {
-        auto dr = static_cast<u32>(this->lanDiscovery.getDisconnectReason());
-        LogFormat("GetDisconnectReason %p state: %d reason: %u", reason.GetPointer(), static_cast<u32>(this->lanDiscovery.getState()), dr);
-        reason.SetValue(dr);
-
-        return 0;
+    Result ICommunicationService::GetDisconnectReason(sf::Out<s16> reason) {
+        reason.SetValue(static_cast<s16>(this->lanDiscovery.getDisconnectReason()));
+        return ResultSuccess();
     }
 
     Result ICommunicationService::GetNetworkInfoLatestUpdate(sf::Out<NetworkInfo> buffer, sf::OutArray<NodeLatestUpdate> pUpdates) {
@@ -211,7 +206,9 @@ namespace ams::mitm::ldn {
     Result ICommunicationService::Connect(ConnectNetworkData param, const NetworkInfo &data) {
         LogFormat("ICommunicationService::connect");
 
-        return lanDiscovery.connect(&data, &param.userConfig, param.localCommunicationVersion);
+        // Validate the full IPC word before narrowing to the version in NodeInfo.
+        if (param.localCommunicationVersion > INT16_MAX || param.option > 1) return MAKERESULT(0xCB, 32);
+        return lanDiscovery.connect(&data, &param.userConfig, static_cast<u16>(param.localCommunicationVersion));
     }
 
     void ICommunicationService::onEventFired() {
@@ -226,10 +223,24 @@ namespace ams::mitm::ldn {
         return this->lanDiscovery.setStationAcceptPolicy(policy);
     }
 
-    Result ICommunicationService::SetWirelessControllerRestriction() {
-        // Preserve compatibility for games that request controller policy during LDN initialization.
-        // The virtual transport leaves the physical controller policy to Horizon.
+    Result ICommunicationService::SetRadioPolicy(u32 &field, u32 value) {
+        std::scoped_lock lifecycle(this->lifecycle_mutex);
+        if (value > 1 || this->lanDiscovery.getState() != CommState::Initialized)
+            return MAKERESULT(0xCB, 32);
+        field = value;
         return ResultSuccess();
+    }
+
+    Result ICommunicationService::SetWirelessControllerRestriction(u32 restriction) {
+        return SetRadioPolicy(this->radio.controller, restriction);
+    }
+
+    Result ICommunicationService::SetWirelessAudioPolicy(u32 policy) {
+        return SetRadioPolicy(this->radio.audio, policy);
+    }
+
+    Result ICommunicationService::SetOperationMode(u32 mode) {
+        return SetRadioPolicy(this->radio.mode, mode);
     }
 
     Result ICommunicationService::SetProtocol(u32 protocol) {
@@ -247,21 +258,16 @@ namespace ams::mitm::ldn {
         return UnsupportedLdnOperation("CreateNetworkPrivate");
     }
 
-    Result ICommunicationService::Reject() {
-        return UnsupportedLdnOperation("Reject");
+    Result ICommunicationService::Reject(u32 address) {
+        return this->lanDiscovery.rejectStation(address);
     }
 
-    Result ICommunicationService::AddAcceptFilterEntry() {
-        return UnsupportedLdnOperation("AddAcceptFilterEntry");
+    Result ICommunicationService::AddAcceptFilterEntry(MacAddress address) {
+        return this->lanDiscovery.addAcceptFilterEntry(address);
     }
 
     Result ICommunicationService::ClearAcceptFilter() {
-        // Filter entries are unsupported, so there is nothing to clear in an open AP.
-        const auto state = this->lanDiscovery.getState();
-        if (state != CommState::AccessPoint && state != CommState::AccessPointCreated) {
-            return MAKERESULT(0xCB, 32);
-        }
-        return ResultSuccess();
+        return this->lanDiscovery.clearAcceptFilter();
     }
 
     Result ICommunicationService::ConnectPrivate() {

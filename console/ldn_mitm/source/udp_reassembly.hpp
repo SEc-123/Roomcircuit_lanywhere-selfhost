@@ -8,98 +8,150 @@ namespace ams::mitm::lanywhere {
     // Fixed bounded storage avoids allocating on untrusted UDP input.
     class FragmentAssembly {
         static constexpr uint64_t StalledMs = 150;
+        static constexpr unsigned PerSource = 2, MaxPending = 7 * PerSource;
+        // Charge every incomplete datagram for at least 2 KiB so even two
+        // maximum-sized payloads leave room for all other stations' MTU traffic.
+        static constexpr std::size_t Reserved = 2048;
+        static constexpr std::size_t Capacity = 2 * MaxUdpPayload + (MaxPending - 2) * Reserved;
+        static constexpr std::size_t Extra(uint16_t n) { return n <= Reserved ? 0 : n - Reserved; }
         struct Slot {
-            bool used{}, broadcast{};
-            uint32_t source{}, id{};
-            uint16_t src_port{}, dst_port{}, total{};
             uint64_t started{}, progress{};
-            std::size_t count{};
-            unsigned ranges{};
+            uint32_t source{}, id{}, base{};
+            uint16_t src_port{}, dst_port{}, total{}, count{};
+            uint8_t ranges{};
+            bool broadcast{};
             struct Range { uint16_t offset, size; } fragments[128]{};
-            uint8_t data[MaxUdpPayload]{};
-            uint8_t received[(MaxUdpPayload + 7) / 8]{};
-        } slots[2];
-        struct Replay { bool used{}; uint32_t source{}, id{}; uint64_t expires{}; } replay[2048];
-        static bool bit(const Slot &s, std::size_t n) { return (s.received[n / 8] >> (n % 8)) & 1; }
+        } slots[MaxPending];
+        struct Replay { uint64_t expires{}; uint32_t source{}, id{}; } replay[2048];
+        uint8_t arena[Capacity]{};
+        std::size_t tail{};
+
+        // The receive worker owns this pool. Move payloads only when the
+        // unused suffix is too short, in ascending order to avoid overwrites.
+        void Compact() {
+            tail = 0;
+            for (;;) {
+                Slot *next = nullptr;
+                for (auto &s : slots) {
+                    if (s.total && s.base >= tail && (!next || s.base < next->base)) next = &s;
+                }
+                if (!next) return;
+                if (next->base != tail) std::memmove(arena + tail, arena + next->base, next->total);
+                next->base = static_cast<uint32_t>(tail);
+                tail += next->total;
+            }
+        }
+
+        static void Retire(Slot &slot, Replay &marker, uint64_t now) {
+            marker = {now + 2000, slot.source, slot.id};
+            slot.total = 0;
+        }
+
+        Slot *Open(uint32_t source, uint16_t total, uint16_t offset, uint64_t now, Replay *&marker) {
+            Slot *empty = nullptr;
+            unsigned same = 0;
+            bool all_stalled = true, own_stalled = true;
+            std::size_t needed = MaxPending * Reserved + Extra(total);
+            for (auto &s : slots) {
+                if (!s.total) { if (!empty) empty = &s; continue; }
+                needed += Extra(s.total);
+                if (s.source == source) ++same;
+                if (now - s.progress < StalledMs) {
+                    all_stalled = false;
+                    if (s.source == source) own_stalled = false;
+                }
+            }
+            if (same >= PerSource || !empty || needed > Capacity) {
+                // Prefer retiring our own stalled ID. A reordered tail may
+                // only replace an ID if that source has no active transfers.
+                Slot *own = nullptr, *other = nullptr;
+                for (auto &s : slots) {
+                    if (!s.total || now - s.progress < StalledMs || needed > Capacity + Extra(s.total)) continue;
+                    if (s.source == source) {
+                        if ((!offset || own_stalled) && (!own || s.progress < own->progress)) own = &s;
+                    } else if (same < PerSource && all_stalled && (!other || s.progress < other->progress)) {
+                        other = &s;
+                    }
+                }
+                Slot *victim = own ? own : other;
+                if (!victim) return nullptr;
+                Retire(*victim, *marker, now);
+                empty = victim;
+                marker = nullptr;
+                for (auto &r : replay) if (r.expires <= now) { marker = &r; break; }
+                if (!marker) return nullptr;
+            }
+            if (tail + total > Capacity) Compact();
+            if (tail + total > Capacity) return nullptr;
+            empty->base = static_cast<uint32_t>(tail);
+            tail += total;
+            return empty;
+        }
     public:
-        void Reset() { for (auto &s : slots) s.used = false; for (auto &r : replay) r.used = false; }
+        void Reset() {
+            for (auto &s : slots) s.total = 0;
+            for (auto &r : replay) r.expires = 0;
+            tail = 0;
+        }
         template<class Deliver>
         bool Push(uint32_t source, uint16_t src_port, uint16_t dst_port, uint32_t id,
                   uint16_t total, uint16_t offset, const uint8_t *data, std::size_t size,
                   uint64_t now_ms, Deliver deliver, bool broadcast = false) {
-            if (!data || !total || total > MaxUdpPayload || !size || size > FragmentChunk ||
-                offset >= total || size > static_cast<std::size_t>(total - offset)) return false;
-            for (auto &s : slots) if (s.used && now_ms - s.started >= 2000) s.used = false;
+            Slot *slot = nullptr;
+            unsigned pending = 0;
+            for (auto &s : slots) {
+                if (!s.total) continue;
+                if (now_ms - s.started >= 2000) { s.total = 0; continue; }
+                ++pending;
+                if (s.source == source && s.id == id) slot = &s;
+            }
+            const bool valid = data && total && total <= MaxUdpPayload && size && size <= FragmentChunk &&
+                               offset < total && size <= static_cast<std::size_t>(total - offset);
+            if (!valid && !slot) return false;
             Replay *free_replay = nullptr;
             unsigned available = 0;
             for (auto &r : replay) {
-                if (r.used && now_ms >= r.expires) r.used = false;
-                if (r.used && r.source == source && r.id == id) return false;
-                if (!r.used) {
+                if (r.expires > now_ms) {
+                    if (r.source == source && r.id == id) return false;
+                } else {
                     ++available;
                     if (!free_replay) free_replay = &r;
                 }
             }
-            Slot *slot = nullptr, *empty = nullptr;
-            unsigned pending = 0;
-            for (auto &s : slots) {
-                if (s.used) ++pending;
-                if (s.used && s.source == source && s.id == id) slot = &s;
-                if (!s.used && !empty) empty = &s;
-            }
+            // One replay marker per pending ID, even if a stalled transfer
+            // must be retired to make space for the new datagram.
+            if (!free_replay) return false;
             if (!slot) {
-                // Each pending ID needs a future replay marker, including a
-                // stalled ID we retire to admit this packet.
                 if (available <= pending) return false;
-                if (!empty) {
-                    Slot *oldest = nullptr, *same = nullptr;
-                    bool all_stalled = true;
-                    for (auto &s : slots) {
-                        if (now_ms - s.progress < StalledMs) { all_stalled = false; continue; }
-                        if (!oldest || s.progress < oldest->progress) oldest = &s;
-                        if (s.source == source && (!same || s.progress < same->progress)) same = &s;
-                    }
-                    // Admit a reordered tail under pressure only if the entire
-                    // pool stalled. Never displace a message making progress.
-                    if (offset != 0 && !all_stalled) return false;
-                    // Slots are shared by all stations. Prefer our own stale
-                    // slot and only cross sources if the whole pool stalled.
-                    empty = same ? same : (all_stalled ? oldest : nullptr);
-                    if (!empty) return false;
-                    *free_replay = {true, empty->source, empty->id, now_ms + 2000};
-                    free_replay = nullptr;
-                    for (auto &r : replay) if (!r.used) { free_replay = &r; break; }
-                }
-                slot = empty; slot->used = true; slot->broadcast = broadcast; slot->source = source; slot->id = id;
+                if (!pending) tail = 0;
+                slot = Open(source, total, offset, now_ms, free_replay);
+                if (!slot) return false;
+                slot->broadcast = broadcast; slot->source = source; slot->id = id;
                 slot->src_port = src_port; slot->dst_port = dst_port; slot->total = total;
                 slot->started = now_ms; slot->count = 0; slot->ranges = 0;
-                std::memset(slot->received, 0, sizeof(slot->received));
-            } else if (slot->broadcast != broadcast || slot->src_port != src_port || slot->dst_port != dst_port || slot->total != total) {
-                slot->used = false; return false;
+            } else if (!valid || slot->broadcast != broadcast || slot->src_port != src_port ||
+                       slot->dst_port != dst_port || slot->total != total) {
+                Retire(*slot, *free_replay, now_ms);
+                return false;
             }
-            std::size_t overlap = 0;
-            bool same = true;
-            for (std::size_t i = 0; i < size; ++i) {
-                if (bit(*slot, offset + i)) { ++overlap; same &= slot->data[offset + i] == data[i]; }
+            // Ranges are in bounds and disjoint. Their sum equals total only
+            // when every byte is present. Exact duplicates do not renew the TTL.
+            uint8_t *payload = arena + slot->base;
+            for (unsigned i = 0; i < slot->ranges; ++i) {
+                const auto &part = slot->fragments[i];
+                if (offset + size <= part.offset || part.offset + part.size <= offset) continue;
+                if (part.offset == offset && part.size == size && !std::memcmp(payload + offset, data, size)) return true;
+                Retire(*slot, *free_replay, now_ms);
+                return false;
             }
-            if (overlap) {
-                if (overlap == size && same) {
-                    for (unsigned i=0; i<slot->ranges; ++i)
-                        if (slot->fragments[i].offset == offset && slot->fragments[i].size == size) return true;
-                }
-                slot->used = false; return false;
-            }
-            if (slot->ranges >= 128) { slot->used = false; return false; }
+            if (slot->ranges >= 128) { Retire(*slot, *free_replay, now_ms); return false; }
             slot->fragments[slot->ranges++] = {offset, static_cast<uint16_t>(size)};
-            std::memcpy(slot->data + offset, data, size);
-            for (std::size_t i = 0; i < size; ++i) slot->received[(offset+i)/8] |= uint8_t(1u << ((offset+i)%8));
-            slot->count += size;
+            std::memcpy(payload + offset, data, size);
+            slot->count += static_cast<uint16_t>(size);
             slot->progress = now_ms;
             if (slot->count == slot->total) {
-                if (!free_replay) { slot->used = false; return false; }
-                deliver(slot->data, slot->total, source, src_port, dst_port);
-                *free_replay = {true, source, id, now_ms + 2000};
-                slot->used = false;
+                deliver(payload, slot->total, source, src_port, dst_port);
+                Retire(*slot, *free_replay, now_ms);
             }
             return true;
         }

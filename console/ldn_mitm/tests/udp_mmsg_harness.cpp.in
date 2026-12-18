@@ -48,7 +48,116 @@ struct Messages {
     auto buffer() { return Output(bytes.data(), bytes.size()); }
 };
 
+static void testBatchTimeoutRounding() {
+    // Supply the actual Horizon timeval wire format. Host kernels may already
+    // round a 500 us SO_RCVTIMEO, so do not rely on the host's timer resolution.
+    s64 tv[2]{};
+    tcpstream::Forward forward(tv, [](void *context, u32 command, const void *, size_t, void *out,
+                                     size_t out_size, const tcpstream::IpcBuffer *buffers, size_t count) -> u32 {
+        const u32 reply[] = {0, 0, 16};
+        assert(command == 17 && out_size == sizeof(reply) && count == 1 && buffers[0].size == 16);
+        std::memcpy(buffers[0].data, context, 16);
+        std::memcpy(out, reply, sizeof(reply));
+        return 0;
+    });
+    for (bool write : {false, true}) {
+        for (s64 usec : {0, 1, 500, 999, 1000, 1001, 999999}) {
+            tv[1] = usec;
+            s64 ms = -1;
+            assert(!forward.Timeout(9, write, &ms).ret);
+            assert(ms == usec / 1000 + (usec % 1000 != 0));
+        }
+        tv[1] = 1000000;
+        s64 ms = -1;
+        assert(forward.Timeout(9, write, &ms).ret == -1);
+    }
+}
+
+static void testBoundMmsgBeforeRoom(BsdSpyService &service, GameNamespace &kernel) {
+    lanywhere::room = false;
+    int ret = -1, err = 0;
+    assert(!service.Socket({&ret}, {&err}, AF_INET, SOCK_DGRAM, 0) && ret >= 0);
+    const int fd = ret;
+    const auto any = tcpstream::MakeAddress({0, 0});
+    assert(!service.Bind({&ret}, {&err}, fd, Input(&any, sizeof(any))) && !ret);
+    ::sockaddr_in local{};
+    socklen_t size = sizeof(local);
+    assert(!::getsockname(kernel.Real(fd), reinterpret_cast<sockaddr*>(&local), &size));
+    const u16 port = ntohs(local.sin_port);
+    assert(port);
+    const auto peer = tcpstream::MakeAddress({0x0a0d4321, 45601});
+    const std::vector<u8> bytes{7, 8, 9};
+    const int native_batches = kernel.command_count[29];
+    timeval timeout{0, 100000};
+    assert(!::setsockopt(kernel.Real(fd), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    // LDN finishes joining just as the first kernel receive starts. A native
+    // recvmmsg cannot see the broadcast waiting in the relay's receive queue.
+    for (s64 ns : {100000000, 0}) {
+        lanywhere::room = false;
+        kernel.before_dispatch = [&](u32 cmd) {
+            if ((cmd == 9 || cmd == 29) && !lanywhere::room) {
+                lanywhere::room = true;
+                assert(lanywhere::queue.Push(0x0a0d4321, 45601, port, bytes.data(), bytes.size(), udp::Delivery::Broadcast));
+            }
+        };
+        Messages incoming;
+        incoming.add({0,0,0,0}, &any);
+        incoming.add({0,0,0,0}, &any);
+        assert(!service.RecvMMsg({&ret}, {&err}, {fd, 2, 0x80000, 0, 0, ns}, incoming.buffer()));
+        kernel.before_dispatch = {};
+        assert(lanywhere::room && kernel.command_count[29] == native_batches);
+        assert(ret == 1 && !err);
+        incoming.check(bytes, &peer);
+        tcpstream::NativePollFd item{fd, 1, 0};
+        assert(!service.Poll({&ret}, {&err}, 1, 0, Input(&item, sizeof(item)), Output(&item, sizeof(item))) && !ret);
+    }
+
+    // With no batch deadline, joining then disconnecting must end the wait.
+    for (bool joined : {false, true}) {
+        lanywhere::room = joined;
+        int attempts = 0;
+        kernel.before_dispatch = [&](u32 cmd) {
+            if (cmd == 9) lanywhere::room = ++attempts == 1;
+        };
+        Messages lost;
+        lost.add({0,0,0});
+        assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 0}, lost.buffer()));
+        kernel.before_dispatch = {};
+        assert(ret == -1 && err == 113 && attempts == 2);
+    }
+
+    // The same waiting socket must still accept physical traffic, and an
+    // empty batch must honor its own deadline or the socket receive timeout.
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(::sendto(kernel.Real(fd), bytes.data(), bytes.size(), 0,
+                    reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 3);
+    Messages physical;
+    physical.add({0,0,0,0});
+    assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 0}, physical.buffer()) && ret == 1 && !err);
+    physical.check(bytes);
+    Messages empty;
+    empty.add({0});
+    assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 5000000}, empty.buffer()) && !ret && !err);
+    assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 0}, empty.buffer()) && ret == -1 && err == 11);
+    assert(kernel.command_count[29] == native_batches);
+
+    // Control records, special flags and both nonblocking forms stay native.
+    Messages control;
+    control.add({0}, nullptr, 8);
+    assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 0}, control.buffer()));
+    for (int flags : {0x80, 0x100})
+        assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, flags, 0, 0, 0}, empty.buffer()));
+    assert(!::fcntl(kernel.Real(fd), F_SETFL, O_NONBLOCK));
+    assert(!service.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 0}, empty.buffer()));
+    assert(kernel.command_count[29] == native_batches + 4);
+    assert(!service.Close({&ret}, {&err}, fd) && !ret);
+    lanywhere::room = true;
+    std::cout << "PASS wildcard UDP recvmmsg started before LDN room entry" << std::endl;
+}
+
 static void testUdpMmsg(BsdSpyService &service, GameNamespace &kernel, int fd, u16 port) {
+    testBatchTimeoutRounding();
+    testBoundMmsgBeforeRoom(service, kernel);
     const auto peer = tcpstream::MakeAddress({0x0a0d4321, 45601});
     const auto loopback = tcpstream::MakeAddress({0x7f000001, 40001});
     const std::vector<u8> payload{0xab, 0xcd, 0xef};

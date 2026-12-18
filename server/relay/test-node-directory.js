@@ -5,6 +5,61 @@ const directory=require('./node-directory');
 const locator=require('./node-locator');
 const catalog=require('./node-catalog');
 const {create:friends,STATUS}=require('./node-friends');
+const {family, hasFamily, familyPair, partnerApp} = require('./game-family');
+
+test('versioned family filters preserve the exact IDs, paging, and legacy exact filters', () => {
+    const unpaired = 0x01001F5010DFA000n;
+    const pairs = [
+        [0x0100ABF008968000n, 0x01008DB008C2C000n],
+        [0x0100000011D90000n, 0x010018E011D92000n],
+        [0x010003F003A34000n, 0x0100187003A36000n],
+        [0x0100A3D008C5C000n, 0x01008F6008C5E000n],
+    ];
+    const grouped = (1 | directory.FAMILY_MASK) >>> 0;
+    for (const [shared, alternate] of pairs) {
+        assert.equal(family(alternate), shared);
+        assert(hasFamily(shared) && hasFamily(alternate) && !hasFamily(unpaired));
+        assert(familyPair(shared, shared, alternate) && familyPair(shared, alternate, shared));
+        assert.equal(familyPair(alternate, shared, alternate), alternate === 0x01008F6008C5E000n);
+        assert.equal(partnerApp(shared, shared), alternate);
+        for (const bad of [unpaired, 0n, 0xffffffffffffffffn]) {
+            assert(!familyPair(shared, alternate, bad) && !familyPair(bad, shared, alternate));
+        }
+        const rows = [shared,alternate,unpaired,shared,alternate,shared,alternate,shared,alternate,0xffffffffffffffffn]
+            .map((game, i) => ({summary:summary('ABCDE' + String(i), game)}));
+        const service = directory.create({source:()=>new Map([['self',rows]]), providerIds:[], communityDirect:true});
+        const list = (game, mask, start=0, snapshot=0) => service.page(query(start,snapshot,game,mask),true,true);
+        try {
+            for(const id of [shared,alternate]) {
+                const plain = list(id, 1);
+                assert.equal(plain[8], 4);
+                assert.equal(plain.readBigUInt64LE(24),id);
+                const first = list(id, grouped);
+                assert.equal(first[8],6);
+                assert.equal(first[10],1);
+                const snap = first.readUInt32LE();
+                assert.notEqual(snap, plain.readUInt32LE());
+                const next = first.readUInt32LE(4);
+                assert.equal(next, 6);
+                assert.equal(list(id,1,next,snap)[11],1);
+                assert.equal(list(id,grouped,next,plain.readUInt32LE())[11],1);
+                const second = list(id,grouped,next,snap);
+                assert.equal(second[8],2);
+                assert.equal(second.readUInt32LE(4),0xffffffff);
+                const actual = [first,second].flatMap(p=>Array.from({length:p[8]},(_,i)=>p.readBigUInt64LE(24+424*i)));
+                assert.equal(actual.filter(x=>x===shared).length,4);
+                assert.equal(actual.filter(x=>x===alternate).length,4);
+            }
+            assert.equal(list(0n,grouped),null);
+            assert.equal(list(unpaired,grouped)[8],1);
+            assert.equal(list(0xffffffffffffffffn,grouped),null);
+            assert.equal(list(0x12n,grouped),null);
+            assert.equal(list(shared, (grouped|0x40000000)>>>0), null);
+            assert.equal(service.page(query(0,0,shared,grouped)),null);
+            assert.equal(service.page(query(0,0,shared,grouped),true,false),null);
+        } finally { service.shutdown(); }
+    }
+});
 
 function summary(code,game=0x100n){const row=Buffer.alloc(336);row.write(code);row.writeBigUInt64LE(game,8);row[32]=1;row[33]=4;return row;}
 function query(offset=0,snapshot=0,game=0n,mask=0x1fff){const data=Buffer.alloc(20);data.writeUInt32LE(offset);data.writeUInt32LE(snapshot,4);data.writeBigUInt64LE(game,8);data.writeUInt32LE(mask,16);return data;}
@@ -130,6 +185,10 @@ test('direct room annotations require the preimage and an exact live locator, pr
     assert.equal(status(head(2, 2, 52)), STATUS.ROOM_UNAVAILABLE);
     sources.get(catalog.nodes[2].provider).push(item);
     const browse = query(0, 0, 0n, 1 << 2);
+    const app = 0x0100000000001000n;
+    const groupedMask = (1 << 2 | directory.FAMILY_MASK) >>> 0;
+    const filtered = (game=app, snapshot=0) => service.page(query(0,snapshot,game,groupedMask),true,true);
+    assert.equal(filtered()[8],0,'mismatched program and application do not identify the room');
     const old = service.page(browse);
     assert.equal(old[8], 1);
     assert.equal(old[16 + 34], 0);
@@ -165,6 +224,17 @@ test('direct room annotations require the preimage and an exact live locator, pr
     versioned.writeBigUInt64LE(versioned.readBigUInt64LE(112), 120);
     versioned.write('v1.2.3', 384);
     assert.equal(status(versioned), STATUS.OK);
+    const known = filtered();
+    assert.equal(known[8],1);
+    assert.equal(known.readBigUInt64LE(24),rawGame,'the sentinel stays on the wire');
+    assert.equal(known.readBigUInt64LE(32),app);
+    assert.deepEqual(known.subarray(16 + 344,16 + 408),location);
+    assert.equal(filtered(0x0100000000002000n)[8],0);
+    assert.equal(service.page(query(0,0,app,1 << 2),true,true)[8],0,'legacy filter stays exact');
+    const oldTitlePage = known.readUInt32LE();
+    assert.equal(status(write()), STATUS.OK);
+    assert.equal(filtered(app, oldTitlePage)[11],1,'title changed, discard the cached match');
+    assert.equal(status(versioned), STATUS.OK);
     const listedVersion = (request = oldSnapshot) => {
         const page = service.page(request, true, true);
         assert.equal(page.length, 16 + 424);
@@ -190,12 +260,18 @@ test('direct room annotations require the preimage and an exact live locator, pr
     const duplicateLocation = locator.create(info, hostIp, 1, 'ABC235');
     sources.get(catalog.nodes[2].provider).push({ summary: summary('ABC235', rawGame), locator: duplicateLocation });
     assert.equal(status(head(2, 2, 52)), STATUS.ROOM_UNAVAILABLE, 'duplicate live identity fails closed');
+    assert.equal(filtered()[8],0,'ambiguous host session cannot populate the filtered list');
     sources.get(catalog.nodes[2].provider).length = 0;
     assert.equal(service.page(oldSnapshot, true)[16 + 34], 0, 'persistent snapshot cannot attest a closed room');
     assert.equal(listedVersion(), '', 'version is erased when the source room is unavailable');
     assert.equal(status(head(2, 2, 52)), STATUS.ROOM_UNAVAILABLE);
     sources.get(catalog.nodes[2].provider).push(item);
+    time = 20_000;
+    const stillLive = filtered();
+    assert.equal(stillLive[8],1);
     time = 45_001;
+    assert.equal(filtered(app,stillLive.readUInt32LE())[11],1,'declaration expired within the snapshot lifetime');
+    assert.equal(filtered()[8],0);
     assert.equal(service.page(browse, true)[16 + 34], 0);
     assert.equal(status(head(2, 2, 52)), STATUS.ROOM_UNAVAILABLE);
     service.shutdown();

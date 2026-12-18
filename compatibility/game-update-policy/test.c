@@ -15,6 +15,21 @@ int main(void)
     assert(room_game_update_alternate(scarlet) == violet);
     assert(room_game_update_alternate(violet) == scarlet);
     assert(!room_game_update_alternate(mario));
+    const uint64_t diamond = UINT64_C(0x0100000011D90000), pearl = UINT64_C(0x010018E011D92000);
+    assert(room_game_update_alternate(diamond)==pearl && room_game_update_alternate(pearl)==diamond);
+    assert(room_game_update_local_id(diamond,diamond,false,true)==pearl);
+    assert(room_game_update_local_id(pearl,diamond,false,true)==diamond);
+    assert(!room_game_update_local_id(diamond,pearl,false,true)); /* Unsupported shared LCID. */
+    assert(!room_game_update_local_id(diamond,scarlet,false,true));
+    assert(!room_game_update_local_id(diamond,diamond,true,true));
+    assert(!room_game_update_local_id(diamond,0,false,true));
+    assert(room_game_update_local_id(scarlet,violet,false,true)==violet);
+    assert(room_game_updates_incompatible(diamond,"1.2.0","1.1.3"));
+    assert(room_game_updates_incompatible(pearl,"1.1.0","1.2.0"));
+    assert(room_game_updates_incompatible(UINT64_C(0x01001F5010DFA000),"1.0.2","1.1.0"));
+    assert(room_game_updates_incompatible(UINT64_C(0x0100F43008C44000),"1.0.0","1.0.1"));
+    assert(!room_game_updates_incompatible(UINT64_C(0x01008DB008C2C000),"1.3.1","1.3.2"));
+    assert(!room_game_updates_incompatible(UINT64_C(0x010003F003A34000),"1.0.1","1.0.2"));
     assert(room_game_updates_incompatible(mario, "4.0.1", "4.0.0"));
     assert(room_game_updates_incompatible(mario, "3.0.5", "4.0.1"));
     assert(room_game_updates_incompatible(mario, "1.4.0", "1.2.1"));

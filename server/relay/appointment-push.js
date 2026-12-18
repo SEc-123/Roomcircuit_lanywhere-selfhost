@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { RECORD_BYTES } = require('./room-metadata');
+const { familyPair, partnerApp } = require('./game-family');
 
 const CAPABILITY = 4096, SUBSCRIBE = 0x29, PUSH = 0xa9;
 const MAX_APPOINTMENTS = 25, REQUEST_BYTES = 8 + MAX_APPOINTMENTS * 8;
@@ -9,6 +10,11 @@ const REPLY_BYTES = 24 + RECORD_BYTES;
 const MAX_SUBSCRIBERS = 256, MAX_PER_IP = 4, PUSH_QUEUE_LIMIT = 32 * 1024;
 const SESSION_START = 16, SESSION_END = 32;
 const U64_MAX = (1n << 64n) - 1n;
+
+// Only use edition metadata to filter alerts after matching the exact LCID.
+function matchesAppointment(event, game, app) {
+    return event?.game === game && (!app || !event.app || app === event.app || familyPair(game, app, event.app));
+}
 
 function parse(body) {
     if (body.length !== REQUEST_BYTES || body.readUInt32LE(4)) return null;
@@ -83,12 +89,11 @@ function create({ rooms, isEligible, applicationId, summarize, activeAppointment
                 const { delivery, app, bound } = available.get(room);
                 let id;
                 if (bound) {
-                    const exact = events.get(bound);
-                    if (exact?.game === game && (!app || !exact.app || app === exact.app)) id = bound;
+                    if (matchesAppointment(events.get(bound), game, app)) id = bound;
                 } else if (!app) {
                     id = group.first;
                 } else {
-                    id = group.byApp.get(app) ?? group.byApp.get(0n);
+                    id = group.byApp.get(app) ?? group.byApp.get(partnerApp(game, app)) ?? group.byApp.get(0n);
                 }
                 if (!id || !isEligible(room)) continue;
                 // The next shared sweep can resume a large snapshot after
@@ -187,4 +192,4 @@ function create({ rooms, isEligible, applicationId, summarize, activeAppointment
     return { subscribe, roomChanged, rescan, close, shutdown, has: socket => subscribers.has(socket) };
 }
 
-module.exports = { create, parse, CAPABILITY, SUBSCRIBE, PUSH, REQUEST_BYTES };
+module.exports = { create, parse, matchesAppointment, CAPABILITY, SUBSCRIBE, PUSH, REQUEST_BYTES };

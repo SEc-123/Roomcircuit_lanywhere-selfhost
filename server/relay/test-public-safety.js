@@ -457,6 +457,88 @@ test('host scan responses stay on the published game session and BSSID', async t
     assert(replies[0].body.subarray(2, 2 + 0x26).equals(info.subarray(0, 0x26)));
 });
 
+test('public SYNC confirms only a guest admitted to the matching live session', async t => {
+    const port = await launch(t);
+    const host = await new Peer(t, port).connect();
+    const guest = await new Peer(t, port).connect();
+    await host.create(GAME);
+    const waiting = network(GAME, [host], 2);
+    waiting[16] = 42;
+    host.send(T.PUBLISH, waiting);
+    await host.sync();
+    await guest.join(host, GAME);
+    const accepted = network(GAME, [host, guest], 2);
+    accepted[16] = 42;
+    const sync = info => host.send(T.RELAY, Buffer.concat([Buffer.from([guest.index, LDN.SYNC]), info]));
+    sync(waiting);
+    sync(accepted); // The guest is in the snapshot, but not yet admitted by PUBLISH.
+    host.send(T.PUBLISH, accepted);
+    sync(waiting); // A stale snapshot omits the guest.
+    for (const offset of [16, 32]) {
+        const stale = Buffer.from(accepted);
+        stale[offset]++;
+        sync(stale);
+    }
+    sync(accepted);
+    host.send(T.PUBLISH);
+    sync(accepted); // Publication was withdrawn.
+    await host.sync();
+    await guest.sync();
+    const replies = guest.frames.filter(x => x.type === T.RELAY_IN && x.body[1] === LDN.SYNC);
+    assert.equal(replies.length, 1, 'only the current, admitted snapshot may confirm a connection');
+    assert.equal(replies[0].body.readUInt32LE(2 + 0xa8), guest.ip);
+    assert.deepEqual(replies[0].body.subarray(2, 2 + 0x26), accepted.subarray(0, 0x26));
+});
+
+test('manual rooms still support LDN SYNC without a public announcement', async t => {
+    const port = await launch(t);
+    const host = await new Peer(t, port).connect();
+    const guest = await new Peer(t, port).connect();
+    await host.create(0n);
+    await guest.join(host, 0n);
+    const info = network(GAME, [host, guest], 2);
+    host.send(T.RELAY, Buffer.concat([Buffer.from([guest.index, LDN.SYNC]), info]));
+    const sync = await guest.recv(T.RELAY_IN);
+    assert.equal(sync[1], LDN.SYNC);
+    assert.equal(sync.readUInt32LE(2 + 0xa8), guest.ip);
+});
+
+test('only an explicit host rejection releases a detached public guest before grace expires', async t => {
+    const port = await launch(t, { LANYWHERE_GRACE_MS: '30000' });
+    const host = await new Peer(t, port).connect();
+    const guest = await new Peer(t, port).connect();
+    const next = await new Peer(t, port).connect();
+    await host.create(GAME);
+    host.send(T.PUBLISH, network(GAME, [host], 2));
+    await host.sync();
+    await guest.join(host, GAME);
+    host.send(T.PUBLISH, network(GAME, [host, guest], 2));
+    await host.sync();
+    guest.socket.end();
+    await guest.closed;
+    const token = Buffer.alloc(4);
+    token.writeUInt32LE(guest.token);
+    const resume = Buffer.concat([token, host.code]);
+    next.send(T.RESUME, resume);
+    await next.readRoom();
+    assert.equal(next.index, guest.index, 'interrupted station gets the same seat');
+    next.socket.end();
+    await next.closed;
+    const replacement = await new Peer(t, port).connect();
+    host.send(T.RELAY, Buffer.from([guest.index, 5, 1])); // Malformed DISCONNECT.
+    await host.sync();
+    assert.equal(host.frames.some(msg => msg.type === 0x83), false);
+    host.send(T.RELAY, Buffer.from([guest.index, 5]));
+    host.send(T.PUBLISH, network(GAME, [host], 2));
+    await host.sync();
+    replacement.send(T.FIND, u64(GAME));
+    assert.equal((await replacement.recv(T.GROUPS))[0], 1, 'the host explicitly released the detached station');
+    replacement.send(T.RESUME, resume);
+    assert.equal((await replacement.recv(T.ERROR))[0], 5, 'a rejected guest cannot recover its former seat');
+    await replacement.join(host, GAME);
+    assert.equal(replacement.index, guest.index);
+});
+
 test('two local-search clients can recreate rooms past ten attempts on one network', async t => {
     const port = await launch(t, {}, true);
     const players = [await new Peer(t, port).connect(), await new Peer(t, port).connect()];

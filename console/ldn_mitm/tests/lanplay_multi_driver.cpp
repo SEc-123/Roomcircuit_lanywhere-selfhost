@@ -39,7 +39,9 @@ static void Stream(uint64_t epoch,const void*raw,size_t size) {tcpstream::Frame 
  tcpstream::Frame r=f;r.owner=f.owner?0:1;r.data=nullptr;r.size=0;r.source_port=r.destination_port=0;r.seq=0;
  if(f.op==tcpstream::Op::Open){r.op=tcpstream::Op::OpenOk;r.aux=8192;assert(SendFrame(r,epoch));}
  else if(f.op==tcpstream::Op::Data){r.op=tcpstream::Op::Window;r.seq=f.seq+f.size;r.aux=8192;assert(SendFrame(r,epoch));}
- else if(f.op==tcpstream::Op::Fin){r.op=tcpstream::Op::Fin;r.seq=f.seq;r.aux=0;SendFrame(r,epoch);}
+ // The passive receiver only acknowledges data. Its reverse stream has
+ // transmitted zero bytes, independently of the original sender's FIN.
+ else if(f.op==tcpstream::Op::Fin&&!f.owner){r.op=tcpstream::Op::Fin;r.seq=0;r.aux=0;assert(SendFrame(r,epoch));}
 }
 static void Controls() {uint8_t from,kind,b[0x500];ssize_t n;while((n=lanplay::TakeControl(&from,&kind,b,sizeof(b)))>=0){
  Emit("{\"event\":\"control\",\"from\":"+std::to_string(from)+",\"kind\":"+std::to_string(kind)+",\"size\":"+std::to_string(n)+"}");
@@ -60,6 +62,12 @@ int main(int argc,char**argv){assert(argc==2);const unsigned port=std::strtoul(a
  else if(op=="LISTENERS") { receive_twice=true; udp::listeners.Set(64,45000,0,0,false); udp::listeners.Set(65,45000,0,0,false); Emit("{\"event\":\"listeners\"}"); }
  else if(op=="OPEN"){uint32_t dest;unsigned id;cmd>>dest>>id;auto s=lanplay::State();tcpstream::Frame f;f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Open;f.source_port=48000+id;f.destination_port=6500;f.aux=8192;f.data=info.data();f.size=32;const bool ok=SendFrame(f,s.epoch);Emit("{\"event\":\"sentopen\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
  else if(op=="DATA"){uint32_t dest;unsigned id,size;cmd>>dest>>id>>size;auto s=lanplay::State();auto b=Payload(s.address,id,size);tcpstream::Frame f;f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Data;f.seq=seqs[id];f.data=b.data();f.size=b.size();const bool ok=SendFrame(f,s.epoch);if(ok)seqs[id]+=size;Emit("{\"event\":\"sentdata\",\"id\":"+std::to_string(id)+",\"ok\":"+(ok?"true":"false")+"}");}
+ else if(op=="FIN"){
+  uint32_t dest;unsigned id;cmd>>dest>>id;
+  auto s=lanplay::State();tcpstream::Frame f;
+  f.peer=dest;f.id=id;f.nonce=s.epoch;f.op=tcpstream::Op::Fin;f.seq=seqs[id];
+  assert(SendFrame(f,s.epoch));
+ }
  else if(op=="LEAVE"){lanplay::Leave();member_slots.clear();seqs.clear();Snapshot("left");}
  else if(op=="STATE")Snapshot("state");
  else if(op=="QUIT")running=false;

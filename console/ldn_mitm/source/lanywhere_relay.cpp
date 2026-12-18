@@ -3005,6 +3005,9 @@ namespace ams::mitm::lanywhere {
     namespace {
         void AddCachedIdentity(GroupSummaryV2 &group) {
             if (group.title_en[0] || group.title_zh[0]) return;
+            // A missing label must not let a locally installed edition replace
+            // the host AppID, even when both share the same broadcast LCID.
+            if ((group.metadata_flags & 1) && group.application_id && group.application_id != UINT64_MAX) return;
             if (!group.game_id || group.game_id == UINT64_MAX) return;
             GameIdentity identity{};
             // program_id here is an untrusted remote claim. Only the locally
@@ -4571,7 +4574,9 @@ namespace ams::mitm::lanywhere {
     static void FindNodeRoomPage(const NodeRoomsRequest &request, UnifiedPage *page, void *groups, size_t capacity,
                                  bool annotate, bool include_versions) {
         *page = {-1, NODE_LOBBY_END, 0, 0, 0, ListStatusProtocol};
-        if (!groups || capacity < NODE_LOBBY_PAGE_SIZE || request.reserved ||
+        const bool family_filter = include_versions && request.reserved == ROOM_GAME_FAMILY_IPC_FLAG &&
+            room_game_filter_id(request.game_id);
+        if (!groups || capacity < NODE_LOBBY_PAGE_SIZE || (request.reserved && !family_filter) ||
             (request.node_mask >> NODE_SHARED_CAPACITY) || (request.offset && !request.snapshot)) return;
         const size_t output_stride = include_versions ? sizeof(VersionedNodeRoomWire) : sizeof(NodeRoomWire);
         std::memset(groups, 0, output_stride * NODE_LOBBY_PAGE_SIZE);
@@ -4607,11 +4612,13 @@ namespace ams::mitm::lanywhere {
         put32(body, request.offset); put32(body + 4, request.snapshot);
         const bool dynamic = annotate && (caps & NODE_DYNAMIC_CAPABILITY) != 0;
         const u32 wire_mask = dynamic ? request.node_mask : request.node_mask & ((1u << NODE_CATALOG_COUNT) - 1);
-        put64(body + 8, request.game_id); put32(body + 16, wire_mask);
         u8 reply[16 + NODE_LOBBY_PAGE_SIZE * sizeof(VersionedNodeRoomWire)]{};
         count = -1;
         const bool annotations = annotate && (caps & DIRECT_ROOM_CAPABILITY) != 0;
         const bool versioned = include_versions && dynamic && annotations && (caps & ROOM_GAME_VERSION_CAPABILITY);
+        const bool grouped = family_filter && versioned && (caps & ROOM_GAME_FAMILY_CAPABILITY);
+        put64(body + 8, request.game_id);
+        put32(body + 16, wire_mask | (grouped ? ROOM_GAME_FAMILY_WIRE_FLAG : 0u));
         const size_t wire_stride = versioned ? sizeof(VersionedNodeRoomWire) : sizeof(NodeRoomWire);
         const u8 request_type = versioned ? ROOM_GAME_VERSION_LIST_REQUEST :
             dynamic ? NODE_DYNAMIC_LOBBY_REQUEST : annotations ? DIRECT_ROOM_LIST_REQUEST : NODE_LOBBY_REQUEST;
@@ -4649,7 +4656,9 @@ namespace ams::mitm::lanywhere {
                 std::memcmp(summary.code, row.locator.code, sizeof(summary.code)) || row.locator.reserved0 ||
                 !std::all_of(std::begin(row.locator.reserved) + (dynamic && row.node_id >= NODE_CATALOG_COUNT ? 4 : 0),
                              std::end(row.locator.reserved), [](u8 value) { return value == 0; }) ||
-                (request.game_id && request.game_id != summary.game_id)) return;
+                !room_game_filter_accepts(request.game_id, summary.game_id, grouped,
+                    row.node_id >= 2 && row.flags == NodeRoomDirect, summary.metadata_flags,
+                    summary.application_id, summary.program_id)) return;
             if (dynamic && row.node_id >= NODE_CATALOG_COUNT &&
                 (row.flags != NodeRoomDirect || !custom_nodes::PublicIpv4(row.locator.reserved))) return;
             if (row.flags == NodeRoomDirect && row.node_id >= 2 &&

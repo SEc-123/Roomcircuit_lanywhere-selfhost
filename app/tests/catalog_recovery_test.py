@@ -80,6 +80,37 @@ int main(int argc, char **argv)
         assert(have_sword);
     }
     assert(game_catalog_choices(&g_catalog,"宝可梦",0,choices,6,&next)>0);
+    const struct { const char *query; u64 primary, second; } pairs[] = {
+        {"宝可梦朱",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"寶可梦朱紫",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"Pokémon SV",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"寶可夢紫",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"Pokémon Violet",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"Pokemon Scarlet",0x0100A3D008C5C000,0x01008F6008C5E000},
+        {"Pokemon Shield",0x0100ABF008968000,0x01008DB008C2C000},
+        {"寶可夢劍",0x0100ABF008968000,0x01008DB008C2C000},
+        {"宝可夢劍盾",0x0100ABF008968000,0x01008DB008C2C000},
+        {"宝可梦盾",0x0100ABF008968000,0x01008DB008C2C000},
+        {"宝可梦伊布",0x010003F003A34000,0x0100187003A36000},
+        {"LGPE",0x010003F003A34000,0x0100187003A36000},
+        {"Pokemon Eevee",0x010003F003A34000,0x0100187003A36000},
+        {"寶可夢晶燦鑽石",0x0100000011D90000,0x010018E011D92000},
+        {"宝可梦明亮珍珠",0x0100000011D90000,0x010018E011D92000},
+        {"BDSP",0x0100000011D90000,0x010018E011D92000},
+    };
+    for(size_t q=0;q<sizeof(pairs)/sizeof(*pairs);q++){
+        size_t search_offset=0,matches=0;
+        do {
+            found=game_catalog_choices(&g_catalog,pairs[q].query,search_offset,choices,6,&next);
+            if(!search_offset)assert(found&&choices[0].game_id==pairs[q].primary);
+            for(size_t i=0;i<found;i++){
+                if(choices[i].game_id==pairs[q].primary)matches++;
+                assert(choices[i].game_id!=pairs[q].second);
+            }
+            search_offset=next;
+        }while(search_offset!=SIZE_MAX);
+        assert(matches==1);
+    }
     assert(game_catalog_choices(&g_catalog,"no-such-game-000xyz",0,choices,6,&next)==0 && next==SIZE_MAX);
     size_t offset=0,total=0;u64 previous=0;
     do {
@@ -92,7 +123,8 @@ int main(int argc, char **argv)
         }
         assert(next==SIZE_MAX || next>offset);offset=next;
     } while(offset!=SIZE_MAX);
-    assert(total>=g_catalog.title_count && total<=g_catalog.alias_count+g_catalog.title_count);
+    /* One shared choice per pair removes exactly four secondary rows. */
+    assert(total+4==g_catalog.title_count);
     const u64 sword=UINT64_C(0x0100ABF008968000);
     LobbyGroup room={.game_id=sword}; char fallback[128];
     CatalogMatch id=room_catalog_match(&room);

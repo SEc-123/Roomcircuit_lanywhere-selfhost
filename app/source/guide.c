@@ -15,10 +15,10 @@ static const GuidePage pages_zh[] = {
         "在“本地无线”里搜索房间并加入。"
     }, "在房间列表按 ZL+ZR 筛选游戏和地区。" },
     { "游戏内配对", {
-        "两台都开启 RoomCircuit 的本地无线接管。",
-        "在游戏里选本地通信，输入相同连接码。",
-        "两台都在游戏里开始寻找。"
-    }, "适用于宝可梦连接交换等游戏内双人搜索。" },
+        "双方开启 RoomCircuit，按 Y 选择同一节点。",
+        "在游戏里选本地通信和相同玩法。",
+        "如需连接码，填相同的码，再一起搜索。"
+    }, "宝可梦连接交换无需在大厅建房。确认对方名字再交换。" },
     { "游戏密码", {
         "“在大厅分享”会让选房的玩家看到密码。",
         "“隐藏密码”需要玩家向房主获取密码。",
@@ -62,10 +62,10 @@ static const GuidePage pages_en[] = {
         "Search in Local Wireless and join the room."
     }, "Press ZL+ZR by the room list to filter game and region." },
     { "Pair in game", {
-        "Enable RoomCircuit on both consoles.",
-        "Choose local communication and enter the same link code.",
-        "Start searching from the game on both consoles."
-    }, "For in-game pairing such as Pokémon Link Trade." },
+        "Enable RoomCircuit and press Y to pick the same node.",
+        "Choose the same local wireless mode in the game.",
+        "Use the same code if needed, then both start searching."
+    }, "For Pokémon Link Trade, check your partner's name before trading." },
     { "Game passwords", {
         "Share in lobby lets players see the password.",
         "Keep password hidden: players ask the host for it.",

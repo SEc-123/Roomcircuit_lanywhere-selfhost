@@ -459,7 +459,40 @@ static void testPush() {
     assertSubscriptions({1001, 1002});
 }
 
+static void testPairedEditions() {
+    constexpr u64 shared[][3] = {
+        {0x0100ABF008968000, 0x0100ABF008968000, 0x01008DB008C2C000},
+        {0x0100000011D90000, 0x0100000011D90000, 0x010018E011D92000},
+        {0x010003F003A34000, 0x010003F003A34000, 0x0100187003A36000},
+        {0x0100A3D008C5C000, 0x0100A3D008C5C000, 0x01008F6008C5E000},
+        {0x01008F6008C5E000, 0x0100A3D008C5C000, 0x01008F6008C5E000},
+    };
+    for (auto &[lcid, first, second] : shared) {
+        auto watch = event(301);
+        watch.game_id = lcid;
+        auto group = room("PAIR01", lcid, 1, 2, "Paired game", "");
+        group.metadata_flags = 1;
+        for (u64 app : {first, second}) {
+            watch.app_id = app;
+            group.application_id = app == first ? second : first;
+            assert(CanNotify(group, watch, {}));
+            group.room_access = RoomAccessHidden;
+            assert(!CanNotify(group, watch, {}));
+            group.room_access = 0;
+            group.game_id++;
+            assert(!CanNotify(group, watch, {}));
+            group.game_id = lcid;
+            group.application_id = 123;
+            assert(!CanNotify(group, watch, {}));
+            group.metadata_flags = 3; // An unlabeled declaration filled by the local cache.
+            assert(CanNotify(group, watch, {}));
+            group.metadata_flags = 1;
+        }
+    }
+}
+
 int run() {
+    testPairedEditions();
     testBootRestore();
     resetClock(1000000);
     fs::files[LocalePath()] = locale;

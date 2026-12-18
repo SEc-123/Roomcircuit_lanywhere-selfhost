@@ -411,18 +411,19 @@ bool lanywhereOverlayReadGameVersion(u64 application_id, u64 required_lcid, char
         R_FAILED(nsInitialize())) return false;
     const u64 alternate = required_lcid ? room_game_update_alternate(application_id) : 0;
     bool alternate_installed = false;
-    if (alternate && (R_FAILED(nsIsAnyApplicationEntityInstalled(alternate, &alternate_installed)) ||
-                      alternate_installed)) {
+    if (alternate && R_FAILED(nsIsAnyApplicationEntityInstalled(alternate, &alternate_installed))) {
         nsExit();
         return false;
     }
     bool matched = false, installed = false;
-    if (R_SUCCEEDED(nsIsAnyApplicationEntityInstalled(application_id, &installed)) && installed) {
+    const u64 local_id = R_SUCCEEDED(nsIsAnyApplicationEntityInstalled(application_id, &installed)) ?
+        room_game_update_local_id(application_id, required_lcid, installed, alternate_installed) : 0;
+    if (local_id) {
         NsApplicationControlData *control = malloc(sizeof(*control));
         if (control) {
             u64 size = 0;
             if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_StorageOnly,
-                    application_id, control, sizeof(*control), &size)) &&
+                    local_id, control, sizeof(*control), &size)) &&
                 size >= sizeof(control->nacp) && size <= sizeof(*control)) {
                 matched = !required_lcid;
                 for (size_t i = 0; i < sizeof(control->nacp.local_communication_id) / sizeof(u64); ++i)

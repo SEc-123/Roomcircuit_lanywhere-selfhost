@@ -6,6 +6,9 @@ const locator = require('./node-locator');
 const directRoomMetadata = require('./direct-room-metadata');
 const customNodes = require('./custom-node-registry');
 const roomGameVersion = require('./room-game-version');
+const { family } = require('./game-family');
+const FAMILY_CAPABILITY = 1 << 22, FAMILY_MASK = 0x80000000;
+const UNKNOWN_GAME = 0xffffffffffffffffn;
 const CAPABILITY = 32768, CATALOG_REQUEST = 0x32, CATALOG_RESPONSE = 0xb2;
 const REQUEST = 0x33, RESPONSE = 0xb3, REALM_REQUEST = 0x35, REALM_RESPONSE = 0xb5;
 const ANNOTATED_REQUEST = 0x37, ANNOTATED_RESPONSE = 0xb7;
@@ -77,20 +80,34 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
         if (!Buffer.isBuffer(request) || request.length !== 20) return null;
         const offset = request.readUInt32LE(), id = request.readUInt32LE(4), game = request.readBigUInt64LE(8);
         const mask = request.readUInt32LE(16);
-        if (mask & ~allowedMask || (offset && !id)) return null;
+        const grouped = Boolean(mask & FAMILY_MASK);
+        if (grouped && (!withVersions || !annotated || (game >> 56n) !== 1n || (game & 0xfffn))) return null;
+        const nodeMask = (mask & ~FAMILY_MASK) >>> 0;
+        if (nodeMask & ~allowedMask || (offset && !id)) return null;
         const time = now(), sources = source();
+        function directTitle(row) {
+            const node = row.readUInt32LE(336);
+            if (node < 2 || row.readUInt32LE(340) !== DIRECT) return false;
+            const hostIp = row.readUInt32LE(384), identity = row.subarray(344, 382);
+            if (family(metadata.filterTitle(node, hostIp, identity)) !== family(game)) return false;
+            const endpoint = node >= customNodes.FIRST ? [...row.subarray(396, 400)].join('.') : null;
+            return isLive(sources, node, hostIp, identity, endpoint);
+        }
         for (const [key, value] of snapshots)
             if (time - value.at > 30000) snapshots.delete(key);
         let snapshot = id ? snapshots.get(id) : null;
+        // Include the edition flag in the snapshot identity, never the
+        // advertised room ID, locator, or the list of selected nodes.
         const selectedMask = mask;
         if (!id) {
-            const rows = [], selected = nodes.filter(node => selectedMask & (1 << node.id));
+            const rows = [], selected = nodes.filter(node => nodeMask & (1 << node.id));
             for (const node of selected) {
                 for (const item of sources.get(node.provider) || []) {
-                    if (!game || item.summary.readBigUInt64LE(8) === game) {
-                        const row = room(node, item);
-                        if (row) rows.push(row);
-                    }
+                    const raw = item.summary.readBigUInt64LE(8);
+                    const byTitle = grouped && raw === UNKNOWN_GAME;
+                    if (game && raw !== game && !byTitle && !(grouped && family(raw) === family(game))) continue;
+                    const row = room(node, item);
+                    if (row && (!byTitle || directTitle(row))) rows.push(row);
                 }
             }
             rows.sort((a, b) => {
@@ -123,19 +140,30 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
         header[10] = snapshot.total;
         if (offset + rows.length < snapshot.rows.length) header.writeUInt32LE(offset + rows.length, 4);
         if (!annotated) return Buffer.concat([header, ...rows]);
-        const annotatedRows = rows.map(row => {
+        const annotatedRows = [];
+        for (const row of rows) {
             const node = row.readUInt32LE(336), hostIp = row.readUInt32LE(384);
             const identity = row.subarray(344, 382);
             const endpoint = node >= customNodes.FIRST ? [...row.subarray(396, 400)].join('.') : null;
             const direct = row.readUInt32LE(340) === DIRECT && isLive(sources, node, hostIp, identity, endpoint);
             const base = direct ? metadata.decorate(row, node, hostIp, identity) : row;
-            if (!withVersions) return base;
+            // Recheck the lease on cached pages. Never return a closed or
+            // reassigned room as a match based on its previous declaration.
+            if (grouped && row.readBigUInt64LE(8) === UNKNOWN_GAME &&
+                (!direct || base === row || base[34] !== 1 || base.readBigUInt64LE(16) !== base.readBigUInt64LE(24) ||
+                    family(metadata.filterTitle(node, hostIp, identity)) !== family(game))) {
+                const stale = Buffer.alloc(HEADER_BYTES);
+                stale.writeUInt32LE(END, 4);
+                stale[11] = 1;
+                return stale;
+            }
+            if (!withVersions) { annotatedRows.push(base); continue; }
             const version = Buffer.alloc(roomGameVersion.SIZE);
             const text = direct ? metadata.gameVersion(node, hostIp, identity) : node === 0 ?
                 sources.get('self')?.find(item => item.summary.equals(row.subarray(0, 336)))?.gameVersion : null;
             if (text) version.write(text, 0, roomGameVersion.SIZE - 1, 'ascii');
-            return Buffer.concat([base, version]);
-        });
+            annotatedRows.push(Buffer.concat([base, version]));
+        }
         return Buffer.concat([header, ...annotatedRows]);
     }
     return { status, page, exchangeMetadata, enabledMask: hostMask, shutdown: () => {
@@ -143,5 +171,5 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
         metadata.shutdown();
     } };
 }
-module.exports = { create, CAPABILITY, CATALOG_REQUEST, CATALOG_RESPONSE, REQUEST, RESPONSE,
+module.exports = { create, CAPABILITY, FAMILY_CAPABILITY, FAMILY_MASK, CATALOG_REQUEST, CATALOG_RESPONSE, REQUEST, RESPONSE,
     REALM_REQUEST, REALM_RESPONSE, ANNOTATED_REQUEST, ANNOTATED_RESPONSE, ROW_BYTES, HEADER_BYTES, DIRECT, GATEWAY };

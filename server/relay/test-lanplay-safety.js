@@ -100,6 +100,42 @@ function relayFragment(src, dst, id, part, total, pmtu, bytes) {
     f.emit(c, L.P.IPV4_FRAG, relayFragment(sender, receiver, 4, 1, 2, 40, packet.subarray(40)));
     f.emit(c, L.P.IPV4_FRAG, relayFragment(sender, receiver, 4, 0, 2, 40, packet.subarray(0,40)));
     assert.equal(f.data.length, 1);
+    // A 257-byte tail (0x0101) may arrive before a full-sized part.
+    // Try both encodings, including strides that are plausible either way.
+    let id = 500;
+    for (const step of [1024, 1029, 1200]) for (const little of [false, true]) for (const reverse of [false, true]) {
+        const data = Buffer.alloc(step + 257 - 28, ++id & 255);
+        const whole = L.udpPacket(sender, 1234, receiver, 2345, data);
+        const parts = [whole.subarray(0, step), whole.subarray(step)].map((body, index) => {
+            const fragment = relayFragment(sender, receiver, id, index, 2, step, body);
+            if (!little) for (const offset of [8, 12, 14]) fragment.subarray(offset, offset + 2).swap16();
+            return fragment;
+        });
+        if (reverse) parts.reverse();
+        f.data.length = 0;
+        for (const fragment of parts) f.emit(c, L.P.IPV4_FRAG, fragment);
+        assert.equal(f.data.length, 1);
+        assert.deepEqual(f.data[0][2].subarray(4), data);
+    }
+    // All routed copies preserve the same inner broadcast ID. An incomplete
+    // copy must neither deliver early nor consume another console's fragments.
+    const second = receiver + 1, outsider = receiver + 2;
+    f.native.set(second, { socket: { virtual: false }, room });
+    f.native.set(outsider, { socket: { virtual: false }, room: {code:'UVWXYZ'} });
+    f.data.length = 0;
+    const whole = L.udpPacket(sender, 1234, L.BCAST, 2345, Buffer.alloc(48, 0x63));
+    const route = (to, part) => {
+        const inner = ipFragment(L, whole, part ? 24 : 0, part ? 56 : 24, !part, 0x120);
+        f.emit(c, L.P.IPV4_FRAG, relayFragment(sender, to, 700 + part, 0, 1, 1024, inner));
+    };
+    route(receiver, 0); route(second, 1);
+    assert.equal(f.data.length, 0);
+    route(receiver, 1); route(second, 0); route(outsider, 0); route(outsider, 1);
+    assert.deepEqual(f.data.map(item => item[1]), [receiver, second]);
+    for (const delivery of f.data) {
+        assert.equal(delivery[5], true);
+        assert.deepEqual(delivery[2].subarray(4), Buffer.alloc(48, 0x63));
+    }
     f.advance(41000); f.sweep();
     assert.equal(f.gateway.taken(sender), false);
     f.learn(f.endpoint(2), sender); f.data.length = 0;

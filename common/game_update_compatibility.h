@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "game_family.h"
 
 static inline uint32_t room_game_update_number(const char *text)
 {
@@ -28,11 +29,19 @@ static inline uint32_t room_game_update_number(const char *text)
  * alone cannot choose which edition the player will use. */
 static inline uint64_t room_game_update_alternate(uint64_t app_id)
 {
-    switch (app_id) {
-    case UINT64_C(0x0100A3D008C5C000): return UINT64_C(0x01008F6008C5E000);
-    case UINT64_C(0x01008F6008C5E000): return UINT64_C(0x0100A3D008C5C000);
-    default: return 0;
-    }
+    const RoomGameFamily pair = room_game_editions(app_id);
+    if (pair.shared != UINT64_C(0x0100000011D90000) && pair.shared != UINT64_C(0x0100A3D008C5C000))
+        return 0;
+    return app_id == pair.shared ? pair.alternate : pair.shared;
+}
+
+/* A guest must have exactly one known edition installed and its NACP
+ * must still advertise the room LCID. Never infer the host's own edition. */
+static inline uint64_t room_game_update_local_id(uint64_t app_id, uint64_t lcid, bool installed, bool other_installed)
+{
+    if (installed) return other_installed ? 0 : app_id;
+    const uint64_t other = room_game_update_alternate(app_id);
+    return other_installed && room_game_family_pair(lcid, app_id, other) ? other : 0;
 }
 
 /* A true result requires a documented incompatibility. The game still
@@ -48,6 +57,10 @@ static inline bool room_game_updates_incompatible(uint64_t app_id, const char *h
         return newer == ROOM_KNOWN_UPDATE(4, 0, 1) ||
             (newer == ROOM_KNOWN_UPDATE(1, 4, 0) && older <= ROOM_KNOWN_UPDATE(1, 2, 1));
     case UINT64_C(0x01006A800016E000): /* Super Smash Bros. Ultimate */
+    case UINT64_C(0x0100000011D90000): /* Pokémon Brilliant Diamond */
+    case UINT64_C(0x010018E011D92000): /* Pokémon Shining Pearl */
+    case UINT64_C(0x01001F5010DFA000): /* Pokémon Legends: Arceus */
+    case UINT64_C(0x0100F43008C44000): /* Pokémon Legends: Z-A */
     case UINT64_C(0x0100A3D008C5C000): /* Pokémon Scarlet */
     case UINT64_C(0x01008F6008C5E000): /* Pokémon Violet */
         return true;

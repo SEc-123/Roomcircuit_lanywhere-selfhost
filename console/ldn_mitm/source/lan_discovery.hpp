@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <cstring>
 #include "ldn_types.hpp"
+#include "station_filter.hpp"
 #include "lan_protocol.hpp"
 #include "lanywhere_relay.hpp"
 #include "tcp_stream_proxy.hpp"
@@ -127,7 +128,6 @@ namespace ams::mitm::ldn {
     class LANDiscovery {
         public:
             static const int DefaultPort = 11452;
-            static const char *FakeSsid;
             typedef std::function<int(LANPacketType, const void *, size_t)> ReplyFunc;
             typedef std::function<void()> LanEventFunc;
             static const LanEventFunc EmptyFunc;
@@ -155,6 +155,7 @@ namespace ams::mitm::ldn {
             bool roomScanActive = false;
             ScanFilter activeScanFilter{};
             NetworkInfo networkInfo;
+            StationFilter acceptFilter{};
             u16 listenPort;
             os::ThreadType workerThread;
             CommState state;
@@ -192,9 +193,9 @@ namespace ams::mitm::ldn {
             void onSyncNetwork(NetworkInfo *info);
             void onConnect(int new_fd);
             void onDisconnectFromHost();
-            void onNetworkInfoChanged();
+            void onNetworkInfoChanged(bool contentChanged = false);
 
-            void updateNodes();
+            void updateNodes(bool contentChanged = false);
             void resetStations();
             Result getFakeMac(MacAddress *mac);
             Result getNodeInfo(NodeInfo *node, const UserConfig *userConfig, u16 localCommunicationVersion);
@@ -209,6 +210,9 @@ namespace ams::mitm::ldn {
             Result scan(NetworkInfo *networkInfo, u16 *count, ScanFilter filter);
             Result setAdvertiseData(const u8 *data, uint16_t size);
             Result setStationAcceptPolicy(u8 policy);
+            Result rejectStation(u32 address);
+            Result addAcceptFilterEntry(MacAddress address);
+            Result clearAcceptFilter();
             Result createNetwork(const SecurityConfig *securityConfig, const UserConfig *userConfig, const NetworkConfig *networkConfig);
             Result destroyNetwork();
             Result connect(const NetworkInfo *networkInfo, UserConfig *userConfig, u16 localCommunicationVersion);
