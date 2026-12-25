@@ -204,11 +204,14 @@ namespace ams::mitm::ldn {
     }
 
     Result ICommunicationService::Connect(ConnectNetworkData param, const NetworkInfo &data) {
-        LogFormat("ICommunicationService::connect");
+        LogFormat("ldn station.connect.begin");
 
         // Validate the full IPC word before narrowing to the version in NodeInfo.
-        if (param.localCommunicationVersion > INT16_MAX || param.option > 1) return MAKERESULT(0xCB, 32);
-        return lanDiscovery.connect(&data, &param.userConfig, static_cast<u16>(param.localCommunicationVersion));
+        const Result rc = (param.localCommunicationVersion > INT16_MAX || param.option > 1)
+            ? Result(MAKERESULT(0xCB, 32))
+            : lanDiscovery.connect(&data, &param.userConfig, static_cast<u16>(param.localCommunicationVersion));
+        LogFormat("ldn station.connect.done rc=%#x", rc.GetValue());
+        return rc;
     }
 
     void ICommunicationService::onEventFired() {

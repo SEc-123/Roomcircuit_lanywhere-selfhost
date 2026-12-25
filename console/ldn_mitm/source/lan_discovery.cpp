@@ -171,6 +171,13 @@ namespace ams::mitm::ldn {
     }
 
     void LANDiscovery::onSyncNetwork(NetworkInfo *info) {
+        // While joining a relay room, an earlier host snapshot can precede the
+        // one admitting us. Do not wake the game or publish a TCP binding yet.
+        if (this->state == CommState::Station && this->pendingRoomAdmission.guestIp &&
+            !this->pendingRoomAdmission.accepts(*info)) {
+            this->pendingRoomAdmission.sawIntermediate = true;
+            return;
+        }
         const bool update = this->state == CommState::StationConnected;
         if (update) {
             if (std::memcmp(&this->networkInfo, info, sizeof(NetworkInfo)) == 0) return;
@@ -1478,6 +1485,8 @@ namespace ams::mitm::ldn {
         if (R_FAILED(rc)) {
             return rc;
         }
+        if (!myNode.ipv4Address || myNode.ipv4Address == networkInfo->ldn.nodes[0].ipv4Address)
+            return MAKERESULT(ModuleID, 31);
         if (route.discovery.node_id >= 2) {
             // A direct transport gets a new local epoch on each join. A station
             // returning to this host with the same virtual address must still
@@ -1504,7 +1513,10 @@ namespace ams::mitm::ldn {
             // its SYNC. A scanner alone never makes this ownership claim.
             tcpstream::Global().BeginBinding(pending);
         }
+        this->pendingRoomAdmission = {networkInfo->networkId, networkInfo->common.bssid,
+            networkInfo->ldn.nodes[0].ipv4Address, myNode.ipv4Address, localCommunicationVersion};
         if (!lanywhere::SendControl(host, lanywhere::LdnMsg::Connect, &myNode, sizeof(myNode), match)) {
+            this->pendingRoomAdmission = {};
             tcpstream::Global().EndBinding(this->tcpBindingId);
             this->hostMember = -1;
             this->onlineGame = false;
@@ -1520,6 +1532,8 @@ namespace ams::mitm::ldn {
             svcSleepThread(100000000L); // 100ms
         }
         state_lock.lock();
+        const bool sawIntermediate = this->pendingRoomAdmission.sawIntermediate;
+        this->pendingRoomAdmission = {};
         if (this->state != CommState::StationConnected) {
             tcpstream::Global().EndBinding(this->tcpBindingId);
             if (!this->autoRoom && !match && this->state == CommState::Station && this->hostMember == host) {
@@ -1527,9 +1541,13 @@ namespace ams::mitm::ldn {
             }
             this->hostMember = -1;
             this->onlineGame = false;
+            state_lock.unlock();
+            if (sawIntermediate) LogFormat("ldn station.connect.unconfirmed_roster admitted=0");
             return MAKERESULT(ModuleID, 31);
         }
         if (!this->autoRoom && !match) this->ownedGameRoute = route;
+        state_lock.unlock();
+        if (sawIntermediate) LogFormat("ldn station.connect.unconfirmed_roster admitted=1");
         return 0;
     }
 

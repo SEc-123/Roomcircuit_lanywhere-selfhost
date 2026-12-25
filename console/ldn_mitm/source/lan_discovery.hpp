@@ -14,6 +14,7 @@
 #include <cstring>
 #include "ldn_types.hpp"
 #include "station_filter.hpp"
+#include "room_admission.hpp"
 #include "lan_protocol.hpp"
 #include "lanywhere_relay.hpp"
 #include "tcp_stream_proxy.hpp"
@@ -156,6 +157,7 @@ namespace ams::mitm::ldn {
             ScanFilter activeScanFilter{};
             NetworkInfo networkInfo;
             StationFilter acceptFilter{};
+            RoomAdmission pendingRoomAdmission{};
             u16 listenPort;
             os::ThreadType workerThread;
             CommState state;

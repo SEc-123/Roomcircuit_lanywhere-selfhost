@@ -79,10 +79,10 @@ bool SendControl(u8 to,LdnMsg kind,const void*data,size_t bytes,const MatchJoinA
  if(kind==LdnMsg::Connect&&bytes==sizeof(lastGuest))std::memcpy(&lastGuest,data,bytes);
  return SendControl(to,kind,data,bytes);
 }''')
-template = template.replace('#include "ldn_types.hpp"', '#include "ldn_types.hpp"\n#include "station_filter.hpp"')
+template = template.replace('#include "ldn_types.hpp"', '#include "ldn_types.hpp"\n#include "station_filter.hpp"\n#include "room_admission.hpp"')
 template = template.replace('Result initNetworkInfo(){networkInfo={};return 0;}', 'Result initNetworkInfo();')
 template = template.replace(' Result resolveGameLcid(', '''
- StationFilter acceptFilter{};
+ StationFilter acceptFilter{};RoomAdmission pendingRoomAdmission{};
  std::mutex tcpBindingLock;u8 tcpNetworkId[32]{};
  u64 callerProcessId=1,tcpBindingId=1,tcpSessionNonce=0,tcpTransportEpoch=0;
  u32 tcpSelfIp=0;
@@ -108,6 +108,13 @@ namespace sf{int ResultNotSupported(){return 1;}}''')
 direct = slices.function((native / 'lanplay_direct.cpp').read_text(), 'bool MatchesScan(')
 template += '\nnamespace ams::mitm::lanplay { struct DirectFilter { bool scan_has_selection=false,scan_has_filter=true;NodeRoomLocator scan_selection{};uint8_t scan_filter[96]{};'+direct+'}; }\n'
 harness = template + r'''
+// Construct a valid admitted roster, keeping the host in slot zero and allowing
+// the guest to occupy a non-contiguous slot after another guest has left.
+NetworkInfo admit(NetworkInfo info, u32 guest=0xc0a80102) {
+ info.ldn.nodeCountMax=8;info.ldn.nodeCount=2;info.ldn.nodes[0].isConnected=1;
+ info.ldn.nodes[4].isConnected=1;info.ldn.nodes[4].nodeId=4;info.ldn.nodes[4].ipv4Address=guest;
+ return info;
+}
 int main(int argc,char**argv){
  assert(argc==2);
  constexpr u64 program=0x01008f6008c5e000ULL,lcid=0x0100a3d008c5c000ULL;
@@ -228,7 +235,7 @@ int main(int argc,char**argv){
    info.networkId.intentId.localCommunicationId=lcid;
    info.common.bssid.raw[2]=attempt==2?0x39:0x21;
    info.ldn.nodes[0].ipv4Address=0x0a0d0001;info.ldn.nodes[0].localCommunicationVersion=7;
-   physical_step=[&]{game.onSyncNetwork(&info);};
+   physical_step=[&]{auto roster=admit(info);game.onSyncNetwork(&roster);};
    assert(!game.connectRoom(&info,&user,7));physical_step={};
    const auto address=lanywhere::lastGuest.macAddress;
    assert(address.raw[2]==info.common.bssid.raw[2]);
@@ -237,6 +244,38 @@ int main(int argc,char**argv){
    assert(filter.allows(StationFilter::DenyListed,address)==(attempt==2));
   }
   puts("PASS direct station address is stable across attempts and scoped to its host");
+ }else if(!std::strcmp(argv[1],"admission")){
+  for(auto provider:{"self","lanplay-cn-jax"})for(int bad=0;bad<9;++bad)for(bool follows:{false,true}){
+   reset(provider,true);encode({record});LANDiscovery game;game.hostProgramId=program;
+   game.state=CommState::Station;NetworkInfo scanned{};scanned.networkId.intentId.localCommunicationId=lcid;
+   scanned.ldn.nodeCountMax=8;scanned.ldn.nodeCount=1;scanned.ldn.nodes[0].isConnected=1;
+   scanned.ldn.nodes[0].ipv4Address=0x0a0d0001;scanned.ldn.nodes[0].localCommunicationVersion=7;
+   UserConfig user{};int ticks=0;bool premature=false;const int before=lanywhere::notified;
+   physical_step=[&]{
+    ++ticks;
+    if(ticks==1){
+     auto roster=bad==0?scanned:admit(scanned);
+     if(bad==1)++roster.ldn.nodes[4].ipv4Address; // another guest was admitted first
+     if(bad==2)roster.ldn.nodes[4].isConnected=0;
+     if(bad==3)roster.ldn.nodes[0].isConnected=0;
+     if(bad==4)roster.ldn.nodeCount=1; // inconsistent count
+     if(bad==5)++roster.networkId.sessionId.low;
+     if(bad==6)++roster.common.bssid.raw[0];
+     if(bad==7)++roster.ldn.nodes[0].ipv4Address;
+     if(bad==8)++roster.ldn.nodes[0].localCommunicationVersion;
+     game.onSyncNetwork(&roster);
+     premature=game.state!=CommState::Station||game.events!=0;
+    }
+    if(ticks==2&&follows){auto roster=admit(scanned);game.onSyncNetwork(&roster);}
+   };
+   const auto rc=game.connect(&scanned,&user,7);physical_step={};
+   if(premature||(!rc)!=follows||ticks!=(follows?2:30)){
+    std::printf("FAIL relay admission: kind=%d later=%d ticks=%d rc=%d premature=%d\n",bad,follows,ticks,rc,premature);return 1;
+   }
+   assert((game.state==CommState::StationConnected)==follows&&!game.pendingRoomAdmission.guestIp);
+   assert(lanywhere::notified==before+(follows?0:1)&&lanywhere::InRoom());
+  }
+  puts("PASS 36 room-join cases: only the local connected slot admits; stale and intermediate rosters cannot end the wait");
  }else if(!std::strcmp(argv[1],"timeout")){
   for(int kind=0;kind<10;kind++){
    reset("self",true);encode({record});LANDiscovery game;game.hostProgramId=program;
@@ -249,7 +288,7 @@ int main(int argc,char**argv){
     if(kind==1)++lanywhere::current.room_token;
     if(kind==2)game.hostMember=-1; // explicit rejection or host left
     if(kind==4)++lanywhere::current.room_epoch;
-    if(kind>=5)game.onSyncNetwork(&info);
+    if(kind>=5){auto roster=admit(info);game.onSyncNetwork(&roster);}
    };
    auto rc=game.connectRoom(&info,&user,7);physical_step={};
    if(kind>=5){
@@ -277,7 +316,7 @@ int main(int argc,char**argv){
   other.ldn.advertiseDataSize=132;std::memset(other.ldn.advertiseData,0xca,132);
   other.ldn.nodes[1].ipv4Address=0xa0d0001;
   std::strcpy(other.ldn.nodes[1].userName,"Previous peer");
-  game.onSyncNetwork(&other);
+  other=admit(other);game.onSyncNetwork(&other);
   assert(game.state==CommState::StationConnected);
   assert(!game.closeStation());assert(!game.openAccessPoint());
   SecurityConfig sec{};UserConfig user{};NetworkConfig config{};
@@ -324,7 +363,7 @@ int main(int argc,char**argv){
    assert(game.connect(&changed,&user,3)&&effects==before);
    changed=current;++changed.ldn.nodes[0].ipv4Address;
    assert(game.connect(&changed,&user,3)&&effects==before);
-   physical_step=[&]{game.onSyncNetwork(&current);};
+   physical_step=[&]{auto roster=admit(current);game.onSyncNetwork(&roster);};
    assert(!game.connect(&current,&user,3)&&seen_join==lcid&&game.networkInfo.networkId.sessionId.low==18);
    std::memcpy(&connected_id,game.tcpNetworkId,sizeof(connected_id));
    assert(connected_id.sessionId==current.networkId.sessionId);
@@ -379,11 +418,11 @@ with tempfile.TemporaryDirectory(prefix='ldn-input-contract-') as temp:
         str(cpp),str(native/'ldn_types.cpp'),'-o',str(binary)
     ],check=True,timeout=40)
     results=[]
-    for case in ('scan','advertise','network','turns','rescan','sync','ssid','station','timeout'):
+    for case in ('scan','advertise','network','turns','rescan','sync','ssid','station','timeout','admission'):
         completed=subprocess.run([str(binary),case],capture_output=True,text=True,timeout=10)
         print(completed.stdout,end='');print(completed.stderr,end='')
         results.append({'case':case,'passed':completed.returncode==0,'exit_code':completed.returncode,'output':completed.stdout+completed.stderr})
-inputs = [native / name for name in ('lan_discovery.cpp', 'lanywhere_relay.cpp', 'lanplay_direct.cpp', 'public_scan_pages.hpp', 'station_filter.hpp', 'ldn_types.cpp', 'ldn_types.hpp')]
+inputs = [native / name for name in ('lan_discovery.cpp', 'lanywhere_relay.cpp', 'lanplay_direct.cpp', 'public_scan_pages.hpp', 'station_filter.hpp', 'room_admission.hpp', 'ldn_types.cpp', 'ldn_types.hpp')]
 report={'source_sha256':hashlib.sha256(source.encode()).hexdigest(),
         'source_files_sha256':{str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs},
         'scope':'actual native entry/filter functions with controlled filesystem and transport boundaries',

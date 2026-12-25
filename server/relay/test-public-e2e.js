@@ -297,6 +297,34 @@ async function run(step) {
             return peer;
         }
 
+        await step('private-and-public-roster-admission-boundary', async () => {
+            // In a private relay room, being a room member is independent from
+            // being admitted to the game's LDN network. Exercise the exact
+            // normal roster transition that the joining client must handle.
+            for (const isPrivate of [true, false]) {
+                const host = await open('Island'), guest = await open('Visitor');
+                const roomGame = isPrivate ? 0n : GAME;
+                try {
+                    await host.create(roomGame);
+                    const before = networkInfo([host], 8);
+                    if (!isPrivate) await host.publish(before);
+                    assert.equal(await guest.join(host.code, { game: roomGame }), 2);
+                    guest.relay(host.index, LDN.CONNECT, nodeInfo(guest));
+                    await host.ldn(guest, LDN.CONNECT);
+                    host.relay(guest.index, LDN.SYNC, before);
+                    const after = networkInfo([host, guest], 8);
+                    if (!isPrivate) await host.publish(after);
+                    host.relay(guest.index, LDN.SYNC, after);
+                    if (isPrivate) assertNetworkInfo(await guest.ldn(host, LDN.SYNC), [host], 8);
+                    // For a public room the first delivered SYNC already admits
+                    // the visitor. TCP ordering makes this a positive assertion.
+                    assertNetworkInfo(await guest.ldn(host, LDN.SYNC), [host, guest], 8);
+                } finally {
+                    guest.close(); host.close();
+                }
+            }
+        });
+
         const [host, guest1, guest2, guest3, otherHost, otherGuest, finder] = await Promise.all(
             ['Harbor', 'Robin', 'Maple', 'Willow', 'Summit', 'Aspen', 'Juniper'].map(open));
         await step('discover-strangers-by-game', async () => {
