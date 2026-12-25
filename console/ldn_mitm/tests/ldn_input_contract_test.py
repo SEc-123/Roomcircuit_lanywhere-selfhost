@@ -73,13 +73,16 @@ bool DisconnectManualStation(const GameRoute&r,u8 host,u32 ip,bool confirmed){
 }
 bool MatchJoinPending(const MatchJoinAttempt&){return true;}
 bool CaptureTcpTransport(u64*,u32*,u32*){return false;}
-int MemberOfIp(u32 ip){return ip==0x0a0d0001?3:-1;}
+int MemberOfIp(u32 ip){return ip==0x0a0d0001?3:ip==0x0a0d0002?4:-1;}
+static u32 fixture_ip=0xc0a80102;static bool fail_connect_send=false;
 static ldn::NodeInfo lastGuest{};
 bool SendControl(u8 to,LdnMsg kind,const void*data,size_t bytes,const MatchJoinAttempt*){
+ if(kind==LdnMsg::Connect&&fail_connect_send)return false;
  if(kind==LdnMsg::Connect&&bytes==sizeof(lastGuest))std::memcpy(&lastGuest,data,bytes);
  return SendControl(to,kind,data,bytes);
 }''')
 template = template.replace('#include "ldn_types.hpp"', '#include "ldn_types.hpp"\n#include "station_filter.hpp"\n#include "room_admission.hpp"')
+template = template.replace('n->ipv4Address=0xc0a80102;', 'n->ipv4Address=lanywhere::fixture_ip;')
 template = template.replace('Result initNetworkInfo(){networkInfo={};return 0;}', 'Result initNetworkInfo();')
 template = template.replace(' Result resolveGameLcid(', '''
  StationFilter acceptFilter{};RoomAdmission pendingRoomAdmission{};
@@ -276,6 +279,37 @@ int main(int argc,char**argv){
    assert(lanywhere::notified==before+(follows?0:1)&&lanywhere::InRoom());
   }
   puts("PASS 36 room-join cases: only the local connected slot admits; stale and intermediate rosters cannot end the wait");
+ }else if(!std::strcmp(argv[1],"retry")){
+  for(int failure=0;failure<3;++failure){
+   reset("self",true);encode({record});LANDiscovery game;game.hostProgramId=program;
+   game.state=CommState::Station;UserConfig user{};NetworkInfo old{};
+   lanywhere::fixture_ip=0xc0a80102;old.networkId.intentId.localCommunicationId=lcid;
+   old.networkId.sessionId.low=17;old.ldn.nodeCountMax=8;old.ldn.nodeCount=1;
+   old.ldn.nodes[0].isConnected=1;old.ldn.nodes[0].ipv4Address=0x0a0d0001;
+   old.ldn.nodes[0].localCommunicationVersion=7;
+   int ticks=0;physical_step=[&]{
+    ++ticks;game.onSyncNetwork(&old);
+    if(failure==1)game.hostMember=-1; // worker processed host's explicit rejection
+   };
+   lanywhere::fail_connect_send=failure==2;
+   assert(game.connect(&old,&user,7)!=0);physical_step={};lanywhere::fail_connect_send=false;
+   assert(ticks==(failure==2?0:failure==1?1:30)&&game.state==CommState::Station);
+   assert(!game.pendingRoomAdmission.guestIp&&!game.onlineGame&&game.hostMember==-1);
+   lanywhere::current.room_epoch++;lanywhere::current.room_token++;
+   lanywhere::fixture_ip=0xc0a80103;NetworkInfo next=old;
+   next.networkId.sessionId.low++;next.ldn.nodes[0].ipv4Address=0x0a0d0002;
+   ticks=0;physical_step=[&]{
+    ++ticks;
+    auto roster=ticks==1?admit(old):admit(next,ticks==2?0xc0a80102:lanywhere::fixture_ip);
+    game.onSyncNetwork(&roster);game.onSyncNetwork(&roster); // duplicate both old and current updates
+    if(ticks<=2)assert(game.state==CommState::Station&&!game.events);
+   };
+   assert(game.connect(&next,&user,7)==0&&ticks==3);physical_step={};
+   assert(!game.pendingRoomAdmission.guestIp&&game.hostMember==4&&game.state==CommState::StationConnected);
+   assert(!game.disconnect()&&game.state==CommState::Station&&game.hostMember==-1&&!game.pendingRoomAdmission.guestIp);
+   assert(!game.closeStation()&&!game.openStation()&&!game.pendingRoomAdmission.guestIp);
+  }
+  puts("PASS same service retries after timeout, rejection and send failure; old session/guest and duplicates are not admission");
  }else if(!std::strcmp(argv[1],"timeout")){
   for(int kind=0;kind<10;kind++){
    reset("self",true);encode({record});LANDiscovery game;game.hostProgramId=program;
@@ -418,7 +452,7 @@ with tempfile.TemporaryDirectory(prefix='ldn-input-contract-') as temp:
         str(cpp),str(native/'ldn_types.cpp'),'-o',str(binary)
     ],check=True,timeout=40)
     results=[]
-    for case in ('scan','advertise','network','turns','rescan','sync','ssid','station','timeout','admission'):
+    for case in ('scan','advertise','network','turns','rescan','sync','ssid','station','timeout','retry','admission'):
         completed=subprocess.run([str(binary),case],capture_output=True,text=True,timeout=10)
         print(completed.stdout,end='');print(completed.stderr,end='')
         results.append({'case':case,'passed':completed.returncode==0,'exit_code':completed.returncode,'output':completed.stdout+completed.stderr})

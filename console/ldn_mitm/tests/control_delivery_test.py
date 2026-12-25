@@ -172,6 +172,33 @@ int main(){
   const auto sentBefore= lanywhere::sent;
   assert(!host.rejectStation(1)&&host.stationCount()==0&&lanywhere::sent==sentBefore);
   cases++;
+  // The entry fixture verifies the terminal state of a timed-out/cancelled
+  // connect. Follow it here through the actual relay/direct queues and worker.
+  lanywhere::Reset(direct);
+  {
+   auto old=Info(42,17),next=Info(42,18);
+   old.ldn.nodes[0].isConnected=next.ldn.nodes[0].isConnected=1;
+   old.ldn.nodes[0].ipv4Address=1;next.ldn.nodes[0].ipv4Address=4;
+   old.ldn.nodes[5].isConnected=next.ldn.nodes[5].isConnected=1;
+   old.ldn.nodes[5].ipv4Address=2;next.ldn.nodes[5].ipv4Address=3;
+   LANDiscovery retry;Visitor(retry,old);
+   retry.onlineGame=false;retry.hostMember=-1;retry.pendingRoomAdmission={};
+   for(int i=0;i<2;i++)lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&old,sizeof(old));
+   retry.pollRoom();
+   assert(retry.state==CommState::Station&&!retry.notifications&&lanywhere::Pending()==2);
+   Visitor(retry,next);retry.hostMember=4;
+   retry.pendingRoomAdmission={next.networkId,next.common.bssid,4,3,7};
+   lanywhere::Queue(4,lanywhere::LdnMsg::Sync,&old,sizeof(old)); // prior session, new sender
+   lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&next,sizeof(next)); // prior sender, new session
+   auto waiting=next;waiting.ldn.nodes[5].ipv4Address=2;
+   lanywhere::Queue(4,lanywhere::LdnMsg::Sync,&waiting,sizeof(waiting));
+   retry.pollRoom();
+   assert(retry.state==CommState::Station&&!retry.notifications&&lanywhere::Pending()==4);
+   for(int i=0;i<2;i++)lanywhere::Queue(4,lanywhere::LdnMsg::Sync,&next,sizeof(next));
+   retry.pollRoom();
+   assert(retry.state==CommState::StationConnected&&retry.notifications>0&&lanywhere::Pending()==4);
+   cases++;
+  }
   // A disconnect changes the selector immediately. Later SYNC cannot revive it.
   lanywhere::Reset(direct);Visitor(visitor,info);visitor.state=CommState::StationConnected;
   lanywhere::Queue(0,lanywhere::LdnMsg::Disconnect,nullptr,0);
