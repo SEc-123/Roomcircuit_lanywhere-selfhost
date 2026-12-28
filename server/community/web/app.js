@@ -1,3 +1,4 @@
+import {gameArt} from './game-art.js';
 import {icons} from './icons.js';
 import * as chats from './chat.js';
 import * as plans from './plans.js';
@@ -31,9 +32,7 @@ function matchGames(term=''){
 }
 function art(obj){
     const name=normalize(gameName(obj)+' '+(known(obj)?.en||''));
-    const sym=[[/mariokart|卡丁车/,'flag-triangle-right',0],[/pokemon|宝可梦/,'orbit',1],[/animalcrossing|动物森友/,'leaf',2],[/dyinglight|光芒/,'sunset',3],[/clubhouse|世界游戏/,'dices',4],[/splatoon|斯普拉/,'paintbrush',1],[/party|派对/,'party-popper',3],[/minecraft|我的世界/,'boxes',2],[/luigi|路易吉/,'ghost',2]].find(([re])=>re.test(name));
-    const n=Array.from(obj?.game||name).reduce((v,c)=>(v*31+c.charCodeAt(0))%97,1);
-    return `<span class="rc-game-art art-${sym?sym[2]:n%5}">${icon(sym?sym[1]:['gamepad-2','rocket','swords','joystick','trophy','puzzle'][n%6],25)}</span>`;
+    return gameArt(name,obj?.app||obj?.game);
 }
 function date(seconds) {
     const v=new Date(seconds*1000), today=new Date(), tomorrow=new Date();
@@ -216,6 +215,7 @@ function back(fallback='hall'){
     if(history.state?.rc)history.back();
     else{history.replaceState(null,'','/#'+fallback);navigate();}
 }
+let previousBrand='',previousTabs='';
 function chromeUI(){
     if(!state.me||!page)return;
     const nav=$('nav'),mast=$('mast');
@@ -226,10 +226,17 @@ function chromeUI(){
     const can=state.online&&onlineWS;
     const total=(state.social?.incoming?.length||0)+(state.social?.conversations||[]).reduce((n,c)=>n+(c.muted||c.channel==='hall'?0:c.unread||0),0);
     const hallUnread=state.social?.conversations?.find(c=>c.channel==='hall'&&!c.muted)?.unread||0;
-    mast.innerHTML=`<div class="brand"><img src="/logo.svg" width="31" height="31" alt="">RoomCircuit<i class="live-dot ${can?'up':''}" aria-label="${can?t('已连接','Connected'):t('正在连接','Connecting')}"></i></div>
+    const focused=document.activeElement;
+    const active=focused?.closest('#nav, #mast');
+    const brand=`<div class="brand"><img src="/logo.svg" width="27" height="27" alt="">RoomCircuit<i class="live-dot ${can?'up':''}" aria-label="${can?t('已连接','Connected'):t('正在连接','Connecting')}"></i></div>
     <button data-go="devices" aria-label="${t('我的主机','My consoles')}" class="iconbtn">${icon('gamepad-2',22)}${state.devices?.length?'<i class="linked"></i>':''}</button>
     <button data-go="alerts" aria-label="${t('通知','Notifications')}" class="iconbtn">${icon('bell',21)}${badge(count)}</button>`;
-    nav.innerHTML=[['hall','layout-grid',t('房间','Rooms')],['plan','calendar-days',t('约局','Plans')],['chat','messages-square',t('大厅','Chat'),hallUnread],['messages','mail',t('消息','Inbox'),total],['settings','settings-2',t('设置','Settings')]].map(([k,i,n,b])=>`<button data-go="${k}" ${k===path?'aria-current="page"':''}><span>${icon(i,21)}${badge(b)}</span>${n}</button>`).join('');
+    const tabs=[['hall','panels-top-left',t('房间','Rooms')],['plan','calendar-days',t('约局','Plans')],['chat','messages-square',t('大厅','Chat'),hallUnread],['messages','inbox',t('消息','Inbox'),total],['settings','settings',t('设置','Settings')]].map(([k,i,n,b])=>`<button data-go="${k}" ${k===path?'aria-current="page"':''}><span>${icon(i,21)}${badge(b)}</span>${n}</button>`).join('');
+    // A heartbeat must not steal focus or cancel a tap on the navigation.
+    if(brand!==previousBrand){mast.innerHTML=brand;previousBrand=brand;}
+    if(tabs!==previousTabs){nav.innerHTML=tabs;previousTabs=tabs;}
+    if(active && !focused.isConnected && !active.hidden)
+        active.querySelector('[data-go="'+focused.dataset.go+'"]')?.focus({preventScroll:true});
 }
 function renderPage(){
     if(!state.me)return;

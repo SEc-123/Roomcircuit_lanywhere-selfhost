@@ -423,9 +423,9 @@ function mountMessages(ctx) {
     root.classList.add('cc', 'cc-messages');
     const update = () => {
         const {incoming, conversations} = social(ctx);
-        const shortcuts = el('div', 'cc-shortcuts',
-            button('cc-shortcut', () => ctx.go('friends'), icon(ctx, 'users'), t('好友', 'Friends'), count(incoming.length)),
-            button('cc-shortcut', () => ctx.go('alerts'), icon(ctx, 'bell'), t('通知', 'Alerts'), count(ctx.state.push.unread)));
+        const friends = button('cc-shortcut', () => ctx.go('friends'), icon(ctx, 'users', 18),
+            t('好友', 'Friends'), count(incoming.length));
+        const header = el('div', 'cc-bar', el('h1', '', t('消息', 'Messages')), friends);
         const rows = conversations.map(({channel, peer, lastMessage, unread, muted}) => {
             const card = groupCard(channel);
             const obj = resolve(ctx, card);
@@ -445,7 +445,8 @@ function mountMessages(ctx) {
             if (muted) row.setAttribute('aria-label', title + t('，已静音，', ', muted, ') + summary + ' · ' + unread);
             return row;
         });
-        root.replaceChildren(el('h1', '', t('消息', 'Messages')), shortcuts, ...rows);
+        root.replaceChildren(header, ...rows);
+        if (!rows.length) root.append(blank(t('暂无消息', 'No messages yet')));
     };
     update();
     return {update, destroy() {}};

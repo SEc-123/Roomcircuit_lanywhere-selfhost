@@ -280,7 +280,7 @@ function actions(ctx, event, busy, detail) {
     const going = event.going ? t('已约', 'Going') : t('我也来', 'Join');
     const remind = event.remind ? t('已开提醒', 'Alerts on') : t('开房提醒', 'Room alert');
     return `<div class="pl-actions">
-        <button type="button" class="pl-button pl-primary" data-act="going" aria-pressed="${event.going}"
+        <button type="button" class="pl-button" data-act="going" aria-pressed="${event.going}"
             ${busy ? 'disabled' : ''} title="${event.going ? t('退出约局', 'Leave plan') : going}">
             ${icon(event.going ? (detail ? 'minus' : 'check') : 'plus', 17)}${detail && event.going ? t('退出约局', 'Leave') : going}
         </button>
@@ -335,16 +335,21 @@ function versionControl(ctx, event, editing, busy) {
 
 function summary(ctx, event, current, detail, mine) {
     const { t, esc } = ctx;
+    // ctx.date ends with a 24-hour clock. The localized day may contain spaces.
+    const stamp = ctx.date(event.starts);
+    const split = stamp.lastIndexOf(' ');
+    const day = esc(stamp.slice(0, split));
+    const clock = esc(stamp.slice(split + 1));
     return `<span class="pl-summary">
         <span class="pl-when">
-            <time datetime="${new Date(event.starts * 1000).toISOString()}">${esc(ctx.date(event.starts))}</time>
+            <time datetime="${new Date(event.starts * 1000).toISOString()}"><span>${day}</span> <strong>${clock}</strong></time>
             ${event.starts <= current ? `<span class="pl-live">${t('已开始', 'Started')}</span>` : ''}
         </span>
+        <span class="pl-title">${detail ? ctx.art(event) : ''}<strong>${esc(ctx.gameName(event))}</strong></span>
         <span class="pl-stats">
             <span>${t(event.goingCount + ' 人想玩', event.goingCount + ' interested')}</span>
             <span class="${event.interested ? 'pl-active' : ''}">${t(event.interested + ' 人就绪', event.interested + ' ready')}</span>
         </span>
-        <span class="pl-title">${detail ? ctx.art(event) : ''}<strong>${esc(ctx.gameName(event))}</strong></span>
         ${versionSummary(ctx, event, detail, mine)}
     </span>`;
 }

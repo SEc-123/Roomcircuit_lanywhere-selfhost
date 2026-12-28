@@ -185,12 +185,15 @@ async function pair(site, page, user) {
 
 async function follow(site, a, b) {
     await Promise.all([a, b].map(page => page.goto(site.origin + '/#hall')));
+    const emptyArt = a.locator('.rc-empty img');
+    await emptyArt.waitFor();
+    assert.ok(await emptyArt.evaluate(async image => { await image.decode(); return image.naturalWidth > 0; }));
     await a.locator('#view > .frame > .split [data-act=games]').click();
     await a.locator('input[type=search]').fill('紫');
     for (const action of ['follow', 'want']) {
         const choice = '[data-act=' + action + '][data-id="' + GAME + '"]';
         await a.locator(choice).click();
-        await a.locator(choice + '.selected:enabled').waitFor();
+        await a.locator(choice + '.selected:enabled[aria-pressed=true]').waitFor();
     }
     await b.getByText('1 waiting', { exact: true }).waitFor();
     await Promise.all([fits(a), fits(b)]);
@@ -291,6 +294,11 @@ async function room(site, a, b, id) {
         await press(page, 'room');
         await page.locator('.detail-stat strong').filter({ hasText:'3.0.1' }).waitFor();
         await page.locator('.rc-host').filter({ hasText: peer.name }).waitFor();
+        const how = page.locator('.rc-steps');
+        assert.equal(await how.evaluate(el => el.open), false);
+        await how.locator('summary').click();
+        await how.locator('p').getByText(/0\.9\.26/).waitFor();
+        await how.locator('summary').click();
         await fits(page);
     }));
     assert.equal(a.url(), b.url());
@@ -365,7 +373,8 @@ async function checkShell(page) {
     assert.equal(manifest.display, 'standalone');
     assert.equal(manifest.start_url, '/');
     assert.deepEqual(icons, ['192x192', '512x512']);
-    assert.ok(paths.includes('/') && paths.includes('/app.js') && paths.includes('/version.js'));
+    assert.ok(paths.includes('/') && paths.includes('/app.js') && paths.includes('/version.js') &&
+        paths.includes('/game-art.js') && paths.includes('/waiting.svg'));
     assert.equal(paths.some(path => path.startsWith('/api/')), false, 'No account or chat data in shell cache');
 }
 

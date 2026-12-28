@@ -108,8 +108,8 @@ function account(ctx) {
     function fields(action) {
         mode = action;
         const register = action === 'register', signIn = action === 'login';
-        const hint = register ? t('保留当前访客的好友、消息和已绑定主机，以后可在其他设备登录。', 'Keep your friends, messages and linked consoles. Sign in from other devices.')
-            : signIn ? t('访客资料与已有账号分开保存。退出后可回到当前访客身份。', 'Your guest data stays separate. Sign out to return to this guest profile.')
+        const hint = register ? t('保存后可在其他设备登录，保留好友、消息和已绑定主机。', 'Keep your friends, messages and linked consoles. Sign in from other devices.')
+            : signIn ? t('访客资料单独保留，退出登录后可恢复。', 'Your guest data stays separate. Sign out to return to this guest profile.')
                 : t('修改密码会退出其他设备，解绑所有 Switch，并关闭所有设备的推送。', 'Changing your password signs out other sessions, unlinks all consoles and turns off push on every device.');
         for (const button of body.querySelectorAll('.rcs-tabs button')) {
             button.setAttribute('aria-pressed', String(button.dataset.auth === action));
@@ -165,22 +165,22 @@ function account(ctx) {
 }
 
 function switchRequirement(t) {
-    return t('Switch 需安装 RoomCircuit 0.9.26 或更高版本。旧版可在应用内选择「更新」在线升级。',
-        'Your Switch needs RoomCircuit 0.9.26 or later. Select Update in the app to upgrade online.');
+    return t('Switch 需安装 RoomCircuit 0.9.26 或更高版本。旧版请在应用内选「更新」在线升级。',
+        'Requires RoomCircuit 0.9.26 or later on Switch. Select Update in the app to upgrade online.');
 }
 
 function devices(ctx) {
     const {body, find, state, t, icon, esc, date, signal} = ctx;
     body.innerHTML = `<div class="rcs-devices"></div>
-        <div class="rcs-group rcs-guide">
-            ${icon('qr-code', 26)}<h2>${t('绑定 Switch', 'Link a Switch')}</h2>
+        <section class="rcs-guide">
+            <h2>${t('绑定 Switch', 'Link a Switch')}</h2>
             <p class="rcs-hint">${switchRequirement(t)}</p>
             <ol>
-                <li>${t('在 Switch 的 RoomCircuit 大厅按下右摇杆（RS），或点「手机」。', 'In the RoomCircuit lobby, press the right stick (RS) or tap Phone.')}</li>
-                <li>${t('用手机相机扫码，选择要绑定的身份。', 'Scan with your phone camera and check your profile.')}</li>
-                <li>${t('核对两边的六位数字，一致后在 Switch 上确认。', 'Match the six digits on both screens, then confirm on your Switch.')}</li>
+                <li>${t('在 RoomCircuit 大厅按下右摇杆（RS），或点「手机」。', 'In the RoomCircuit lobby, press the right stick (RS) or tap Phone.')}</li>
+                <li>${t('用手机相机扫码，确认绑定身份。', 'Scan with your phone camera and check your profile.')}</li>
+                <li>${t('核对两边的名字和六位数字，一致后在 Switch 上确认。', 'Confirm on your Switch only if the names and all six digits match.')}</li>
             </ol>
-        </div>`;
+        </section>`;
     const list = find('.rcs-devices');
     let removing = false;
     function render() {
@@ -192,8 +192,7 @@ function devices(ctx) {
                     <small>${t('最近在线', 'Last seen')} ${esc(date(item.lastSeenAt / 1000))}</small>
                 </span>
                 <button type="button" data-index="${i}" class="rcs-text rcs-danger">${t('解绑', 'Unlink')}</button>
-            </div>`).join('')}</div>
-            <p class="rcs-hint">${t('从房间详情发送邀请，在 Switch 上查看并选择是否加入。', 'Send an invite from a room and review it on your Switch.')}</p>`
+            </div>`).join('')}</div>`
             : `<p class="rcs-empty">${t('还没有绑定主机', 'No linked consoles')}</p>`;
         for (const button of list.querySelectorAll('button')) {
             const device = devices[button.dataset.index];
@@ -221,6 +220,7 @@ function devices(ctx) {
 function pairing(ctx) {
     const {body, find, path, t, icon, api, esc, signal} = ctx;
     const nonce = path.slice(5);
+    const startLabel = t('开始配对', 'Start pairing'), cancelLabel = t('取消配对', 'Cancel pairing');
     let timer, clock, request = 0, current, deadline;
     function stop() {
         ++request;
@@ -254,9 +254,9 @@ function pairing(ctx) {
                 <h2>${t('在 Switch 上确认', 'Confirm on your Switch')}</h2>
                 <bdi>${esc(result.name)}</bdi>
                 <strong class="rcs-digits" dir="ltr">${esc(result.check)}</strong>
-                <p>${t('请核对两边的名字和六位数字。完全一致时，才在 Switch 上确认。', 'Check the name and all six digits. Confirm on your Switch only if they match.')}</p>
+                <p>${t('两边的名字和六位数字完全一致时再确认。', 'Confirm only if the names and all six digits match.')}</p>
                 <div class="rcs-clock" role="timer"></div><small role="status"></small>
-                <button type="button" class="rcs-secondary">${t('取消配对', 'Cancel pairing')}</button>
+                <button type="button" class="rcs-secondary">${cancelLabel}</button>
             </div>`;
             find('.rcs-secondary').onclick = () => run('cancel');
             clock = setInterval(tick, 1000);
@@ -270,7 +270,10 @@ function pairing(ctx) {
         clearTimeout(timer);
         const sequence = ++request;
         const button = find('.rcs-pair button');
-        if (action !== 'status') button.disabled = true;
+        if (action !== 'status') {
+            button.disabled = true;
+            button.textContent = action === 'claim' ? t('正在配对…', 'Pairing…') : t('正在取消…', 'Cancelling…');
+        }
         try {
             const result = await api('device.' + action, action === 'claim' ? {nonce} : {claim: current.claim});
             if (signal.aborted || sequence !== request) return;
@@ -301,7 +304,10 @@ function pairing(ctx) {
                 if (action === 'cancel') timer = setTimeout(() => run('status'), 3000);
             }
         } finally {
-            if (sequence === request) button.disabled = false;
+            if (sequence === request && button.isConnected && button.disabled) {
+                button.disabled = false;
+                button.textContent = current ? cancelLabel : startLabel;
+            }
         }
     }
 
@@ -310,12 +316,11 @@ function pairing(ctx) {
         return;
     }
     body.innerHTML = `<div class="rcs-pair">
-        ${icon('qr-code', 40)}
         <h2>${t('确认绑定身份', 'Check your profile')}</h2>
         ${profile(ctx)}
         <p>${switchRequirement(t)}</p>
-        <p>${t('只扫描自己 Switch 上的二维码。绑定后可向这台主机发送房间邀请。', 'Scan only your own Switch. Once linked, it can receive your room invites.')}</p>
-        <button type="button" class="rcs-primary">${t('开始配对', 'Start pairing')}</button>
+        <p>${t('请只扫描自己 Switch 上的二维码。', 'Only scan QR codes on your own Switch.')}</p>
+        <button type="button" class="rcs-primary">${startLabel}</button>
         ${ctx.state.me.guest ? `<button type="button" class="rcs-text" data-go="account">${t('保存账号或登录', 'Save account or sign in')}</button>` : ''}
     </div>`;
     find('.rcs-primary').onclick = () => run('claim');
@@ -354,7 +359,7 @@ function alerts(ctx) {
             <button type="button" class="rcs-row rcs-alert" data-index="${i}" data-notice="${esc(String(item.id))}">
                 ${item.readAt == null ? `<span class="rcs-dot" aria-label="${t('未读', 'Unread')}"></span>` : ''}
                 <span class="rcs-grow"><strong>${esc(item.title)}</strong>
-                    ${item.count > 1 ? `<span class="rcs-badge">${esc(String(item.count))}</span>` : ''}
+                    ${item.count > 1 ? `<span class="rcs-badge">×${esc(String(item.count))}</span>` : ''}
                     <small>${esc(item.body)}</small><small>${esc(date(item.createdAt / 1000))}</small>
                 </span>
                 ${alertPath(item.url) ? icon('chevron-right', 17) : ''}
@@ -442,7 +447,8 @@ function settings(ctx) {
         `<span class="rcs-count"></span>${icon('chevron-down', 18)}`)}</summary>`;
     body.innerHTML = `<div class="rcs-group">
             ${profile(ctx, true)}
-            ${link('devices', 'gamepad-2', t('我的主机', 'My consoles') + `<small>${switchRequirement(t)}</small>`)}
+            ${link('devices', 'gamepad-2', t('我的主机', 'My consoles') +
+                `<small>${t('需 0.9.26 及以上，可在线升级', 'Requires 0.9.26 or later')}</small>`)}
             ${link('alerts', 'bell', t('通知中心', 'Notifications'))}
         </div>
         <h2>${t('通用', 'General')}</h2>
@@ -458,7 +464,7 @@ function settings(ctx) {
                 '<button type="button" class="rcs-text" disabled></button>')}</div>
             <button class="rcs-row rcs-probe" type="button" hidden>${row('bell-dot',t('测试本机推送','Test this device'),icon('send',18))}</button>
             <label class="rcs-row">${row('bell-ring', t('账号提醒', 'Account alerts') +
-                `<small>${t('关闭后保留通知记录，停止推送和新增未读标记。', 'When off, keep history without new badges or pushes.')}</small>`, toggle('enabled'))}</label>
+                `<small>${t('关闭后保留记录，不推送、不标未读。', 'When off, keep history without push or unread badges.')}</small>`, toggle('enabled'))}</label>
             <details class="rcs-quiet">
                 ${summary('moon', t('免打扰', 'Do not disturb'))}
                 <form class="rcs-form" method="post">
@@ -593,11 +599,11 @@ function browserPush(ctx, zone) {
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
-    const unavailable = t('此浏览器不支持系统推送，仍可查看通知中心。', 'Push is unavailable here. You can still check Notifications.');
+    const unavailable = t('此浏览器不支持推送。', 'Push is unavailable in this browser.');
     if ((ios && !standalone) || !window.isSecureContext || !navigator.serviceWorker || !window.Notification) {
         button.hidden = true;
         note.textContent = ios && !standalone
-            ? t('在 Safari 中轻点“分享”并选“添加到主屏幕”，从主屏幕打开后再开启。', 'In Safari, tap Share and Add to Home Screen. Open from the Home Screen to enable push.')
+            ? t('在 Safari 的「分享」中选「添加到主屏幕」，再从主屏幕打开。', 'In Safari, tap Share, then Add to Home Screen. Open from the Home Screen.')
             : unavailable;
         return () => {};
     }
