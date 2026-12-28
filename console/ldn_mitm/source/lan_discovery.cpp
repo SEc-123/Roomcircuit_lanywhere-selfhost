@@ -253,8 +253,6 @@ namespace ams::mitm::ldn {
             (size && std::memcmp(this->networkInfo.ldn.advertiseData, data, size));
         if (size > 0 && data != nullptr) {
             std::memcpy(this->networkInfo.ldn.advertiseData, data, size);
-        } else {
-            LogFormat("LANDiscovery::setAdvertiseData data %p size %lu", data, size);
         }
         // SYNC and discovery both transfer the full fixed-size NetworkInfo.
         // Never send the previous advertisement beyond a shorter payload.
@@ -708,6 +706,12 @@ namespace ams::mitm::ldn {
         if (!initialized) {
             return 0;
         }
+        // Relay control travels on the room worker. Physical LAN descriptors
+        // cannot wake it, and a local discovery fault must not end a live room.
+        if (this->onlineGame) {
+            this->pollRoom();
+            return 0;
+        }
         constexpr size_t nfds = 2 + StationCountMax;
         Pollable *fds[nfds];
         fds[0] = this->udp.get();
@@ -834,7 +838,9 @@ namespace ams::mitm::ldn {
     }
 
     void LANDiscovery::onRoomMessage(u8 from, u8 msg, const void *data, size_t size) {
-        lanywhere::Log("ldn: mensaje %u de %u (%zu bytes), estado %d", msg, from, size, static_cast<int>(this->state));
+        // Avoid a synchronous SD write under pollMutex on each roster refresh.
+        if (msg != static_cast<u8>(lanywhere::LdnMsg::Sync))
+            lanywhere::Log("ldn: mensaje %u de %u (%zu bytes), estado %d", msg, from, size, static_cast<int>(this->state));
         switch (static_cast<lanywhere::LdnMsg>(msg)) {
             case lanywhere::LdnMsg::Scan: {
                 if (this->state == CommState::AccessPointCreated &&
@@ -1015,14 +1021,11 @@ namespace ams::mitm::ldn {
         if (this->state == CommState::AccessPointCreated || this->state == CommState::StationConnected) {
             std::memcpy(pOutNetwork, &networkInfo, sizeof(networkInfo));
 
-            char str[10] = {0};
             for (int i = 0; i < bufferCount; i++) {
                 pOutUpdates[i] = {};
                 pOutUpdates[i].stateChange = nodeChanges[i].stateChange;
                 nodeChanges[i].stateChange = NodeStateChange_None;
-                str[i] = '0' + pOutUpdates[i].stateChange;
             }
-            LogFormat("getNetworkInfo updates %s", str);
         } else {
             rc = MAKERESULT(LdnModuleId, 32);
         }

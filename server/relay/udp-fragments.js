@@ -46,6 +46,13 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
         recentIds++;
         return null;
     }
+    function discardPending(owner, shouldDiscard) {
+        const state = owners.get(owner);
+        if (!state || !state.pending.size) return;
+        const time = now();
+        for (const [id, message] of state.pending)
+            if (shouldDiscard(message.meta)) invalidate(state, id, time);
+    }
     function push(owner, id, meta, total, offset, chunk) {
         if (!owner || (typeof owner !== 'object' && typeof owner !== 'function') ||
             !Number.isInteger(id) || id < 0 || id > 0xffffffff) return null;
@@ -108,7 +115,7 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
         recentIds++;
         return message.buffer;
     }
-    return { push, clear, sweep, get bytes() { return allocated; } };
+    return { push, clear, discardPending, sweep, get bytes() { return allocated; } };
 }
 
 // Negotiated on the room protocol. Original LAN Play IPv4 frames keep their own destination.

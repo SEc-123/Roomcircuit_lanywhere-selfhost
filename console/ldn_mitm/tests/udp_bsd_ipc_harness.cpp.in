@@ -450,6 +450,7 @@ int main(){
  testSocketRecipients(*service,kernel);
  testVirtualSocketQueries(*service);
  testImplicitPortAndWait();
+ testUdpLateReplies();
  testRoomEntryDuringWait(*service, kernel);
  testReusablePoll(*service, kernel);
  testExplicitUdpBind(*service, kernel);
@@ -532,6 +533,8 @@ int main(){
  for(int i=0;i<64;i++){assert(replacement->Socket({&ret},{&error},AF_INET,SOCK_DGRAM,0)==0&&ret>=0);opened.push_back(ret);}
  const size_t kernel_count=kernel.sockets.size();
  assert(replacement->Socket({&ret},{&error},AF_INET,SOCK_DGRAM,0)==0&&ret==-1&&error==105&&kernel.sockets.size()==kernel_count);
+ assert(!replacement->DuplicateSocket({&ret},{&error},{opened.front(),0,0}) && ret==-1 && error==105 && kernel.sockets.size()==kernel_count);
+ assert(!replacement->Fcntl({&ret},{&error},opened.front(),0,0) && ret==-1 && error==105 && kernel.sockets.size()==kernel_count);
  for(int n:opened)assert(replacement->Close({&ret},{&error},n)==0&&ret==0);
  replacement.reset();lanywhere::queue.Clear();
  std::cout<<"Actual UDP BSD hooks: peer names, read/write, filtering/peek, readiness, dup lifetime, physical reconnect, disconnect, shutdown, process cleanup and capacity passed\n";

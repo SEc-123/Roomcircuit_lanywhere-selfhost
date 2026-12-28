@@ -71,6 +71,7 @@ static std::atomic<bool> g_direct_session{false};
 namespace lanplay {
 struct Snapshot { bool active=false; u64 epoch=0; u32 address=0; };
 inline Snapshot State() { assert(false); return {}; }
+inline bool SendControl(u8,u8,const void*,size_t){assert(false);return false;}
 inline bool SendStream(u64,const void*,size_t) { assert(false); return false; }
 inline int MemberOfIp(u32) { assert(false); return -1; }
 inline ssize_t TakeControl(u8*,u8*,void*,size_t,ControlSelector,const void*) { assert(false); return -1; }
@@ -122,7 +123,11 @@ static std::atomic<bool> g_stream_ready{true};static std::atomic<u64> g_stream_e
 static u32 g_capabilities=255,g_my_ip=0x0a0d0101;static int g_tcp=41,g_udp=42;
 static char g_error[64]{};
 static Control g_controls[ControlQueueSize]{};static size_t g_control_head=0,g_control_count=0;
-template<class...A>static void Log(const char*,A...){}
+constexpr u8 T_Relay=4;
+struct MatchJoinAttempt{u8 ticket[16];};
+static u8 g_room_ticket[16]{};
+static unsigned log_calls=0;
+template<class...A>static void Log(const char*,A...){++log_calls;}
 struct Write{int fd;std::vector<u8> bytes;};
 static std::vector<Write>writes;static std::vector<int>shutdowns,closes;
 static std::vector<ssize_t>send_results;static size_t send_index=0;
@@ -149,7 +154,8 @@ pieces = [prelude, declaration(header,'    struct Member {'),
           '\nstatic_assert(sizeof(Member)==40 && offsetof(Member,ip)==4);\nstatic Member g_members[MaxMembers]{};\n']
 for name in ('le16','le32','le64','put16','put32','put64'):
     pieces.append(function(('void ' if name.startswith('put') else 'u'+name[2:]+' ')+name+'('))
-pieces += [function('bool SendFrameTo('), function('void EnqueueControl('), function('void AddMember('),
+pieces += [function('bool SendFrameTo('), function('bool SendFrame('), function('bool SendControl('),
+           function('void EnqueueControl('), function('void AddMember('),
            function('bool CaptureTcpTransport('), function('bool SendTcpFrame('), function('void CloseSockets('),
            function('int MemberOfIp('), function('void HandleFrame('), function('ssize_t TakeControl('), declaration(relay,'        struct Session {')]
 
@@ -212,7 +218,8 @@ static real_tcp::GameSession WaitingForSync(){
  proxy->SetSession(waiting);return waiting;
 }
 static void QueueSync(){std::vector<u8> body(2+0x480);body[0]=1;body[1]=static_cast<u8>(LdnMsg::Sync);body[2]=42;
- HandleFrame(T_RelayIn,body.data(),body.size(),10);assert(g_control_count==1);}
+ const unsigned before=log_calls;
+ HandleFrame(T_RelayIn,body.data(),body.size(),10);assert(g_control_count==1&&log_calls==before);}
 static real_tcp::GameSession ConsumeTrustedSync(real_tcp::GameSession waiting){
  u8 from=0,network[0x480]{};LdnMsg message{};assert(TakeControl(&from,&message,network,sizeof(network))==0x480);
  assert(from==1&&message==LdnMsg::Sync);
@@ -236,6 +243,13 @@ assert 'u64' in handle[:handle.index('{')], 'A4 dispatch must receive the read-s
 pieces += [r'''
 int main(){
  unsigned checks=0;Configure();const auto open=Wire();
+ // The relay logger opens and flushes a file on each call. Keep repeated
+ // roster traffic independent of SD latency while retaining other diagnostics.
+ u8 roster[0x480]{};
+ assert(SendControl(1,LdnMsg::Sync,roster,sizeof(roster),nullptr));
+ assert(!log_calls&&writes.size()==1&&writes[0].bytes.size()==sizeof(roster)+5);
+ assert(SendControl(1,LdnMsg::Disconnect,nullptr,0,nullptr)&&log_calls==1);
+ ResetMocks();checks++;
  assert(SendTcpFrame(10,open.data(),open.size()));assert(writes.size()==1&&writes[0].fd==41&&writes[0].bytes[2]==real_tcp::Command);assert(shutdowns.empty());checks++;
  ResetMocks();send_results={3,-1};assert(!SendTcpFrame(10,open.data(),open.size()));assert(shutdowns==std::vector<int>{41});assert(!g_stream_ready);checks++;
  Configure();send_results={-1};const auto malformed=std::vector<u8>{1,2};assert(!SendTcpFrame(10,malformed.data(),malformed.size()));assert(writes.empty()&&shutdowns.empty()&&g_stream_ready);checks++;

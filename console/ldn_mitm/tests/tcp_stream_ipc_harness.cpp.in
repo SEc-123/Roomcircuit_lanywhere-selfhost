@@ -25,7 +25,7 @@ using namespace ams::mitm;
 #define AMS_ASSERT(x) assert(x)
 static int NativeError(){switch(errno){case EAGAIN:return 11;case EINPROGRESS:return 115;case EALREADY:return 114;case EISCONN:return 106;case ENOTCONN:return 107;case ECONNRESET:return 104;case ECONNREFUSED:return 111;case ETIMEDOUT:return 110;case EBADF:return 9;default:return 22;}}
 struct GameNamespace {
- std::function<void(u32)> before_dispatch;
+ std::function<void(u32)> before_dispatch, after_dispatch;
  std::map<int,int> sockets;int next=1000,virtual_connects=0,command_count[32]{};
  ~GameNamespace(){for(auto [id,fd]:sockets){(void)id;::close(fd);}}
  int Real(int id){auto it=sockets.find(id);if(it==sockets.end()){errno=EBADF;return -1;}return it->second;}
@@ -66,7 +66,9 @@ struct GameNamespace {
    default:assert(false);
   }
   if(out.ret<0)out.error=NativeError();
-  std::memcpy(output,&out,output_size);return 0;
+  std::memcpy(output,&out,output_size);
+  if(self.after_dispatch) self.after_dispatch(command);
+  return 0;
  }
 };
 struct Service {GameNamespace *game;};
@@ -115,7 +117,7 @@ public:
  Result ShutdownAllSockets(sf::Out<s32>,sf::Out<s32>,s32);
  Result RecvMMsg(sf::Out<s32>,sf::Out<s32>,tcpstream::NativeRecvMmsgData,const sf::OutMapAliasBuffer&);
  Result SendMMsg(sf::Out<s32>,sf::Out<s32>,tcpstream::NativeSendMmsgData,const sf::OutMapAliasBuffer&);
- Result EnsureUdpPort(s32 fd,u16 *port,s32 *error,bool){tcpstream::Forward f(m_forward_service.get()->game,GameNamespace::Dispatch);tcpstream::Endpoint e{};auto r=f.Name(fd,&e);*port=e.port;*error=r.error;return r.ipc;}
+ Result EnsureUdpPort(s32 fd,u64,u64,u16 *port,s32 *error,bool){tcpstream::Forward f(m_forward_service.get()->game,GameNamespace::Dispatch);tcpstream::Endpoint e{};auto r=f.Name(fd,&e);*port=e.port;*error=r.error;return r.ipc;}
  Result Write(sf::Out<s32>,sf::Out<s32>,s32,const sf::InAutoSelectBuffer&);
  Result Recv(sf::Out<s32>,sf::Out<s32>,s32,s32,const sf::OutAutoSelectBuffer&){assert(false);return 0;}
  Result Send(sf::Out<s32>,sf::Out<s32>,s32,s32,const sf::InAutoSelectBuffer&){assert(false);return 0;}

@@ -30,6 +30,51 @@ namespace ams::mitm::lanywhere {
             --count;
         }
 
+        // Old peers can keep sending to a port after a game switches scenes.
+        // Keep early packets while space permits. Under pressure, reclaim only
+        // deferred entries that still have no listener before evicting live data.
+        // If keep is non-null we are growing one existing broadcast in place.
+        bool MakeRoom(size_t allocation, bool live, size_t *keep = nullptr) {
+            if (allocation > MaxBytes) return false;
+            const bool full = !keep && count == MaxCount;
+            if (!full && allocation <= MaxBytes - bytes) return true;
+            if constexpr (!EvictOldest) return false;
+            bool remove[MaxCount]{};
+            size_t free = MaxBytes - bytes;
+            bool reclaim = false;
+            for (size_t i = 0; i < count; ++i) {
+                const auto &p = At(i);
+                if ((keep && *keep == i) || p.assigned || p.delivery == udp::Delivery::Legacy ||
+                    udp::listeners.HasMatch(p.source, p.source_port, p.destination_port)) continue;
+                remove[i] = reclaim = true;
+                free += p.size;
+                if (free >= allocation) break;
+            }
+            // A deferred packet must never displace a known receiver. Check
+            // feasibility first so a failed admission leaves the queue intact.
+            if ((!reclaim || free < allocation) && (!live || keep)) return false;
+            if (reclaim) {
+                size_t out = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    if (remove[i]) {
+                        bytes -= At(i).size;
+                        std::free(At(i).data);
+                        ++dropped;
+                    } else {
+                        if (keep && *keep == i) *keep = out;
+                        if (out != i) At(out) = At(i);
+                        ++out;
+                    }
+                }
+                while (count > out) At(--count) = {};
+            }
+            while (count == MaxCount || allocation > MaxBytes - bytes) {
+                ++dropped;
+                Remove(0);
+            }
+            return true;
+        }
+
         size_t Find(uint16_t port, uint32_t peer, uint16_t source_port, uint64_t key) {
             for (size_t i = 0; i < count;) {
                 auto &p = At(i);
@@ -44,20 +89,22 @@ namespace ams::mitm::lanywhere {
                         udp::listeners.Select(p.source, p.source_port, port, p.delivery, selected);
                         const size_t extra = selected.ExtraBytes();
                         if (extra) {
-                            auto *expanded = extra <= MaxBytes - bytes
-                                ? static_cast<uint8_t *>(std::realloc(p.data, p.size + extra))
+                            // Compaction can move this entry. Reacquire it by index.
+                            auto *expanded = MakeRoom(extra, true, &i)
+                                ? static_cast<uint8_t *>(std::realloc(At(i).data, At(i).size + extra))
                                 : nullptr;
                             if (!expanded) {
                                 ++dropped;
                                 Remove(i);
                                 continue;
                             }
-                            p.data = expanded;
+                            At(i).data = expanded;
                             bytes += extra;
                         }
-                        p.Assign(selected);
+                        At(i).Assign(selected);
                     }
-                    if (p.Recipient(key) < p.assigned || (!p.assigned && !key)) return i;
+                    const auto &current = At(i);
+                    if (current.Recipient(key) < current.assigned || (!current.assigned && !key)) return i;
                 }
                 ++i;
             }
@@ -82,11 +129,9 @@ namespace ams::mitm::lanywhere {
             udp::Selection selected;
             if (delivery != udp::Delivery::Legacy) udp::listeners.Select(ip, src, dst, delivery, selected);
             const size_t allocation = size + selected.ExtraBytes();
-            if (allocation > MaxBytes) { ++dropped; return false; }
-            while (count == MaxCount || bytes + allocation > MaxBytes) {
+            if (!MakeRoom(allocation, selected.count || delivery == udp::Delivery::Legacy)) {
                 ++dropped;
-                if constexpr (!EvictOldest) return false;
-                Remove(0);
+                return false;
             }
             auto *copy = static_cast<uint8_t *>(std::malloc(allocation ? allocation : 1));
             if (!copy) { ++dropped; return false; }

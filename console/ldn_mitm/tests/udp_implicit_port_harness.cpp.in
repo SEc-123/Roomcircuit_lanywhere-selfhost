@@ -159,3 +159,136 @@ static void testImplicitPortAndWait() {
     ::close(peer);
     std::cout << "PASS implicit UDP port, aliases, fd reuse and binding during poll/select/recv" << std::endl;
 }
+
+// Stop the first session after the kernel has produced its reply, but before
+// BsdSpyService processes it. Reopening the same number in the second session
+// must not strand a packet already queued for the new socket or its alias.
+static void testUdpLateReplies() {
+    GameNamespace kernel;
+    kernel.next = 30;
+    const sm::MitmProcessInfo client{{433}, {0x0100559011740000}};
+    const tcpstream::Owner owner{client.process_id.value, client.program_id.value};
+    BsdSpyService first(std::make_shared<Service>(Service{&kernel}), client);
+    BsdSpyService second(std::make_shared<Service>(Service{&kernel}), client);
+    const auto create = [&] {
+        int fd = -1, err = -1;
+        assert(!second.Socket({&fd}, {&err}, AF_INET, SOCK_DGRAM, 0) && fd >= 0);
+        return fd;
+    };
+    const auto close_fd = [&](int fd) {
+        int ret = -1, err = -1;
+        assert(!second.Close({&ret}, {&err}, fd) && !ret);
+    };
+    const auto kernel_port = [&](int fd) {
+        ::sockaddr_in local{};
+        socklen_t size = sizeof(local);
+        assert(!::getsockname(kernel.Real(fd), reinterpret_cast<sockaddr*>(&local), &size));
+        return ntohs(local.sin_port);
+    };
+    const u32 peer = 0x0a0d4322;
+    const auto previous = tcpstream::MakeAddress({0x0a0d4321, 45601});
+    const auto replacement = tcpstream::MakeAddress({peer, 45602});
+    const auto local = tcpstream::MakeAddress({lanywhere::MyIp(), 0});
+    const auto any = tcpstream::MakeAddress({0, 0});
+    const u8 value = 99;
+    enum Operation { Bind, Connect, SendTo, Dup, FcntlDup, ShutdownAll, Exempt, Recv };
+    struct Scenario { Operation op; u32 command; bool assigned_only = false; };
+    const Scenario cases[] = {
+        {Bind, 13}, {Bind, 16}, {Connect, 15}, {Connect, 16, true},
+        {SendTo, 16}, {SendTo, 13}, {SendTo, 16, true},
+        {Dup, 27}, {FcntlDup, 20}, {ShutdownAll, 23}, {Exempt, 21}, {Recv, 20}
+    };
+    for (const auto test : cases) for (const bool reopen : {false, true}) for (const bool keep_alias : {false, true}) {
+        const int fd = create();
+        int ret = -1, err = -1, alias = -1, survivor = -1;
+        const u64 old_serial = bsd::UdpSocket(owner, fd).descriptor_serial;
+        if (keep_alias)
+            assert(!second.DuplicateSocket({&survivor}, {&err}, {fd, 0, 0}) && survivor >= 0);
+        if (test.op == Connect && test.command == 15)
+            assert(!first.Bind({&ret}, {&err}, fd, Input(&any, sizeof(any))) && !ret);
+        bool retired = false;
+        kernel.after_dispatch = [&](u32 command) {
+            if (retired || command != test.command || (test.assigned_only && !kernel_port(fd))) return;
+            retired = true;
+            close_fd(fd);
+            if (!reopen) return;
+            const int next = kernel.next;
+            kernel.next = fd;
+            assert(create() == fd);
+            kernel.next = next;
+            int result = -1, error = -1;
+            assert(!second.Bind({&result}, {&error}, fd, Input(&any, sizeof(any))) && !result);
+            assert(!second.Connect({&result}, {&error}, fd, Input(&replacement, sizeof(replacement))) && !result);
+            assert(!second.DuplicateSocket({&alias}, {&error}, {fd, 0, 0}) && alias >= 0);
+            assert(lanywhere::queue.Push(peer, 45602, kernel_port(fd), &value, 1, udp::Delivery::Unicast));
+        };
+        lanywhere::sent_ip = 0;
+        switch (test.op) {
+            case Bind:
+                assert(!first.Bind({&ret}, {&err}, fd, Input(&local, sizeof(local))) && !ret);
+                break;
+            case Connect:
+                assert(!first.Connect({&ret}, {&err}, fd, Input(&previous, sizeof(previous))) && ret == -1 && err == 9);
+                break;
+            case SendTo:
+                assert(!first.SendTo({&ret}, {&err}, fd, 0, Input(&value, 1), Input(&previous, sizeof(previous))));
+                assert(ret == -1 && err == 9 && !lanywhere::sent_ip);
+                break;
+            case Dup:
+                assert(!first.DuplicateSocket({&ret}, {&err}, {fd, 0, 0}) && ret == -1 && err == 9);
+                break;
+            case FcntlDup:
+                assert(!first.Fcntl({&ret}, {&err}, fd, 0, 0) && ret == -1 && err == 9);
+                break;
+            case ShutdownAll:
+                assert(!first.ShutdownAllSockets({&ret}, {&err}, 2) && !ret);
+                break;
+            case Exempt: {
+                const int on = 1;
+                assert(!first.SetSockOpt({&ret}, {&err}, fd, 0xffff, 0x10000, Input(&on, sizeof(on))) && !ret);
+                break;
+            }
+            case Recv: {
+                u8 data = 0;
+                assert(!first.Recv({&ret}, {&err}, fd, 0x80, Output(&data, 1)) && ret == -1 && err == 9);
+                break;
+            }
+        }
+        kernel.after_dispatch = {};
+        assert(retired && kernel.sockets.size() == (reopen ? 2u : 0u) + keep_alias);
+        if (keep_alias) {
+            const auto old = bsd::UdpSocket(owner, survivor);
+            assert(old.used && old.bound_port == kernel_port(survivor));
+            assert(old.shutdown_exempt == (test.op == Exempt));
+            assert(old.read_shutdown == (test.op == ShutdownAll) && old.write_shutdown == (test.op == ShutdownAll));
+            if (test.op == Bind) {
+                assert(old.bound_port && old.virtual_bound && old.bound_ip == lanywhere::MyIp());
+                assert(lanywhere::queue.Push(peer, 45602, old.bound_port, &value, 1, udp::Delivery::Unicast));
+                u8 received = 0;
+                assert(!second.Recv({&ret}, {&err}, survivor, 0x80, Output(&received, 1)) && ret == 1 && received == value);
+            }
+            close_fd(survivor);
+        }
+        if (reopen) {
+            for (int current : {fd, alias}) {
+                const auto socket = bsd::UdpSocket(owner, current);
+                assert(socket.used && socket.bound_port && socket.bound_port == kernel_port(current));
+                assert(!socket.bound_ip && !socket.virtual_bound && socket.peer_ip == peer && socket.peer_port == 45602);
+                assert(!socket.read_shutdown && !socket.write_shutdown && !socket.shutdown_exempt);
+            }
+            u8 data = 0;
+            // A previous receive can pass its wait check immediately before
+            // reuse. Its next lookup must not consume the new listener's data.
+            assert(bsd::TakeRoomPacket(fd, owner, old_serial, &data, 1, nullptr, 0x80) == -1);
+            assert(!second.Recv({&ret}, {&err}, alias, 0x80, Output(&data, 1)) && ret == 1 && data == value);
+            assert(!second.Recv({&ret}, {&err}, fd, 0x80, Output(&data, 1)) && ret == -1 && err == 11);
+            assert(!second.Send({&ret}, {&err}, fd, 0, Input(&value, 1)) && ret == 1);
+            assert(lanywhere::sent_source == kernel_port(fd) && lanywhere::sent_ip == peer && lanywhere::sent_port == 45602);
+            close_fd(alias);
+            close_fd(fd);
+        }
+        std::scoped_lock lock(bsd::g_lock);
+        assert(!bsd::Find(fd, owner, false));
+    }
+    std::cout << "PASS late UDP replies after close or fd reuse, including duplicate, shutdown and queued data" << std::endl;
+}

@@ -132,7 +132,7 @@ class LANDiscovery {public:
  Result initialize(LanEventFunc,bool listening=true);Result finalize();Result restoreNetworkResources();void worker();
  Result initUdp(bool){if(fault==4)return 4;udp=std::make_unique<Socket>();return 0;}
  void setState(CommState v){std::scoped_lock l(pollMutex);state=v;if(lanEvent)lanEvent();}
- bool owns_room=false;
+ bool owns_room=false,onlineGame=false;
  void roomCloseStations(){}void leaveAutoRoom(){owns_room=false;}void resetStations(){}
  int loopPoll();
  void pollRoom(){}

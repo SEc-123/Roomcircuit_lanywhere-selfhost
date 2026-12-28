@@ -38,6 +38,9 @@ namespace ams::mitm::udp {
             uint32_t peer_ip{};
             uint16_t port{}, peer_port{};
             bool local_bind{};
+            bool Matches(uint32_t ip, uint16_t src, uint16_t dst) const {
+                return key && port == dst && (!peer_ip || (peer_ip == ip && peer_port == src));
+            }
         };
         Listener slots[ListenerSlots]{};
         std::mutex mutex;
@@ -57,14 +60,19 @@ namespace ams::mitm::udp {
             return false;
         }
 
+        bool HasMatch(uint32_t ip, uint16_t src, uint16_t dst) {
+            std::scoped_lock lock(mutex);
+            for (const auto &slot : slots) if (slot.Matches(ip, src, dst)) return true;
+            return false;
+        }
+
         void Select(uint32_t ip, uint16_t source_port, uint16_t destination_port, Delivery kind, Selection &selected) {
             std::scoped_lock lock(mutex);
             selected.count = 0;
             unsigned best_score = 0;
             uint64_t best_key = 0;
             for (const auto &slot : slots) {
-                if (!slot.key || slot.port != destination_port ||
-                    (slot.peer_ip && (slot.peer_ip != ip || slot.peer_port != source_port))) continue;
+                if (!slot.Matches(ip, source_port, destination_port)) continue;
                 if (kind == Delivery::Broadcast) {
                     selected.keys[selected.count++] = slot.key;
                     continue;

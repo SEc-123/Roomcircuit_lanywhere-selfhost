@@ -392,6 +392,33 @@ function networkMembers(member, info) {
     return connected.size === count ? connected : null;
 }
 
+// Only complete datagrams on a continuous LDN route. Policy/advertisement
+// refreshes preserve every sender and recipient. A roster change can alter
+// a broadcast's audience but must not disrupt unrelated pairs.
+function setPublication(room, next) {
+    const previous = room.published;
+    room.published = next;
+    const sameNetwork = previous && next &&
+        previous.info.subarray(0, 0x26).equals(next.info.subarray(0, 0x26));
+    // Never restore a roster for a different game, host or readmitted slot.
+    if (next) {
+        next.synced = sameNetwork ? previous.synced : new Set();
+        for (const peer of next.synced) if (!next.connected.has(peer)) next.synced.delete(peer);
+    }
+    const retained = m => sameNetwork && previous.connected.has(m) && next.connected.has(m);
+    if (sameNetwork && previous.connected.size === next.connected.size &&
+        [...next.connected].every(retained)) return;
+    for (const sender of room.members) {
+        if (!sender) continue;
+        fragments.discardPending(sender, meta => {
+            if (!retained(sender)) return true;
+            // The fragment key is the little-endian destination IP and ports.
+            const dst = Buffer.from(meta, 'hex').readUInt32LE(0);
+            return !room.members.some(m => m && m.ip === dst && retained(m));
+        });
+    }
+}
+
 // --- tráfico del mes: tope para no pasarse del presupuesto -------------------------------------------------------
 
 const monthNow = () => new Date().toISOString().slice(0, 7);
@@ -738,6 +765,16 @@ function join(socket, room, nickname, onJoined, features = 0) {
     return member;
 }
 
+// RESUME keeps the token but creates a new UDP socket. Remember just the
+// previous mapping for the two-second reordering window, even if the old
+// TCP socket is already destroyed but its close event has not run yet.
+function detachUdp(member) {
+    if (member.udp) member.detachedUdp = { ...member.udp, until: performance.now() + 2000 };
+    member.udp = null;
+    member.udpFeatures = 0;
+    fragments.clear(member);
+}
+
 function resumeMember(socket, old, ip) {
     if (old.socket === socket) return sendRoom(old);
     if (active(old)) return sendError(socket, E.BUSY, 'la conexión anterior todavía está activa');
@@ -747,11 +784,16 @@ function resumeMember(socket, old, ip) {
     old.grace = null;
     old.socket = socket;
     old.publicIp = ip;  // al reconectar puede haber cambiado de red
-    old.udp = null;
-    old.udpFeatures = 0;
-    fragments.clear(old);
+    detachUdp(old);
     socket.member = old;
     sendRoom(old);
+    // Only the exact host snapshot missed by this returning seat is eligible.
+    // A new publication, a departed peer or a reused slot invalidates it.
+    const publication = old.room.published;
+    if (publication?.missedSync?.has(old) && publication.connected.has(old) &&
+        active(publication.member) && [...publication.connected].every(m => old.room.members[m.index] === m)) {
+        relayControl(publication.member, Buffer.concat([Buffer.from([old.index, LDN.SYNC]), publication.info]));
+    }
     matches.roomChanged(old.room);
     appointmentPush?.roomChanged(old.room);
     stats.count('resumes');
@@ -776,9 +818,7 @@ function detach(member) {
     streams.closeMember(member);
     if (member.socket) member.socket.member = null;
     member.socket = null;
-    member.udp = null;
-    member.udpFeatures = 0;
-    fragments.clear(member);
+    detachUdp(member);
     clearTimeout(member.grace);
     member.grace = setTimeout(() => leave(member, 'no volvió'), GRACE_MS);
     matches.roomChanged(member.room);
@@ -835,7 +875,9 @@ function relayControl(member, body) {
     // A host can reject a public station after its control socket has dropped.
     // Only that explicit decision ends the guest's reconnect grace early.
     const hostReject = publicRoom && member.index === 0 && type === LDN.DISCONNECT && !!target;
-    if (dest === member.index || (dest !== 0xff && !active(target) && !hostReject)) return;
+    const detachedSync = publicRoom && member.index === 0 && type === LDN.SYNC &&
+        target && !active(target) && room.published?.synced.has(target);
+    if (dest === member.index || (dest !== 0xff && !active(target) && !hostReject && !detachedSync)) return;
     let payload = body.subarray(2);
     switch (type) {
         case LDN.SCAN:
@@ -872,6 +914,18 @@ function relayControl(member, body) {
             return;  // MEMBER_LEFT lo genera el servidor, no un cliente.
     }
     const out = Buffer.concat([Buffer.from([member.index, type]), payload]);
+    if (publicRoom && type === LDN.SYNC) {
+        const publication = room.published;
+        // The socket may have ended before its close callback sets the lease.
+        // Keep only an exact current snapshot explicitly sent to an admitted guest.
+        if (!payload.equals(publication.info)) publication.missedSync?.delete(target);
+        if (!detachedSync && send(target.socket, T.RELAY_IN, out)) {
+            publication.synced.add(target);
+        } else if (publication.synced.has(target) && payload.equals(publication.info)) {
+            (publication.missedSync ??= new Set()).add(target);
+        }
+        return;
+    }
     for (const m of others(room, member))
         if (dest === 0xff || m.index === dest) send(m.socket, T.RELAY_IN, out);
     // The public-room host is authoritative. A kicked guest cannot retain the
@@ -1079,7 +1133,7 @@ function onFrame(socket, type, body) {
             const { room } = member;
             const previousPolicy = room.published?.info[ACCEPT_POLICY];
             if (body.length === 0) {
-                room.published = null;
+                setPublication(room, null);
                 roomMetadata.clearGameVersion(room);
             } else {
                 const extended = appointmentPush && !socket.virtual && body.length === NETWORK_INFO_SIZE + 8;
@@ -1108,7 +1162,7 @@ function onFrame(socket, type, body) {
                     if (pushProtocol.matchesAppointment(event, room.gameId, app))
                         appointmentId = requested;
                 }
-                room.published = { member, info, lcid: room.gameId, connected, gameAccess, appointmentId };
+                setPublication(room, { member, info, lcid: room.gameId, connected, gameAccess, appointmentId });
                 if (COMMUNITY_KEY) {
                     const sameRoom = sameSession && previousPolicy === info[ACCEPT_POLICY] &&
                         previous.info.subarray(0, 38).equals(info.subarray(0, 38));
@@ -1237,6 +1291,9 @@ function onFrame(socket, type, body) {
         }
         case T.PING:
             if (body.length !== 0) return sendError(socket, E.BAD_REQUEST, 'PING no válido');
+            // A Switch only begins PING after adopting the resumed transport.
+            // If UDP registration failed, the next RESUME still needs the roster.
+            member?.room.published?.missedSync?.delete(member);
             return send(socket, T.PONG);
         default:
             return sendError(socket, E.BAD_REQUEST, `tipo ${type} desconocido`);
@@ -1351,9 +1408,22 @@ udp.on('message', (msg, rinfo) => {
         return;
     }
     if (!allowDatagram(member, msg.length)) return;
-    member.udp = { address: rinfo.address, port: rinfo.port };  // el router puede haber cambiado el puerto
+    const registering = type === U.REGISTER || type === U.REGISTER_V2;
+    const old = member.detachedUdp;
+    const fromOld = old && old.port === rinfo.port && old.address === rinfo.address;
+    // A delayed packet from the retired socket cannot take back the new
+    // downlink. Still answer heartbeat probes at their observed endpoint.
+    // Explicit registration, including same-port reuse, and a new NAT
+    // mapping to any other port remain immediate.
+    const delayed = fromOld && !registering && performance.now() < old.until;
+    if (delayed) {
+        if (type !== U.HEARTBEAT) return;
+    } else {
+        if (fromOld) member.detachedUdp = null;
+        member.udp = { address: rinfo.address, port: rinfo.port };
+    }
 
-    if (type === U.REGISTER || type === U.REGISTER_V2) {
+    if (registering) {
         fragments.clear(member);
         member.udpFeatures = type === U.REGISTER_V2 ? msg.readUInt32LE(9) : 0;
         const reply = Buffer.alloc(type === U.REGISTER ? 5 : 9);
@@ -1362,7 +1432,7 @@ udp.on('message', (msg, rinfo) => {
         if (type === U.REGISTER_V2) reply.writeUInt32LE(member.udpFeatures, 5);
         udpSend(reply, rinfo.port, rinfo.address);
     } else if (type === U.HEARTBEAT) {
-        if (member.flow) member.flow.lastHeartbeat = performance.now();
+        if (member.flow && !delayed) member.flow.lastHeartbeat = performance.now();
         const reply = Buffer.alloc(9);
         reply.writeUInt32LE(UDP_MAGIC); reply[4] = U.HEARTBEAT_ACK;
         msg.copy(reply, 5, 9, 13);

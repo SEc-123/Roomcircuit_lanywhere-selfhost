@@ -106,7 +106,59 @@ static void testRecipientStorageBudget() {
     assert(queue.Take(port, out, sizeof(out), &ip, &sport, false) == 0);
 }
 
+// Guest 1 is still consuming the lobby/quest socket while a second player
+// sends a burst to the port that was just closed. Simulate both directions.
+static void testQuestTransitionPressure() {
+    using namespace ams::mitm;
+    constexpr uint32_t host = 0x0a0d0111, peer = 0x0a0d0122;
+    const auto guest = udp::ListenerKey(90, 0), duplicate = udp::ListenerKey(91, 1);
+    constexpr auto unicast = udp::Delivery::Unicast, broadcast = udp::Delivery::Broadcast;
+    uint32_t source{}; uint16_t sport{}; uint8_t data = 9, out{};
+    for (auto live : {4500, 4600}) {
+        const auto old = static_cast<uint16_t>(9100 - live);
+        lanywhere::RelayQueue q;
+        udp::listeners.Set(guest, live, host, 4400, true);
+        assert(q.Push(host, 4400, live, &data, 1, unicast));
+        for (int i=0; i<256; ++i)
+            assert(q.Push(peer, 4400, old, &data, 1, unicast));
+        assert(q.Take(live,&out,1,&source,&sport,false,host,4400,guest)==1 && source==host);
+        // An early valid packet can still be picked up when a listener binds.
+        udp::listeners.Set(guest, old, peer, 4400, true);
+        assert(q.Has(old,peer,4400,guest));
+        udp::listeners.Set(guest,0,0,0,false);
+    }
+
+    lanywhere::BasicRelayQueue<3, 10, true> small;
+    uint8_t block[10]{};
+    // The late-bound broadcast needs another eight bytes for its second reader.
+    // A stale entry in front of it and one behind it must not block that.
+    assert(small.Push(peer, 4400, 5000, block, 1, unicast));
+    assert(small.Push(host, 4400, 4600, &data, 1, broadcast));
+    assert(small.Push(peer, 4400, 5001, block, 2, unicast));
+    for (auto key : {guest,duplicate}) udp::listeners.Set(key, 4600, 0, 0, false);
+    for (auto key : {guest,duplicate}) {
+        assert(small.Take(4600,&out,1,&source,&sport,false,0,0,key)==1);
+        assert(out==data && source==host);
+    }
+    assert(small.Dropped()==2 && small.Consumed()==1);
+    small.Clear();
+    // Reject an oversized deferred addition without sacrificing any older packet.
+    assert(small.Push(peer,4400,5000,block,1,unicast));
+    assert(small.Push(host,4400,4600,block,8,unicast));
+    assert(!small.Push(peer,4400,5000,block,3,unicast));
+    assert(small.Dropped()==1 && small.Has(5000) && small.Has(4600,0,0,guest));
+    small.Clear();
+    for (auto key : {guest,duplicate}) udp::listeners.Set(key,0,0,0,false);
+    assert(small.Push(host,4400,4600,&data,1,unicast));
+    udp::listeners.Set(guest,4600,host,4400,true);
+    assert(small.Push(peer,4400,4600,block,9,unicast));
+    assert(small.Push(peer,4400,4600,block,9,unicast));
+    assert(small.Take(4600,&out,1,&source,&sport,false,host,4400,guest)==1 && out==data);
+    udp::listeners.Set(guest,0,0,0,false);
+}
+
 int main() {
+    testQuestTransitionPressure();
     testRecipients();
     testRecipientStorageBudget();
     testEqualSpecificity();

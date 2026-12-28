@@ -11,6 +11,8 @@ code=r'''
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cerrno>
+#include <poll.h>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -41,12 +43,28 @@ constexpr int ModuleID=253,LdnModuleId=203,LdnAcceptPolicy_AlwaysReject=1;
 /* FILTER */
 enum class DisconnectReason {None,SignalLost};
 enum class NodeStatus {Disconnected,Connected};
-struct LanStation {
+struct Pollable {
+ virtual int getFd(){return -1;}
+ virtual int onRead(){return -1;}
+ virtual void onClose(){assert(false);}
+ virtual ~Pollable()=default;
+ static int Poll(Pollable **,size_t,int timeout=100);
+};
+struct LanStation : Pollable {
  int member=-1;NodeStatus status=NodeStatus::Disconnected;NodeInfo*nodeInfo=nullptr;
  NodeStatus getStatus(){return status;}void reset(){status=NodeStatus::Disconnected;member=-1;}
 };
 struct Less {bool operator()(const MacAddress&a,const MacAddress&b)const{return std::memcmp(a.raw,b.raw,6)<0;}};
-struct Udp {std::map<MacAddress,NetworkInfo,Less>scanResults;};
+class LANDiscovery;
+struct LDUdpSocket final : Pollable {
+ LANDiscovery *discovery;
+ explicit LDUdpSocket(LANDiscovery *owner):discovery(owner){}
+ std::map<MacAddress,NetworkInfo,Less>scanResults;
+ bool closed=false;
+ int getFd()override{return closed?-1:17;}
+ void close(){closed=true;}
+ /* UDP_CLOSE */
+};
 class LANDiscovery {public:
  StationFilter acceptFilter{};RoomAdmission pendingRoomAdmission{};
  static constexpr size_t MaxScanResults=8;
@@ -55,7 +73,12 @@ class LANDiscovery {public:
  u8 controlBuffer[lanywhere::MaxControl]{},tcpNetworkId[32]{};int hostMember=0;
  CommState state=CommState::AccessPointCreated;DisconnectReason disconnect_reason=DisconnectReason::None;
  ScanFilter activeScanFilter{};NetworkInfo networkInfo{};std::array<NodeLatestUpdate,8>nodeChanges{};
- LanStation stations[7];std::unique_ptr<Udp>udp{new Udp};unsigned notifications=0,leaves=0,bindings=0;
+ std::array<LanStation,StationCountMax>stations{};
+ std::unique_ptr<LDUdpSocket>udp{new LDUdpSocket(this)};
+ std::unique_ptr<Pollable>tcp;
+ bool stop=false;
+ int loopPoll();
+ unsigned notifications=0,leaves=0,bindings=0;
  void pollRoom();void onRoomMessage(u8,u8,const void*,size_t);
  Result getNetworkInfo(NetworkInfo*);Result getNetworkInfo(NetworkInfo*,NodeLatestUpdate*,int);
  void resetStations(){for(auto&s:stations)s.reset();}
@@ -68,9 +91,21 @@ class LANDiscovery {public:
 }
 int main(){
  using namespace ams::mitm;using namespace ams::mitm::ldn;
+ for(auto role:{CommState::Station,CommState::StationConnected,CommState::AccessPointCreated}){
+  for(short event:{POLLERR,POLLIN}){
+   localEvent=event;
+   LANDiscovery relay;relay.state=role;
+   assert(relay.loopPoll()==0&&relay.state==role&&relay.bindings==1&&!relay.notifications);
+   assert(relay.disconnect_reason==DisconnectReason::None&&!relay.udp->closed);
+   relay.onlineGame=false; // The physical socket is needed again after returning to LAN.
+   relay.loopPoll();
+   assert(relay.udp->closed&&relay.state==CommState::Error&&relay.disconnect_reason==DisconnectReason::SignalLost);
+  }
+ }
+ puts("PASS physical discovery poll and read failures stay local to LAN, including after a relay session");
  LANDiscovery game;game.networkInfo.ldn.nodeCount=2;for(auto&node:game.networkInfo.ldn.nodes)node.isConnected=1;
- lanywhere::state=lanywhere::RelayState::Connecting;game.pollRoom();assert(game.state==CommState::AccessPointCreated&&!game.leaves);
- lanywhere::state=lanywhere::RelayState::Error;game.pollRoom();assert(game.state==CommState::Error&&game.disconnect_reason==DisconnectReason::SignalLost&&game.leaves==1);
+ lanywhere::state=lanywhere::RelayState::Connecting;game.loopPoll();assert(game.state==CommState::AccessPointCreated&&!game.leaves);
+ lanywhere::state=lanywhere::RelayState::Error;game.loopPoll();assert(game.state==CommState::Error&&game.disconnect_reason==DisconnectReason::SignalLost&&game.leaves==1);
  for(auto&node:game.networkInfo.ldn.nodes)assert(!node.isConnected);
  assert(game.networkInfo.ldn.nodeCount==0);NetworkInfo out{};assert(game.getNetworkInfo(&out)!=0);
  LANDiscovery scanner;NetworkInfo response{};scanner.onlineGame=false;
@@ -97,6 +132,21 @@ int main(){
 '''
 selector=source[source.index('    struct ControlRequest {'):source.index('    // LANywhere: con una sala activa,',source.index('    struct ControlRequest {'))]
 functions=selector+'\n'+'\n'.join(extract.function(source,s) for s in ['void LANDiscovery::pollRoom(', 'void LANDiscovery::onRoomMessage(', 'Result LANDiscovery::getNetworkInfo(NetworkInfo *pOutNetwork) {', 'Result LANDiscovery::getNetworkInfo(NetworkInfo *pOutNetwork,'])
+# The control queue fixture also uses this class layout, without physical I/O.
+code=code.replace('/* UDP_CLOSE */','void onClose() override;')
+protocol=(ROOT/'console/ldn_mitm/source/lan_protocol.cpp').read_text()
+functions+=r'''
+static short localEvent;
+int testPoll(pollfd *fds,size_t count,int) {
+ assert(count==2+StationCountMax);
+ if(fds[0].fd<0)return 0;
+ fds[0].revents=localEvent;
+ return 1;
+}
+#define POLL_UNKNOWN (~(POLLIN | POLLPRI | POLLOUT))
+#define poll testPoll
+'''+extract.function(protocol,'int Pollable::Poll(')+'\n#undef poll\n'
+functions+='\n'+extract.function(source,'void LDUdpSocket::onClose(')+'\n'+extract.function(source,'int LANDiscovery::loopPoll(')
 with tempfile.TemporaryDirectory(prefix='native-state-') as tmp:
  tmp=Path(tmp);cpp=tmp/'test.cpp';cpp.write_text(code.replace('/* FILTER */',extract.function(source, 'static bool MatchesScanFilter(')).replace('/* FUNCTIONS */',functions));binary=tmp/'test'
  (tmp/'stratosphere.hpp').write_text('#pragma once\n#include <cstdint>\nusing u8=uint8_t;using u16=uint16_t;using u32=uint32_t;using u64=uint64_t;using s64=int64_t;namespace ams::sf{struct LargeData{};struct PrefersPointerTransferMode{};}\n')

@@ -490,6 +490,80 @@ test('public SYNC confirms only a guest admitted to the matching live session', 
     assert.deepEqual(replies[0].body.subarray(2, 2 + 0x26), accepted.subarray(0, 0x26));
 });
 
+test('a returning public guest gets only its last missed live SYNC for the same host network', async t => {
+    const port = await launch(t);
+    const host = await new Peer(t, port).connect();
+    let guest = await new Peer(t, port).connect();
+    const peer = await new Peer(t, port).connect();
+    await host.create(GAME);
+    host.send(T.PUBLISH, network(GAME, [host]));
+    await host.sync();
+    await guest.join(host, GAME);
+    await peer.join(host, GAME);
+    const info = network(GAME, [host, peer, guest]); // Relay seats and LDN slots differ.
+    info.writeUInt16LE(1, 0x26a);
+    const sync = (to, data) => host.send(T.RELAY, Buffer.concat([Buffer.from([to.index, LDN.SYNC]), data]));
+    const recover = async (whileAway, expected, abandon = false) => {
+        guest.socket.end();
+        await guest.closed;
+        await host.sync();
+        await whileAway();
+        await host.sync();
+        const token = Buffer.alloc(4);
+        token.writeUInt32LE(guest.token);
+        const next = await new Peer(t, port).connect();
+        next.send(T.RESUME, Buffer.concat([token, host.code]));
+        await next.readRoom();
+        if (abandon) {
+            guest = next; // UDP never registered, no PING and no roster consumed.
+            return;
+        }
+        await next.sync();
+        assert.deepEqual([next.index, next.ip, next.token], [guest.index, guest.ip, guest.token]);
+        const updates = next.frames.filter(x => x.type === T.RELAY_IN && x.body[1] === LDN.SYNC);
+        assert.deepEqual(updates.map(x => x.body[2 + 0x26c]), expected);
+        guest = next;
+    };
+    await recover(() => { host.send(T.PUBLISH, info); sync(guest, info); }, []); // No previous live admission.
+    sync(guest, info);
+    await guest.recv(T.RELAY_IN);
+    await recover(async () => {
+        for (const marker of [1, 2]) {
+            info[0x26c] = marker;
+            host.send(T.PUBLISH, info);
+            sync(guest, info);
+            sync(peer, info);
+            assert.equal((await peer.recv(T.RELAY_IN))[2 + 0x26c], marker);
+        }
+    }, [2]);
+    await recover(() => {}, []); // A second interruption does not replay a consumed update.
+    await recover(() => { sync(guest, info); }, [], true);
+    await recover(() => {}, [2]); // First recovery was interrupted before the guest adopted the transport.
+    await recover(() => {}, []);
+    await recover(() => { sync(guest, info); host.send(T.PUBLISH, info); }, []); // Superseded.
+    await recover(() => {
+        const different = Buffer.from(info);
+        different[0x26c]++;
+        sync(guest, different);
+    }, []);
+    await recover(() => {
+        sync(guest, info);
+        peer.send(3); // LEAVE invalidates the published roster even before the next PUBLISH.
+        return host.recv(0x83);
+    }, []);
+    for (const offset of [16, 32]) {
+        const current = network(GAME, [host, guest]);
+        host.send(T.PUBLISH, current);
+        sync(guest, current);
+        await guest.recv(T.RELAY_IN);
+        await recover(() => {
+            current[offset]++; // New session or BSSID while detached.
+            host.send(T.PUBLISH, current);
+            sync(guest, current);
+        }, []);
+    }
+});
+
 test('manual rooms still support LDN SYNC without a public announcement', async t => {
     const port = await launch(t);
     const host = await new Peer(t, port).connect();

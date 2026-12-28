@@ -71,7 +71,7 @@ namespace ams::mitm::bsd {
 
     class BsdSpyService : public sf::MitmServiceImplBase {
         private:
-            Result EnsureUdpPort(s32 fd, u16 *port, s32 *err, bool bind_if_needed);
+            Result EnsureUdpPort(s32 fd, u64 serial, u64 identity, u16 *port, s32 *err, bool bind_if_needed);
             Result ReceiveVirtual(s32 fd, s32 flags, const sf::OutAutoSelectBuffer &data,
                                   const sf::OutAutoSelectBuffer *addr, bool *handled, s32 *ret, s32 *err, u32 *addrlen);
         public:

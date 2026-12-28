@@ -136,7 +136,6 @@ namespace ams::mitm::ldn {
     }
 
     Result ICommunicationService::GetNetworkInfo(sf::Out<NetworkInfo> buffer) {
-        LogFormat("get_network_info %p state: %d", buffer.GetPointer(), static_cast<u32>(this->lanDiscovery.getState()));
 
         return lanDiscovery.getNetworkInfo(buffer.GetPointer());
     }
@@ -147,8 +146,6 @@ namespace ams::mitm::ldn {
     }
 
     Result ICommunicationService::GetNetworkInfoLatestUpdate(sf::Out<NetworkInfo> buffer, sf::OutArray<NodeLatestUpdate> pUpdates) {
-        LogFormat("get_network_info_latest buffer %p", buffer.GetPointer());
-        LogFormat("get_network_info_latest pUpdates %p %" PRIu64, pUpdates.GetPointer(), pUpdates.GetSize());
 
         return lanDiscovery.getNetworkInfo(buffer.GetPointer(), pUpdates.GetPointer(), pUpdates.GetSize());
     }
@@ -217,7 +214,6 @@ namespace ams::mitm::ldn {
     void ICommunicationService::onEventFired() {
         std::scoped_lock event_lock(this->event_mutex);
         if (this->state_event) {
-            LogFormat("onEventFired signal_event");
             this->state_event->Signal();
         }
     }

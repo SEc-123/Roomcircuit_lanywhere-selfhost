@@ -98,7 +98,7 @@ base=base[:a]+'''
 Result Ioctl(sf::Out<s32> ret, sf::Out<s32> error, s32 fd, u32 request, s32 count,
                      const sf::InAutoSelectBuffer &in0, const sf::InAutoSelectBuffer &in1, const sf::InAutoSelectBuffer &in2, const sf::InAutoSelectBuffer &in3,
                      const sf::OutAutoSelectBuffer &out0, const sf::OutAutoSelectBuffer &out1, const sf::OutAutoSelectBuffer &out2, const sf::OutAutoSelectBuffer &out3);
- Result EnsureUdpPort(s32,u16*,s32*,bool);
+ Result EnsureUdpPort(s32,u64,u64,u16*,s32*,bool);
  Result ReceiveVirtual(s32,s32,const sf::OutAutoSelectBuffer&,const sf::OutAutoSelectBuffer*,bool*,s32*,s32*,u32*);
  Result Socket(sf::Out<s32>,sf::Out<s32>,s32,s32,s32);
  Result Bind(sf::Out<s32>,sf::Out<s32>,s32,const sf::InAutoSelectBuffer&);
@@ -113,7 +113,7 @@ helpers='\n'.join(slices.function(source,x) for x in ['SocketStats *Find(', 'voi
 base=base.replace('/* UDP_TABLE_SOURCE */',fields+'\n'+helpers)
 methods=['Ioctl','EnsureUdpPort','Socket','Poll','Select','Recv','RecvFrom','ReceiveVirtual','Fcntl','SetSockOpt','Send','SendTo','Bind','Connect','Listen','Close','Accept','GetPeerName','GetSockName','GetSockOpt','Shutdown','ShutdownAllSockets','DuplicateSocket','Read','Write','RecvMMsg','SendMMsg']
 base=base.replace(' Result Socket(', ' Result Listen(sf::Out<s32>,sf::Out<s32>,s32,s32);\n Result Socket(',1)
-functions='\n'.join(slices.function(source,s) for s in ['tcpstream::Owner TcpOwner(','u32 TcpDispatch(','void TcpAddress(','ssize_t TakeRoomPacket(s32 fd, tcpstream::Owner owner, void *buffer, size_t size, sockaddr_in *from, s32 flags) {','BsdSpyService::BsdSpyService(','BsdSpyService::~BsdSpyService(']+['Result BsdSpyService::'+name+'(' for name in methods])
+functions='\n'.join(slices.function(source,s) for s in ['tcpstream::Owner TcpOwner(','u32 TcpDispatch(','void TcpAddress(','ssize_t TakeRoomPacket(s32 fd, tcpstream::Owner owner, u64 serial, void *buffer, size_t size, sockaddr_in *from, s32 flags) {','BsdSpyService::BsdSpyService(','BsdSpyService::~BsdSpyService(']+['Result BsdSpyService::'+name+'(' for name in methods])
 base=base.replace('/* ACTUAL_SOURCE */',functions).replace('/* BSD_PREDICATE */','static bool ShouldMitm(const sm::MitmProcessInfo&){return true;}')
 sdk=(ROOT/'console/Atmosphere-libs/libstratosphere/include/stratosphere/ncm/ncm_content_meta_id.hpp').read_text()
 base=base.replace('/* SDK_PREDICATE */','')

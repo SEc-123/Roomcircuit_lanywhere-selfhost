@@ -288,3 +288,91 @@ test('unicast and broadcast delivery kinds are negotiated separately by each rec
     await Promise.all([receiveSmall(tagged, 0x82), receiveSmall(old, 0x82)]);
     for (const peer of [host, tagged, old, outsider]) assert.equal(peer.datagrams.length, 0);
 });
+
+async function threePlayers(t) {
+    const open = await launch(t), game = 0x0100559011740000n;
+    const host = await open('Host'), one = await open('One'), two = await open('Two');
+    const peers = [host];
+    await host.create(game);
+    await host.registerV2();
+    const publish = async (roster = peers, session = 1, policy = 0) => {
+        const info = networkInfo(roster, 4, game);
+        info[16] = session;
+        info[0x62] = policy;
+        await host.publish(info);
+        assert(!host.frames.some(frame => frame.type === 0x85));
+    };
+    await publish();
+    for (const guest of [one, two]) {
+        await guest.join(host.code, { game });
+        await guest.registerV2();
+        guest.relay(0, 3, networkInfo([guest], 4, game).subarray(0x68, 0xa8));
+        await host.ldn(guest, 3);
+        peers.push(guest);
+        await publish();
+    }
+    return { open, game, host, one, two, publish };
+}
+
+async function heartbeat(peer) {
+    await peer.sendUdp(6, Buffer.alloc(4));
+    await peer.receive(peer.datagrams, b => b[4] === 0x86, 'heartbeat response');
+}
+
+test('a delayed heartbeat or data from the detached socket cannot take back a resumed UDP route', async t => {
+    const { open, game, host, one, two } = await threePlayers(t);
+    one.tcp.destroy();
+    await until(() => open.output().includes('se cortó seat 2'), 'first guest detached');
+    const fresh = await open('Resumed');
+    const token = Buffer.alloc(4);
+    token.writeUInt32LE(one.token);
+    fresh.send(6, token, Buffer.from(host.code));
+    assert.equal(await fresh.room(game), 3);
+    assert.equal(fresh.index, one.index);
+    assert.equal(fresh.ip, one.ip);
+    await fresh.registerV2();
+    await one.sendGameData(two.ip, 'stale');
+    await heartbeat(one);
+    await host.sendGameData(0xffffffff, 'broadcast');
+    await two.gameData(host, 'broadcast');
+    await fresh.gameData(host, 'broadcast');
+    await host.sendGameData(one.ip, 'unicast');
+    await fresh.gameData(host, 'unicast');
+    one.assertNoGameData();
+
+    // A previously unseen NAT port may take over immediately. Even the old
+    // port may be explicitly registered again without waiting for a timeout.
+    const rebound = await open('NAT');
+    rebound.token = fresh.token;
+    await heartbeat(rebound);
+    await host.sendGameData(one.ip, 'rebound');
+    await rebound.gameData(host, 'rebound');
+    await one.registerV2();
+    await host.sendGameData(one.ip, 'registered again');
+    await one.gameData(host, 'registered again');
+});
+
+test('UDP fragments cross a lock or unrelated departure, never a new session or admission boundary', async t => {
+    const { host, one, two, publish } = await threePlayers(t);
+    let id = 0;
+    async function split(recipient, change, allowed = false) {
+        const data = Buffer.alloc(1472, ++id);
+        await one.fragment(recipient.ip, id, data.length, 0, data.subarray(0, 1100));
+        await heartbeat(one); // the first fragment reached the relay before PUBLISH
+        await change();
+        await one.fragment(recipient.ip, id, data.length, 1100, data.subarray(1100));
+        if (allowed) await recipient.payload(one, data);
+        await one.sendGameData(recipient.ip, 'barrier');
+        await recipient.gameData(one, 'barrier');
+        assert.equal(recipient.datagrams.length, 0);
+    }
+    await split(two, () => publish(undefined, 1, 1), true);
+    await split(host, () => publish([host, one]), true);
+    await publish();
+    await split(two, async () => { await publish([host, two]); await publish(); });
+    await split(two, async () => { await publish([host, one]); await publish(); });
+    await publish([host, two]);
+    await split(two, () => publish());
+    await split(two, async () => { await host.publish(); await publish(); });
+    await split(two, () => publish(undefined, 2));
+});

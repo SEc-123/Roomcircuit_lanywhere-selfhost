@@ -68,6 +68,7 @@ fixture=fixture.replace('int stationCount(){return 0;}void updateNodes(){}void o
  std::mutex lifecycleMutex;
  Result rejectStation(u32);Result setStationAcceptPolicy(u8);
  Result addAcceptFilterEntry(MacAddress);Result clearAcceptFilter();''')
+fixture=fixture.replace('void Log(const char*,...){}', 'static std::atomic<unsigned> log_calls{};void Log(const char*,...){++log_calls;}')
 fixture=fixture.replace('/* FILTER */', '''int ResultSuccess(){return 0;}
 namespace sf{int ResultNotSupported(){return 99;}}
 /* FILTER */''')
@@ -105,9 +106,14 @@ int main(){
    lanywhere::Reset(direct);const auto info=Info(42,8);
    LANDiscovery idle,visitor;Scanner(idle,99);idle.roomScanActive=false;Visitor(visitor,info);
    lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&info,sizeof(info));
+   lanywhere::log_calls=0;
    if(idle_first) { idle.pollRoom(); }
    visitor.pollRoom();
    if(!idle_first) { idle.pollRoom(); }
+   const auto initial=visitor.notifications;
+   lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&info,sizeof(info));
+   visitor.pollRoom();
+   assert(!lanywhere::log_calls&&visitor.notifications==initial&&initial>0);
    assert(visitor.state==CommState::StationConnected&&!lanywhere::Pending());cases++;
   }
   lanywhere::Reset(direct);

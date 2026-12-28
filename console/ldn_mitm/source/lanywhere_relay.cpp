@@ -139,7 +139,7 @@ namespace ams::mitm::lanywhere {
         bool g_metadata_fingerprint_valid;
         u8 g_metadata_fingerprint[32];
         u64 g_metadata_lcid;
-        os::Tick g_metadata_checked{0};
+        os::Tick g_metadata_checked{0}, g_metadata_probe{0};
         std::atomic<u32> g_fragment_id{0};
         std::atomic<u32> g_heartbeat_sequence{0};
         u32 g_send_retries, g_send_failures;  // envíos al servidor con el búfer de salida lleno
@@ -707,11 +707,11 @@ namespace ams::mitm::lanywhere {
                 if (::sendto(fd, buf, 9 + size, MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(std::addressof(server)), sizeof(server)) >= 0) return true;
                 const int err = errno;
                 if ((err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) && tries < 40) {
-                    if (++g_send_retries % 200 == 1) Log("udp: búfer de salida lleno, reintentando (%u veces)", g_send_retries);
+                    ++g_send_retries;
                     svcSleepThread(500'000);
                     continue;
                 }
-                if (++g_send_failures % 50 == 1) Log("udp: envío perdido (%u en total), errno %d", g_send_failures, err);
+                ++g_send_failures;
                 return false;
             }
         }
@@ -781,7 +781,10 @@ namespace ams::mitm::lanywhere {
                     break;
                 case T_RelayIn:
                     if (size >= 2) {
-                        Log("ldn <- miembro %u: mensaje %u (%zu bytes)", body[0], body[1], size - 2);
+                        // SYNC can repeat for every advertisement. Log flushes to
+                        // SD while this worker holds the same lock as game UDP.
+                        if (body[1] != static_cast<u8>(LdnMsg::Sync))
+                            Log("ldn <- miembro %u: mensaje %u (%zu bytes)", body[0], body[1], size - 2);
                         EnqueueControl(body[0], static_cast<LdnMsg>(body[1]), body + 2, size - 2);
                     }
                     break;
@@ -1189,6 +1192,13 @@ namespace ams::mitm::lanywhere {
                 std::scoped_lock lock(g_lock);
                 if (g_state != RelayState::InRoom || g_my_index != 0 || !(g_capabilities & CapabilityMetadata) || !g_host_program_id) return;
                 program = g_host_program_id; lcid = g_game_id; token = g_token;
+                const auto tick = os::GetSystemTick();
+                const bool pendingVersion = g_public_group_sent && (g_capabilities & ROOM_GAME_VERSION_CAPABILITY) &&
+                    g_main_game_version.target.application_id == program && g_main_game_version.text[0] &&
+                    g_stream_epoch.load() != g_main_game_version_sent;
+                if (g_metadata_sent && !pendingVersion && g_last_metadata.program_id == program &&
+                    g_metadata_lcid == lcid && (tick - g_metadata_probe).ToTimeSpan() < TimeSpan::FromSeconds(1)) return;
+                g_metadata_probe = tick;
             }
             u8 fingerprint[32]{};
             const bool have_fingerprint = GameIdentityCacheFingerprint(fingerprint);
@@ -1430,6 +1440,8 @@ namespace ams::mitm::lanywhere {
                 g_thread_started = false;
                 // After the worker stops, compare delivery to actual game reads.
                 // Keep disk I/O outside the hot path and outside both locks.
+                if (g_send_retries || g_send_failures)
+                    Log("udp.io retries=%u failed=%u", g_send_retries, g_send_failures);
                 if (g_game_id == 0x0100559011740000ULL) {
                     u32 consumed, dropped;
                     u64 last_read, last_delivery;
@@ -1561,6 +1573,7 @@ namespace ams::mitm::lanywhere {
             if (R_FAILED(PrepareRelayWorker(s, lk))) return ResultRelayFailed();
             std::memset(g_members, 0, sizeof(g_members));
             g_sent = g_received = 0;
+            g_send_retries = g_send_failures = 0;
             udp::message_reads = udp::message_writes = udp::message_failures = 0;
             udp::size_queries = udp::local_address_queries = 0;
             {
@@ -2048,8 +2061,15 @@ namespace ams::mitm::lanywhere {
                 }
                 epoch = g_stream_epoch.load(); token = g_token;
                 sockaddr_in central{};
+                // The embedded endpoint cannot change when a game updates its
+                // advertisement. Avoid reading the SD config under the relay lock.
+#if RELAY_PROFILE_FIXED
+                const bool central_room = ::inet_pton(AF_INET, RELAY_PROFILE_IPV4, &central.sin_addr) == 1 &&
+                    central.sin_addr.s_addr == g_server.sin_addr.s_addr && htons(RELAY_PROFILE_PORT) == g_server.sin_port;
+#else
                 const bool central_room = LoadServer(&central) && central.sin_addr.s_addr == g_server.sin_addr.s_addr &&
                     central.sin_port == g_server.sin_port;
+#endif
                 push_capable = central_room && !std::strcmp(g_room_provider, "self") &&
                     (g_capabilities & APPOINTMENT_PUSH_CAPABILITY);
             }
@@ -2937,7 +2957,8 @@ namespace ams::mitm::lanywhere {
             return false;
         }
         const u8 head[2] = { dest, static_cast<u8>(msg) };
-        Log("ldn -> miembro %u: mensaje %u (%zu bytes)", dest, static_cast<u8>(msg), size);
+        if (msg != LdnMsg::Sync)
+            Log("ldn -> miembro %u: mensaje %u (%zu bytes)", dest, static_cast<u8>(msg), size);
         return SendFrame(T_Relay, head, sizeof(head), data, size);
     }
 
