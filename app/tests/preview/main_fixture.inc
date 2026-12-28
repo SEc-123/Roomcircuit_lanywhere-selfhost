@@ -19,7 +19,9 @@ int main(int argc, char **argv)
                              "olunira-catalog-restored", "game-password", "share-password",
                               "protected-and-full-rooms", "protected-room", "unlocked-room", "password-visibility", "unified-mixed", "regional-lobby", "regional-locked",
                               "community-lobby", "community-room","roomcircuit-lobby","roomcircuit-filtered","roomcircuit-rail-focus","roomcircuit-empty",
-                              "direct-owned-room", "direct-guest-shared-password", "roomcircuit-update-available" };
+                              "direct-owned-room", "direct-guest-shared-password", "roomcircuit-update-available",
+                              "mobile-scan", "mobile-confirm", "mobile-linked", "mobile-invite", "mobile-review",
+                              "mobile-unlink", "mobile-expired", "mobile-storage", "mobile-badge" };
     for (int zh = 0; zh < 2; zh++) {
         g_zh = zh != 0; ui_set_language(g_zh, false);
         snprintf(sample_games[0].name, sizeof(sample_games[0].name), "%s", zh ? "示例游戏：多人冒险与合作挑战" : "Sample game: multiplayer adventure");
@@ -33,6 +35,7 @@ int main(int argc, char **argv)
         }
         for (unsigned scene = 0; scene < sizeof(scenes) / sizeof(scenes[0]); scene++) {
             g_guide_open = false;
+            sample_phone = (MobilePanel){0};
             sample_update_available = scene == 47;
             View v = {0};
             v.sel = -1; v.next_page = LOBBY_PAGE_END; v.config_state = RelayConfigReady;
@@ -230,6 +233,34 @@ int main(int argc, char **argv)
                     snprintf(v.message,sizeof(v.message),"%s",ui_text("Open the game from HOME, then search in Local Wireless."));
                 }
             }
+            if (scene >= 48) {
+                const MobileMode modes[] = {MobileScan, MobileClaimed, MobileLinked, MobileLinked,
+                    MobileReview, MobileRemove, MobileUnpaired, MobileStorageProblem, MobileLinked};
+                sample_phone.mode = modes[scene - 48];
+                sample_phone.active = scene != 56;
+                if (scene == 56) {
+                    v.node_picker_available = v.node_directory = true;
+                    v.discovery = LobbyDiscoveryUnified;
+                }
+                strcpy(sample_phone.name, zh ? "北岛星光" : "Evening Tide");
+                if (scene == 48 || scene == 49 || scene == 51 || scene == 52)
+                    sample_phone.expires = preview_now_ms + 183000;
+                if (scene == 48 && !mobile_qr_encode(&sample_phone.qr,
+                     "https://192.0.2.80/#pair=5zVo2M2jSo5aG2Qyp5kbaUx7zCQ_52-l")) ++failures;
+                if (scene == 49) strcpy(sample_phone.check, "031573");
+                if (scene == 51 || scene == 52 || scene == 56) {
+                    strcpy(sample_phone.invite.id, "preview-invite-01");
+                    sample_phone.invite.node = 7;
+                    sample_phone.invite.room.game_id = 0x0100ABF008968000ULL;
+                    strcpy(sample_phone.invite.room.code, "AKD726");
+                }
+                if (scene == 52) {
+                    sample_phone.candidate.group = (LobbyGroup){.game_id=sample_phone.invite.room.game_id,
+                        .players=2, .max_players=4, .room_access=RoomAccessHidden, .host="Rowan"};
+                    strcpy(sample_phone.candidate.version, "1.3.2");
+                }
+                if (scene == 54) sample_phone.notice = MobileCodeExpired;
+            }
             char path[1024];
             snprintf(path, sizeof(path), "%s/main-%s-%s.png", argv[1], zh ? "zh" : "en", scenes[scene]);
             output_path = path;
@@ -246,7 +277,21 @@ int main(int argc, char **argv)
             else {
                 draw(&v);
                 // Real debug captures intentionally skip the password view.
-                if ((scene == 30 || scene == 46) && !gfx_save_png(path)) failures++;
+                if ((scene == 30 || scene == 46 || sample_phone.active) && !gfx_save_png(path)) failures++;
+                if (sample_phone.active) {
+                    if (scene != 48 && touch_action_at(1200, 684) != HidNpadButton_A) ++failures;
+                    if (scene == 48 && touch_action_at(1200, 684) != HidNpadButton_B) ++failures;
+                    for (int i = 0; i < g_zone_count; ++i)
+                        for (int j = i + 1; j < g_zone_count; ++j) {
+                            TouchZone a = g_zones[i], b = g_zones[j];
+                            if (a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y)
+                                ++failures;
+                        }
+                }
+                if (scene == 41 || scene == 56) {
+                    const int x = GFX_W - MARGIN - gfx_button_width("-", ui_text("Appointments")) - 56;
+                    if (touch_action_at(x, 42) != HidNpadButton_StickR) ++failures;
+                }
                 if (scene == 43) {
                     if (gfx_text_width(23, v.groups[0].title_en) > 600 && !g_board_title_animates) {
                         fprintf(stderr, "Focused long title did not enable scrolling in %s\n", path);

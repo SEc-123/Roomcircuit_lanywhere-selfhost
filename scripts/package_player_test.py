@@ -107,7 +107,19 @@ def main():
         assert '@CONNECTION_' not in guide and '无需输入地址或端口' in guide
         assert 'do not delete or replace the whole existing atmosphere folder' in guide
         assert 'follows the system language' in guide and '语言跟随系统' in guide
-        assert 'right stick (RS)' not in guide and '按 RS' not in guide
+        assert '按 RS 切换中英文' not in guide and 'RS to change language' not in guide
+        phone_steps = (
+            ('右摇杆（RS）', '开始配对', '六位数字', '确认绑定', '发送到 Switch', '查看房间', '选择房间', '本地无线'),
+            ('right stick (RS)', 'Start pairing', 'six digits', 'Link phone', 'Send to Switch',
+             'Review room', 'Select room', 'Local Wireless'),
+        )
+        sections = guide.split('\nEnglish\n')
+        assert len(sections) == len(phone_steps)
+        for section, steps in zip(sections, phone_steps):
+            assert 'https://49.233.147.207/' in section
+            position = 0
+            for step in steps:
+                position = section.index(step, position) + len(step)
         assert 'Community · LANywhere' in guide and '社区 · LANywhere' in guide
         assert all(name in guide for name in examples)
         assert entries['GAMES.txt'].decode('utf-8') == game_text

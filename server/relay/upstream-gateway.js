@@ -260,7 +260,7 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
     // host whose actual upstream identity matches this discovered group.
     function metadataPage(route, groups, filter) {
         const header = Buffer.alloc(5); header.writeUInt32LE(0xffffffff); header[4] = groups[0];
-        const records = [];
+        const records = [], restricted = new Set();
         for (let i = 0; i < groups[0]; i++) {
             const at = 1 + i * (6 + 0x480), codeBytes = groups.subarray(at,at+6), info = groups.subarray(at+6,at+6+0x480);
             const code = codeBytes.toString('ascii'), gameId = info.readBigUInt64LE(), hostIp = info.readUInt32LE(0x68);
@@ -268,6 +268,7 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
                 !info[0x73] || info[0x66] < 1 || info[0x66] > 8 || info[0x67] < 1 || info[0x67] > info[0x66]) return null;
             const row = Buffer.alloc(RECORD_BYTES); codeBytes.copy(row); row.writeBigUInt64LE(gameId,8);
             row[32] = info[0x67]; row[33] = info[0x66]; info.copy(row,40,0x74,0x74+32);
+            if (info[0x62] !== 0) restricted.add(i); // NetworkInfo.stationAcceptPolicy
             const owner = [...tokens.values()].find(r => r.providerId === route.provider.id && r.code === code &&
                 r.gameId === gameId && r.index === 0 && r.ip === hostIp && r.members.get(0) === hostIp && active(r.route) && r.metadata);
             if (owner) {
@@ -280,7 +281,11 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
             if (locator) route.nodeLocators.set(code + ':' + gameId, locator);
             records.push(row);
         }
-        return Buffer.concat([header,...records]); // Upstream exposes its first six only. Never invent another page.
+        const page = Buffer.concat([header,...records]); // Upstream exposes its first six only.
+        // Preserve the policy for the local directory without changing the
+        // legacy metadata bytes sent to native clients.
+        if (restricted.size) page.restricted = restricted;
+        return page;
     }
     function setAdapterMetadata(route, body) {
         const r = route.record, value = parseMetadata(body);
@@ -562,6 +567,9 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
                         return true;
                     }
                     const identity = row.toString('ascii',0,6) + ':' + row.readBigUInt64LE(8);
+                    if (page.restricted?.has(i) || rows.get(identity)?.restricted) row.restricted = true;
+                    if (request === 0x35 && registry.get(providerId).includeFullPublic && row[32] === row[33])
+                        row.communityOnly = true;
                     const locator = request === 0x35 ? page.subarray(start + RECORD_BYTES,start + stride) : routes.get(front)?.nodeLocators?.get(identity);
                     if (locator && nodeLocator.valid(locator,row.readBigUInt64LE(8),row.toString('ascii',0,6),registry.get(providerId).lanplay))
                         row.nodeLocator = Buffer.from(locator);
@@ -584,6 +592,7 @@ function create({ providers = [], send: sendFront, sendUdp, isLocalToken = () =>
             !source.readBigUInt64LE(8) || source[32] < 1 || source[33] < source[32] || source[33] > 8) return null;
         const row = Buffer.from(source);
         // External compatibility routes never advertise self-only password modes.
+        if (source.subarray(35, 40).some(Boolean)) row.restricted = true;
         row.fill(0, 35, 40);
         const identity = Buffer.concat([row.subarray(24, 32), row.subarray(16, 24), row.subarray(80)]);
         if (row[34] !== 1 || !parseMetadata(identity)) {

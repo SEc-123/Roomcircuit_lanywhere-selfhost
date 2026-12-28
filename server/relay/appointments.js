@@ -118,9 +118,26 @@ function create({ filename, now = () => Math.floor(Date.now() / 1000), maxPerSou
             readyTimer.unref();
         }
     }
-    function listing(req, current) {
+    function readinessCounts(current) {
         sweep(current);
         const counts = new Map(); for (const r of ready.values()) counts.set(r.id, (counts.get(r.id) || 0) + 1);
+        return counts;
+    }
+    // Single pass for the authenticated local feed. Never include readiness
+    // identities, per-device leases or the persistent creation budget.
+    function communityEvents(current) {
+        if (!healthy) return null;
+        const counts = readinessCounts(current), rows = [];
+        for (const [key, event] of eventsById) {
+            if (event.starts + GRACE <= current) continue;
+            const id = key.toString();
+            rows.push({ id, starts: event.starts, game: event.game.toString(16).padStart(16, '0'),
+                app: event.app.toString(16).padStart(16, '0'), interested: counts.get(id) || 0 });
+        }
+        return rows.sort((a, b) => a.starts - b.starts || a.id.length - b.id.length || a.id.localeCompare(b.id));
+    }
+    function listing(req, current) {
+        const counts = readinessCounts(current);
         const own = ready.get(req.identity)?.id;
         const sorted = events.filter(e => Number(e.starts) + GRACE > current).sort((a,b) =>
             Number(b.id === own) - Number(a.id === own) ||
@@ -210,6 +227,6 @@ function create({ filename, now = () => Math.floor(Date.now() / 1000), maxPerSou
         const key = [starts.toString(), game.toString(), app.toString()];
         return events.find(event => event.starts === key[0] && event.game === key[1] && event.app === key[2])?.id ?? null;
     }
-    return { handle, activeAppointment, detail, createdAppointment, healthy: () => healthy };
+    return { handle, activeAppointment, detail, createdAppointment, communityEvents, healthy: () => healthy };
 }
 module.exports = { create, parse, response, validateState: validate, STATUS };

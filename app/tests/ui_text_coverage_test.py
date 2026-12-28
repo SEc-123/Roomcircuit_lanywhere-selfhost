@@ -5,7 +5,7 @@ import re
 
 root = pathlib.Path(__file__).resolve().parents[2]
 main = '\n'.join((root / 'app/source' / name).read_text(encoding='utf-8')
-                 for name in ('main.c', 'room_password.c'))
+                 for name in ('main.c', 'room_password.c', 'mobile_view.c'))
 dictionary = (root / 'app/source/ui_text.c').read_text(encoding='utf-8')
 literal = r'"(?:\\.|[^"\\])*"'
 tr = re.findall(r'TR\(\s*' + literal + r'\s*,\s*(' + literal + r')\s*\)', main, re.S)

@@ -2,6 +2,7 @@
 
 const { performance } = require('node:perf_hooks');
 const { RECORD_BYTES } = require('./room-metadata');
+const { SIZE: LOCATOR_BYTES } = require('./node-locator');
 const { PAGE_SIZE, END } = require('./group-page');
 const { COMMUNITY_MATCH } = require('./regional-directory');
 
@@ -18,6 +19,23 @@ function create({ providerIds, queryProvider, selfRows, regional, community, now
     const otherProviders = providerIds.filter(id => id !== community?.source);
     const total = 1 + providerIds.length;
 
+    function nodeRows(rows, previous) {
+        // Carry only the access state of the exact still-advertised session.
+        // No passwords, proofs or client addresses are stored in this state.
+        const known = new Map();
+        const key = locator => locator.subarray(0, 38).toString('hex') + ':' + locator.readUInt32LE(40);
+        for (const item of previous || []) {
+            if (item.communityAccess) known.set(key(item.locator), item.communityAccess);
+        }
+        return rows.map(row => {
+            const locator = row.nodeLocator && Buffer.from(row.nodeLocator);
+            const access = locator?.length === LOCATOR_BYTES && locator[38] ?
+                known.get(key(locator)) || { restricted: false, revision: 0 } : null;
+            return { summary: Buffer.from(row), locator, restricted: row.restricted, upstreamAddress: rows.upstreamAddress,
+                communityAccess: access };
+        });
+    }
+
     async function refreshProvider(provider) {
         let rows;
         try { rows = await queryProvider(provider); } catch { rows = null; }
@@ -26,13 +44,16 @@ function create({ providerIds, queryProvider, selfRows, regional, community, now
             sources.delete(provider);
             return;
         }
-        const source = { time: now(), rows: rows.map(row => pack(row, provider)),
-            nodeRows: rows.map(row => ({ summary: Buffer.from(row), locator: row.nodeLocator && Buffer.from(row.nodeLocator), upstreamAddress: rows.upstreamAddress })) };
+        const communityRows = nodeRows(rows, sources.get(provider)?.communityRows);
+        communityRows.upstreamAddress = rows.upstreamAddress;
+        const nativeRows = communityRows.filter((_, i) => !rows[i].communityOnly);
+        const source = { time: now(), rows: nativeRows.map(item => pack(item.summary, provider)),
+            nodeRows: nativeRows, communityRows };
         source.nodeRows.upstreamAddress = rows.upstreamAddress;
         if (community?.source === provider) {
             // The direct client requires a resolved LCID. Keep legacy sentinel
             // rooms reachable through their existing compatibility route.
-            source.directRows = rows.map((row, i) => row.readBigUInt64LE(8) === 0xffffffffffffffffn ?
+            source.directRows = nativeRows.map(({ summary: row }, i) => row.readBigUInt64LE(8) === 0xffffffffffffffffn ?
                 source.rows[i] : pack(row, community.provider, community.endpoint.wire));
         }
         sources.set(provider, source);
@@ -136,19 +157,35 @@ function create({ providerIds, queryProvider, selfRows, regional, community, now
         return Buffer.concat([head, ...rows]);
     }
 
-    function nodeSources() {
-        const time = now();
+    function addUpstreams(available, time, forCommunity = false) {
         refresh(time); refreshCommunity(time);
-        const available = new Map();
-        available.set('self', selfRows().map(summary => ({ summary, locator: null, gameVersion: summary.gameVersion })));
         for (const provider of providerIds) {
             const source = sources.get(provider);
-            if (source && time - source.time <= SOURCE_MAX_AGE_MS) available.set(provider, source.nodeRows);
+            if (source && time - source.time <= SOURCE_MAX_AGE_MS)
+                available.set(provider, forCommunity ? source.communityRows : source.nodeRows);
         }
+    }
+
+    function nodeSources() {
+        const available = new Map();
+        available.set('self', selfRows().map(summary => ({ summary, locator: null, gameVersion: summary.gameVersion })));
+        addUpstreams(available, now());
         return available;
     }
 
-    return { page, nodeSources, shutdown: () => {
+    // Share the native lobby's bounded, on-demand queries and expiry rules.
+    // The community caller supplies its own stricter local visibility filter.
+    function communitySources() {
+        const time = now(), available = new Map();
+        addUpstreams(available, time, true);
+        refreshRegional(time);
+        if (regionalSource && time - regionalSource.time <= SOURCE_MAX_AGE_MS) {
+            available.set(regional.provider, regionalSource.rows.map(row => ({ summary: row.subarray(0, RECORD_BYTES) })));
+        }
+        return { sources: available, refreshing: refreshing || refreshingCommunity || refreshingRegional };
+    }
+
+    return { page, nodeSources, communitySources, shutdown: () => {
         closed = true;
         regional?.shutdown();
         regionalSource = null;

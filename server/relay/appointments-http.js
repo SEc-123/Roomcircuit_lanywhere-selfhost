@@ -1,6 +1,7 @@
 'use strict';
 
 const { STATUS } = require('./appointments');
+const { timingSafeEqual } = require('node:crypto');
 
 const MAX_BODY_BYTES = 1024;
 const BODY_TIMEOUT_MS = 5000;
@@ -219,4 +220,35 @@ function create({ store, available, rooms, rateAllowed, sourceAddress = req => r
     };
 }
 
-module.exports = { create };
+// This route includes Switch selection data. Do not reuse the public
+// Origin/proxy trust rules, accept browser requests, or trust forwarded IPs.
+function createCommunity({ port, bind, available, key, snapshot, rateAllowed }) {
+    if (bind !== '127.0.0.1' || typeof key !== 'string' || !/^[!-~]{32,512}$/.test(key))
+        throw new Error('Community feed requires a loopback web listener and a private key of 32 to 512 characters');
+    const expected = Buffer.from('Bearer ' + key);
+    const hosts = new Set(['127.0.0.1:' + port, 'localhost:' + port]);
+    return function handleCommunity(req, res) {
+        const now = clock();
+        const fail = (status, error) => write(res, status, { now, error }, true);
+        const { headers, socket } = req;
+        if (socket.localAddress !== bind || socket.remoteAddress !== bind || !hosts.has(headers.host) ||
+            req.headersDistinct.host?.length !== 1 || Object.keys(headers).some(name =>
+                /^(?:origin|referer|forwarded|via|x-real-ip|sec-fetch-site|sec-fetch-dest|sec-fetch-user)$/.test(name) ||
+                name.startsWith('x-forwarded-'))) return fail(403, 'forbidden');
+        const auth = Buffer.from(headers.authorization || '');
+        if (req.headersDistinct.authorization?.length !== 1 || auth.length !== expected.length ||
+            !timingSafeEqual(auth, expected)) return fail(403, 'forbidden');
+        if (req.method !== 'GET') {
+            res.setHeader('Allow', 'GET');
+            return fail(405, 'invalid');
+        }
+        if (headers['transfer-encoding'] !== undefined || Number(headers['content-length'] || 0))
+            return fail(400, 'invalid');
+        if (!available()) return fail(503, 'unavailable');
+        if (!rateAllowed(socket.remoteAddress)) return fail(429, 'limit');
+        try { return write(res, 200, snapshot(now)); }
+        catch { return fail(503, 'unavailable'); }
+    };
+}
+
+module.exports = { create, createCommunity };

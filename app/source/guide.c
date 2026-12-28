@@ -29,6 +29,11 @@ static const GuidePage pages_zh[] = {
         "选中约局按 A 加入或退出。按 L 发起新约局。",
         "开场前 30 分钟起按 Y 准备，临近开场按 X 找房。"
     }, "加入可收开房提醒。房主按 Y 准备后开房可关联约局。" },
+    { "手机邀请", {
+        "在大厅按下右摇杆（RS）或点「手机」，用手机扫码。",
+        "手机申请绑定，核对六位数字后在主机按 A。",
+        "从手机发送房间，在大厅按 RS 查看并选房。"
+    }, "在「手机」页按 Y 可解绑。请勿分享二维码或 SD 卡数据。" },
     { "连不上", {
         "确认联网，尽量使用相同游戏版本。",
         "使用“本地无线”，别选游戏的官方在线模式。",
@@ -76,6 +81,11 @@ static const GuidePage pages_en[] = {
         "A to join or leave a selected appointment. L to create.",
         "Y for Ready from 30 min before. X to find rooms."
     }, "Join for room alerts. Hosts can mark Ready before opening a room to link it." },
+    { "Phone invitations", {
+        "Press the right stick (RS) or tap Phone. Scan the QR code.",
+        "Request a link, compare all six digits, then press A here.",
+        "Send a room from your phone. Press RS to review it."
+    }, "Press Y on Phone to unlink. Keep your QR code and SD card private." },
     { "Cannot connect?", {
         "Check internet. Use the same game version where possible.",
         "Choose Local Wireless in the game's menu.",
@@ -99,6 +109,7 @@ static const GuidePage pages_en[] = {
 };
 
 enum { PageCount = sizeof(pages_zh) / sizeof(pages_zh[0]), Margin = 56, Footer = 648 };
+_Static_assert(sizeof(pages_en) / sizeof(pages_en[0]) == PageCount, "guide languages must match");
 static int page_index(int page) { return page < 0 ? 0 : page >= PageCount ? PageCount - 1 : page; }
 int guide_page_count(void) { return PageCount; }
 

@@ -19,7 +19,7 @@ SOURCE = HERE.parent.parent / 'source'
 FUNCTIONS = ['tr_error', 'button_mask', 'add_zone', 'touch_action_at', 'hosting_node_label', 'storage_health_text', 'show_matching', 'external_room_expired', 'supports_reserved', 'is_self_network', 'can_enter_game_password', 'room_password_allows_launch', 'match_state_text', 'list_error_title', 'status_pill', 'seats',
              'local_game_info', 'room_catalog_match', 'game_info_has_lcid', 'room_title', 'direct_host_title', 'display_game_icon', 'room_title_note', 'provider_label', 'region_label', 'group_card', 'draw_room_password_panel', 'matching_column', 'network_offline_hint', 'list_error_hint', 'groups_column', 'can_change_visibility', 'can_change_provider', 'can_change_host_region', 'current_host_line_available', 'is_self_room_context', 'can_share_game_password', 'provider_column', 'private_column',
              'appointment_entry_available', 'side_column', 'room_board_available',
-             'draw_brand', 'draw_update_action', 'board_game_title', 'board_room_node', 'board_room_region', 'draw_room_board', 'draw_board_header', 'draw_password_visibility', 'draw_update_entry', 'draw_appointments_link', 'draw_board_route', 'draw', 'draw_no_service']
+             'draw_brand', 'draw_update_action', 'board_game_title', 'board_room_node', 'board_room_region', 'draw_room_board', 'draw_phone_link', 'draw_board_header', 'draw_password_visibility', 'draw_update_entry', 'draw_appointments_link', 'draw_board_route', 'draw', 'draw_no_service']
 
 
 def block_end(source, start):
@@ -87,6 +87,7 @@ static const char *nodes_ui_location(uint32_t id) {
 #include "gfx.h"
 #include "guide.h"
 #include "lobby_model.h"
+#include "mobile_link.h"
 #include "game_catalog.h"
 static GameCatalog g_catalog;
 #include "relay_config.h"
@@ -112,6 +113,9 @@ static GameInfo sample_games[2];
 static const char *output_path;
 static unsigned failures;
 static bool sample_update_available;
+static MobilePanel sample_phone;
+const MobilePanel *mobile_panel(void) { return &sample_phone; }
+bool mobile_has_invite(void) { return sample_phone.mode == MobileLinked && sample_phone.invite.id[0]; }
 bool roomcircuit_storage_available(void) { return true; }
 static bool update_ui_available(void) { return sample_update_available; }
 static const char *update_ui_app_version(void) { return PREVIEW_APP_VERSION; }
@@ -127,15 +131,16 @@ static const GameInfo *game_info(u64 id) {
     GameInfo *g = &sample_games[id % 2]; g->id = id; g->lcids[0] = id - 100;
     return g;
 }
-static void save_capture_if_requested(void) { if (!gfx_save_png(output_path)) failures++; }
+static void save_capture_if_requested(void) { if (sample_phone.active || !gfx_save_png(output_path)) failures++; }
 ''' + extracted + '\n' + (HERE / 'main_fixture.inc').read_text()
     version = json.loads((SOURCE.parents[1] / 'package.json').read_text())['version']
     source = source.replace('PREVIEW_APP_VERSION', json.dumps(version))
     flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', '--libs', 'freetype2', 'libpng'], text=True))
     with tempfile.TemporaryDirectory(prefix='main-preview-') as temporary:
         build = Path(temporary); generated = build / 'main_render.c'; generated.write_text(source)
-        command = [os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-DRELAY_PROFILE_FIXED=1',
+        command = [os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-DRELAY_PROFILE_FIXED=1', '-DUEvent=int',
                    '-I' + str(HERE), '-I' + str(SOURCE), str(generated), str(SOURCE / 'gfx.c'), str(SOURCE / 'guide.c'),
+                   str(SOURCE / 'mobile_view.c'), str(SOURCE / 'mobile_qr.c'),
                    str(SOURCE / 'ui_text.c'), str(SOURCE / 'lobby_model.c'), str(SOURCE / 'game_catalog.c'), str(HERE / 'host_switch.c'),
                    '-o', str(build / 'main-preview')] + flags + ['-lm']
         subprocess.run(command, check=True)
@@ -150,7 +155,7 @@ static void save_capture_if_requested(void) { if (!gfx_save_png(output_path)) fa
     print(result.stdout, end='')
     paths = [SOURCE / name for name in ['main.c', 'gfx.c', 'gfx.h', 'ui_text.c', 'ui_text.h', 'guide.c', 'guide.h',
                                        'lobby_model.c', 'lobby_model.h', 'game_catalog.c', 'game_catalog.h', 'relay_config.h',
-                                       'nodes_ui.c']]
+                                       'nodes_ui.c', 'mobile_view.c', 'mobile_link.h', 'mobile_qr.c', 'mobile_qr.h']]
     paths += [SOURCE.parent.parent / 'common' / name for name in ['relay_profile.h', 'regional_relay.h']]
     paths += [HERE / 'main_fixture.inc', HERE / 'render_main.py', HERE / 'host_switch.c', HERE / 'switch.h']
     report = {

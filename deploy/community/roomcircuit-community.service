@@ -1,0 +1,36 @@
+[Unit]
+Description=RoomCircuit community
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=roomcircuit-community
+Group=roomcircuit-community
+WorkingDirectory=/opt/roomcircuit-community/current/server/community
+Environment=NODE_ENV=production
+Environment=PORT=11465
+Environment=ROOMCIRCUIT_DB=/var/lib/roomcircuit-community/community.sqlite
+Environment=ROOMCIRCUIT_RELAY_URL=http://127.0.0.1:11464
+EnvironmentFile=/etc/roomcircuit-community/community.env
+ExecStart=@NODE@ /opt/roomcircuit-community/current/server/community/server.js
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/roomcircuit-community
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

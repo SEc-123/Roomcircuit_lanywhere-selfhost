@@ -112,6 +112,23 @@ test('configuration accepts documented values and rejects injection, duplicates 
         'LANYWHERE_CREATE_PER_MIN=0', 'LANYWHERE_CREATE_PER_MIN=1001']) assert.throws(() => validateConfig(setting), /between/);
 });
 
+test('private community feed key only permits a loopback web listener', () => {
+    const name = 'ROOMCIRCUIT_COMMUNITY_KEY=';
+    const key = name + 'aZ_-0123'.repeat(4);
+    const local = { localAddresses: ['127.0.0.1', '192.0.2.10'] };
+    validateConfig(key + '\nROOMCIRCUIT_WEB_PORT=11464', local);
+    validateConfig('ROOMCIRCUIT_WEB_BIND=127.0.0.1\n' + key, local);
+    validateConfig(name + 'x'.repeat(128), local);
+    for (const invalid of ['x'.repeat(31), 'x'.repeat(129), '字'.repeat(32), 'x'.repeat(32) + '=', '+/'.repeat(16)])
+        assert.throws(() => validateConfig(name + invalid, local), /base64url/);
+    for (const bind of ['0.0.0.0', '192.0.2.10']) {
+        const web = 'ROOMCIRCUIT_WEB_PORT=11464\nROOMCIRCUIT_WEB_ORIGIN=https://example.org\nROOMCIRCUIT_WEB_BIND=' + bind;
+        validateConfig(web, local);
+        assert.throws(() => validateConfig(web + '\n' + key, local), /loopback/);
+        assert.throws(() => validateConfig(key + '\n' + web, local), /loopback/);
+    }
+});
+
 test('real relay smoke, private metrics and drain readiness', { timeout: 20000 }, async (t) => {
     const { child, env, port, readiness } = await relay(t);
     assert.match((await tool('smoke-relay.cjs', ['127.0.0.1', String(port)], env)).stdout, /bidirectional UDP, leave/);

@@ -56,24 +56,63 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
         return data;
     }
 
-    function isLive(sources, nodeId, hostIp, identity, expectedEndpoint = null) {
-        if (!(directMask & (1 << nodeId))) return false;
+    function liveItem(sources, nodeId, hostIp, identity, expectedEndpoint = null) {
+        if (!(directMask & (1 << nodeId))) return null;
         const provider = nodes.find(node => node.id === nodeId)?.provider;
-        if (!provider) return false;
-        let matches = 0;
-        for (const { summary, locator: candidate, upstreamAddress } of sources.get(provider) || []) {
-            if ((!expectedEndpoint || upstreamAddress === expectedEndpoint) && locator.valid(candidate, summary.readBigUInt64LE(8), summary.toString('ascii', 0, 6), true) &&
-                candidate.readUInt32LE(40) === hostIp && candidate.subarray(0, 38).equals(identity)) {
-                if (++matches > 1) return false;
-            }
+        if (!provider) return null;
+        let match = null;
+        for (const item of sources.get(provider) || []) {
+            const { summary, locator: candidate, upstreamAddress } = item;
+            if ((expectedEndpoint && upstreamAddress !== expectedEndpoint) || !Buffer.isBuffer(candidate) ||
+                candidate.length !== locator.SIZE || candidate.readUInt32LE(40) !== hostIp ||
+                !candidate.subarray(0, 38).equals(identity) ||
+                !locator.valid(candidate, summary.readBigUInt64LE(8), summary.toString('ascii', 0, 6), true)) continue;
+            if (match) return null;
+            match = item;
         }
-        return matches === 1;
+        return match;
     }
 
     function exchangeMetadata(request, sourceAddress) {
         const sources = source();
-        return metadata.exchange(request, sourceAddress, directMask,
-            (id, hostIp, identity) => isLive(sources, id, hostIp, identity));
+        let item;
+        const reply = metadata.exchange(request, sourceAddress, directMask, (id, hostIp, identity) => {
+            item = liveItem(sources, id, hostIp, identity);
+            return Boolean(item);
+        });
+        // For the sidecar a protected session stays restricted after the
+        // 45-second title lease expires, until its verified host clears it.
+        if (item?.communityAccess && reply.readUInt32LE() === directRoomMetadata.STATUS.OK &&
+            request.readUInt32LE() === 1 && item.communityAccess.restricted !== Boolean(request[50])) {
+            item.communityAccess.restricted = Boolean(request[50]);
+            item.communityAccess.revision++;
+        }
+        return reply;
+    }
+
+    // A sidecar selection must match the same locator, routing flags and
+    // leased declarations that a fresh native room-list request would see.
+    // Index a whole live provider once, rejecting ambiguous direct sessions.
+    function communityRows(node, items) {
+        const rows = [], direct = new Map();
+        for (const item of items) {
+            const row = room(node, item);
+            if (!row) continue;
+            if (node.protocol !== 2 || row.readUInt32LE(340) !== DIRECT) {
+                rows.push({ item, row, version: item.gameVersion || '' });
+                continue;
+            }
+            const hostIp = row.readUInt32LE(384), identity = row.subarray(344, 382);
+            const key = hostIp + ':' + identity.toString('hex');
+            direct.set(key, direct.has(key) ? null : { item, row, hostIp, identity });
+        }
+        for (const entry of direct.values()) {
+            if (!entry) continue;
+            const { item, row, hostIp, identity } = entry;
+            rows.push({ item, row: metadata.decorate(row, node.id, hostIp, identity),
+                version: metadata.gameVersion(node.id, hostIp, identity) });
+        }
+        return rows;
     }
 
     function page(request, annotated = false, withVersions = false) {
@@ -91,7 +130,7 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
             const hostIp = row.readUInt32LE(384), identity = row.subarray(344, 382);
             if (family(metadata.filterTitle(node, hostIp, identity)) !== family(game)) return false;
             const endpoint = node >= customNodes.FIRST ? [...row.subarray(396, 400)].join('.') : null;
-            return isLive(sources, node, hostIp, identity, endpoint);
+            return Boolean(liveItem(sources, node, hostIp, identity, endpoint));
         }
         for (const [key, value] of snapshots)
             if (time - value.at > 30000) snapshots.delete(key);
@@ -145,7 +184,7 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
             const node = row.readUInt32LE(336), hostIp = row.readUInt32LE(384);
             const identity = row.subarray(344, 382);
             const endpoint = node >= customNodes.FIRST ? [...row.subarray(396, 400)].join('.') : null;
-            const direct = row.readUInt32LE(340) === DIRECT && isLive(sources, node, hostIp, identity, endpoint);
+            const direct = row.readUInt32LE(340) === DIRECT && Boolean(liveItem(sources, node, hostIp, identity, endpoint));
             const base = direct ? metadata.decorate(row, node, hostIp, identity) : row;
             // Recheck the lease on cached pages. Never return a closed or
             // reassigned room as a match based on its previous declaration.
@@ -166,7 +205,7 @@ function create({ source, providerIds, communityDirect, nodes = catalog.nodes, h
         }
         return Buffer.concat([header, ...annotatedRows]);
     }
-    return { status, page, exchangeMetadata, enabledMask: hostMask, shutdown: () => {
+    return { status, page, exchangeMetadata, communityRows, enabledMask: hostMask, shutdown: () => {
         snapshots.clear();
         metadata.shutdown();
     } };

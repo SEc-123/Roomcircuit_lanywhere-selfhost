@@ -66,6 +66,8 @@ const STATS_PORT = envInt('LANYWHERE_STATS_PORT', 11461, 0, 65535);
 const PUBLIC_PORT = envInt('LANYWHERE_PUBLIC_PORT', 11463, 0, 65535);
 const OPS_PORT = envInt('LANYWHERE_OPS_PORT', 0, 0, 65535);
 const WEB_PORT = process.env.LANYWHERE_LANPLAY_REALM ? 0 : envInt('ROOMCIRCUIT_WEB_PORT', 0, 0, 65535);
+const COMMUNITY_KEY = WEB_PORT ? process.env.ROOMCIRCUIT_COMMUNITY_KEY : undefined;
+delete process.env.ROOMCIRCUIT_COMMUNITY_KEY; // Child LAN Play realms never need the sidecar credential.
 const LANPLAY_PORT = envInt('LANYWHERE_LANPLAY_PORT', 0, 0, 65535);
 const LANPLAY_BIND = process.env.LANYWHERE_LANPLAY_BIND_ADDRESS || '0.0.0.0';
 if (!net.isIPv4(LANPLAY_BIND)) throw new Error('Invalid LAN Play bind address');
@@ -147,7 +149,7 @@ const LIMITS = {
     dataPackets: envInt('LANYWHERE_DATA_PACKETS_PER_SEC', 1000, 1, 10000),
     roomsTotal: 3000,
     perMinute: { create: envInt('LANYWHERE_CREATE_PER_MIN', 120, 1, 1000), join: 30, find: 120, match: 600,
-        appointments: 120, appointmentSubscribe: 30, gameCode: 120, gameAuth: 12, unifiedLobby: 120,
+        appointments: 120, appointmentSubscribe: 30, gameCode: 120, gameAuth: 12, unifiedLobby: 120, community: 360,
         directRoomMetadata: 120 },
 };
 const STATE_FILE = path.join(process.env.LANYWHERE_STATE_DIR ?? __dirname, 'traffic.json');
@@ -209,6 +211,7 @@ const providerDiagnostics = upstreamGateway.createDiagnostics({
     emit: event => log(`provider=${event.provider} reason=${event.reason} code=${event.code} events=${event.events}`),
 });
 const realms = !realmId && envInt('LANYWHERE_ENABLE_LANPLAY_UPSTREAM', 0, 0, 1) ? require('./lanplay-realms').create({ count, providers: [...builtinLanplayProviders.filter(p=>regionIds.includes(p.id)), ...customLanplayProviders],
+    includeFullPublic: Boolean(COMMUNITY_KEY),
     paused: () => paused, log: (...a) => log(...a), onEvent: providerDiagnostics.record }) : null;
 let realmTraffic = 0, realmTransportReady = false, realmNativePort = 0, realmUpstreamAddress = null;
 let realmFirstDiscoveryWindow = false, realmReadySent = false, realmDiscoveryTimer = null;
@@ -696,6 +699,8 @@ function exchangeGameCode(socket, body) {
         publication.gameAccess = length ? { shared: Buffer.from(passcode) } : undefined;
         if (previous?.hash) matches.roomChanged(room, true);
     }
+    if (COMMUNITY_KEY && Boolean(previous) !== Boolean(publication.gameAccess))
+        publication.communitySession = crypto.randomBytes(16).toString('hex');
     appointmentPush?.roomChanged(room);
     return replyGameCode(socket, status.OK);
 }
@@ -932,11 +937,19 @@ function onFrame(socket, type, body) {
         if (!realmId || !socket.remoteAddress || !['127.0.0.1','::ffff:127.0.0.1'].includes(socket.remoteAddress) ||
             socket.member || body.length !== 12)
             return sendError(socket,E.BAD_REQUEST,'Invalid node locator query.');
+        const withFull = process.env.LANYWHERE_REALM_FULL_PUBLIC === '1';
         const {entries,nextOffset} = groupPage({rooms:rooms.values(),lcid:body.readBigUInt64LE(),
-            offset:body.readUInt32LE(8),isOpen});
+            offset:body.readUInt32LE(8), isOpen: room => isOpen(room) ||
+                (withFull && !paused && !draining && active(room.members[0]) &&
+                    !room.published.gameAccess && room.published.info[ACCEPT_POLICY] === 0)});
         const head=Buffer.alloc(5);head.writeUInt32LE(nextOffset);head[4]=entries.length;
-        return send(socket,nodeDirectory.REALM_RESPONSE,Buffer.concat([head,...entries.map(room=>
-            Buffer.concat([roomMetadata.summary(room),lanplay?.locator(room.code)||Buffer.alloc(nodeLocator.SIZE)]))]));
+        return send(socket,nodeDirectory.REALM_RESPONSE,Buffer.concat([head,...entries.map(room => {
+            // This loopback-only child response passes the guest-list restriction
+            // to the parent. The gateway strips it from native compatibility rows.
+            const summary = roomMetadata.summary(room, withFull && !isOpen(room) ? describeGameAccess(room) : undefined);
+            if (withFull && room.published.info[ACCEPT_POLICY] !== 0) summary[35] = 2;
+            return Buffer.concat([summary, lanplay?.locator(room.code) || Buffer.alloc(nodeLocator.SIZE)]);
+        })]));
     }
     if (type === pushProtocol.SUBSCRIBE) {
         if (!appointmentPush || !upstreams.isSelf(socket) || socket.member)
@@ -1096,6 +1109,11 @@ function onFrame(socket, type, body) {
                         appointmentId = requested;
                 }
                 room.published = { member, info, lcid: room.gameId, connected, gameAccess, appointmentId };
+                if (COMMUNITY_KEY) {
+                    const sameRoom = sameSession && previousPolicy === info[ACCEPT_POLICY] &&
+                        previous.info.subarray(0, 38).equals(info.subarray(0, 38));
+                    room.published.communitySession = sameRoom ? previous.communitySession : crypto.randomBytes(16).toString('hex');
+                }
                 for (const station of connected) {
                     clearTimeout(station.admission);
                     station.admission = null;
@@ -1487,6 +1505,28 @@ function publicGroups() {
     return out.sort((a, b) => b.players - a.players).slice(0, 50);
 }
 
+function communitySelfRows() {
+    const rows = [];
+    for (const room of rooms.values()) {
+        const host = room.members[0], publication = room.published;
+        if (!room.gameId || !publication || publication.member !== host || !active(host) ||
+            host.socket.writableEnded || publication.info[ACCEPT_POLICY] !== 0 || publication.gameAccess) continue;
+        const native = upstreams.isSelf(host.socket);
+        if (!native && !(room.net13 && (host.socket.emulatorBridge || host.socket.lanPlayPeer))) continue;
+        rows.push({
+            summary: roomMetadata.summary(room, describeGameAccess(room)),
+            gameVersion: roomMetadata.gameVersion(room), session: publication.communitySession,
+            // Bridged local emulator hosts can be seen in game discovery but
+            // have no selectable row in the Switch node directory.
+            joinable: native && hasSeat(room), crossplay: Boolean(room.net13),
+            // The binding was validated at publication. A later display-name
+            // or edition edit cannot assign this session to another event.
+            appointmentId: publication.appointmentId ? publication.appointmentId.toString() : null,
+        });
+    }
+    return rows;
+}
+
 function appointmentWebRooms(id, now) {
     const event = appointments.activeAppointment(id, now);
     if (!event) return [];
@@ -1558,6 +1598,14 @@ const appointmentWeb = require('./appointments-web').create({
         { id: 'lanplay', port: LANPLAY_PORT, transport: 'UDP' },
     ],
     store: appointments, available: () => ready && !paused && !draining,
+    community: COMMUNITY_KEY && {
+        key: COMMUNITY_KEY, rateAllowed: ip => allowed(ip, 'community'),
+        snapshot: require('./community-feed').create({
+            nodes: [...require('./node-catalog').nodes, ...customNodes], providerIds: upstreams.lobbyProviders(),
+            regional: Boolean(regionalEndpoint), lobby: unifiedLobby, customLobby, directory: extendedNodesLobby,
+            selfRows: communitySelfRows, events: appointments.communityEvents,
+        }),
+    },
     rooms: appointmentWebRooms, rateAllowed: ip => allowed(ip, 'appointments'), log,
 });
 const listenersReady = Promise.all([...emulatorServices.map(service => service.ready), appointmentWeb?.ready, lanplay?.ready]);

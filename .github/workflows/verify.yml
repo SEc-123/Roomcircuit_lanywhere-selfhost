@@ -8,7 +8,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,3 +28,30 @@ jobs:
           bash -n deploy/start-crossplay-test.sh
       - name: Release and deployment helper syntax
         run: python3 -m py_compile scripts/package.py scripts/release-bundle.py scripts/toolchain/verify_switch_build.py deploy/state-backup.py
+  community:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: server/community/package-lock.json
+      - name: Community HTTP, WebSocket, identity and notifications
+        working-directory: server/community
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node make-icons.cjs
+          git diff --exit-code -- web/icons.js web/licences.txt
+          npm test
+      - name: Verify relay isolation and Switch handoff
+        run: |
+          node --test server/relay/test-community-feed.js deploy/community/test-config.cjs
+          python3 -B app/tests/mobile_community_test.py
+          python3 -B deploy/community/test-package.py
+          python3 -B deploy/community/package.py --offline "$RUNNER_TEMP/roomcircuit-community.tar.gz"
+          bash -n deploy/community/install-systemd.sh
+          bash -n deploy/community-edge/install.sh

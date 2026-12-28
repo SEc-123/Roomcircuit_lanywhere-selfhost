@@ -116,6 +116,14 @@ test('browser, emulator UI and Switch share events, readiness, room lookup and a
         assert.match(game.name, /[A-Za-z]/);
         assert.match(game.zh, /\p{Script=Han}/u);
     }
+    // Independently documented local-wireless pairs are kept separate from
+    // the offline NACP observations. The public API never learns new entries
+    // from untrusted room titles.
+    const observed = new Set(observations.map(row => row.appid));
+    assert.deepEqual(options.games.filter(row => !observed.has(row.app)), [
+        { game: '0100152000022000', app: '0100152000022000', name: 'Mario Kart 8 Deluxe', zh: '马力欧卡丁车8 豪华版' },
+        { game: '01006F8002326000', app: '01006F8002326000', name: 'Animal Crossing: New Horizons', zh: '集合啦！动物森友会' },
+    ]);
     await native('list', {}, { 'X-RoomCircuit-Client': 'unknown' }, 403);
     await native('list', {}, { Origin: http }, 403);
     await native('list', {}, { 'Sec-Fetch-Mode': 'cors' }, 403);

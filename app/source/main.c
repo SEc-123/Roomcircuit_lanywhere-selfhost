@@ -26,6 +26,7 @@
 #include "game_catalog_bin.h"
 #include "appointments_model.h"
 #include "appointments_view.h"
+#include "mobile_link.h"
 #include "room_password.h"
 #include "update_ui.h"
 #include "nodes_ui.h"
@@ -597,6 +598,29 @@ static u64 now_ms(void)
     return armTicksToNs(armGetSystemTick()) / 1000000;
 }
 
+/* Invitation reviews use their own exact, paginated snapshot. They must not
+ * rewrite the player's lobby page, selected filters, or hosting route. */
+static bool mobile_fetch_page(const MobileInvite *invite, u32 offset, u32 snapshot, MobilePage *page)
+{
+    if (invite->node == NODE_SHARED_CAPACITY) {
+        if (!relay_config_ipv4_valid(RELAY_PROFILE_EU_IPV4)) return false;
+        enum LobbyDiscovery discovery = LobbyDiscoveryUnified;
+        enum LobbyDirectory directory = LobbyDirectoryRegional;
+        const LobbyPage result = lanywhere_list_unified((UnifiedRoomsRequest){offset, snapshot},
+            page->groups, page->sources, &page->info, &discovery, &directory);
+        return result.count >= 0 && directory == LobbyDirectoryRegional && discovery == LobbyDiscoveryUnified;
+    }
+    if (invite->node >= NODE_SHARED_CAPACITY) return false;
+    if (!offset && invite->node >= NODE_CATALOG_COUNT) nodes_ui_refresh_catalog(&g_lanywhere_list);
+    if (!nodes_ui_valid(invite->node)) return false;
+    bool supported = true;
+    const NodeRoomsRequest request = {.offset = offset, .snapshot = snapshot,
+        .game_id = invite->room.game_id, .node_mask = 1u << invite->node};
+    const LobbyPage result = lanywhere_list_nodes(request, page->groups, page->sources, page->rows,
+        page->versions, &page->info, &supported);
+    return supported && result.count >= 0;
+}
+
 static void list_thread(void *arg)
 {
     (void)arg;
@@ -625,6 +649,7 @@ static void list_thread(void *arg)
             return;
         if (room_password_worker_exchange(&g_lanywhere_list) || appointments_worker_exchange(&g_lanywhere_list))
             continue;
+        if (mobile_directory_exchange(mobile_fetch_page)) continue;
         if (!enabled || appointments_active()) {
             waitSingle(waiterForUEvent(&g_refresh), UINT64_MAX);
             continue;
@@ -808,6 +833,8 @@ static u64 touch_button(void)
     static bool was_down;
     static int last_x, last_y;
     static u64 pressed_action;
+    static unsigned mobile_generation;
+    static bool pressed_on_mobile;
     HidTouchScreenState ts = {0};
     bool down = hidGetTouchScreenStates(&ts, 1) && ts.count > 0;
     u64 pressed = 0;
@@ -816,6 +843,8 @@ static u64 touch_button(void)
         last_y = ts.touches[0].y;
         if (!was_down) {
             pressed_action = touch_action_at(last_x, last_y);
+            pressed_on_mobile = mobile_panel()->active;
+            mobile_generation = mobile_input_generation();
             if (pressed_action & TOUCH_CARD) {
                 // Hold the identity rendered when the finger went down through any list redraw.
                 g_touched_room = g_rendered_rooms[pressed_action & 0xFF];
@@ -824,7 +853,9 @@ static u64 touch_button(void)
             if (pressed_action & (APPOINTMENT_TOUCH_ROW | APPOINTMENT_TOUCH_JOIN))
                 appointments_capture_touch(pressed_action);
         }
-    } else if (was_down && touch_action_at(last_x, last_y) == pressed_action) {
+    } else if (was_down && touch_action_at(last_x, last_y) == pressed_action &&
+               pressed_on_mobile == mobile_panel()->active &&
+               (!pressed_on_mobile || mobile_generation == mobile_input_generation())) {
         pressed = pressed_action;
     }
     was_down = down;
@@ -1919,6 +1950,16 @@ static void draw_room_board(const View *v)
     }
 }
 
+static void draw_phone_link(int right, int y)
+{
+    const bool pending = mobile_has_invite();
+    const char *label = pending ? ui_text("Phone invite") : ui_text("Phone");
+    const int x = right - gfx_button_width("RS", label);
+    if (pending) gfx_round_rect(x - 23, y + 9, 12, 12, 6, 0xff89e4c0);
+    gfx_button(x, y, "RS", label);
+    add_zone(x - 10, y - 13, right - x + 20, 56, HidNpadButton_StickR);
+}
+
 static void draw_board_header(const View *v)
 {
     gfx_rect(0, 0, GFX_W, 83, C_PANEL);
@@ -1927,6 +1968,7 @@ static void draw_board_header(const View *v)
     const char *appointments = ui_text("Appointments");
     const int width = gfx_button_width("-", appointments);
     const int x = GFX_W - MARGIN - width;
+    draw_phone_link(x - 48, 26);
     gfx_button(x, 26, "-", appointments);
     add_zone(x - 8, 12, width + 16, 61, HidNpadButton_Minus);
     if (update_ui_available())
@@ -1995,6 +2037,21 @@ static void draw(const View *v)
     memset(g_rendered_rooms, 0, sizeof(g_rendered_rooms));
     memset(g_rendered_node_rows,0,sizeof(g_rendered_node_rows));
 
+    if (mobile_panel()->active) {
+        const MobilePanel *panel = mobile_panel();
+        char fallback[96];
+        const char *game = panel->candidate.group.game_id ?
+            room_title(&panel->candidate.group, fallback, sizeof(fallback)) :
+            panel->invite.room.game_id == UINT64_MAX ? ui_text("Unknown game") :
+            board_game_title(v, panel->invite.room.game_id, fallback, sizeof(fallback));
+        const char *node = panel->invite.node == NODE_SHARED_CAPACITY ? region_label(RelayRegionEurope) :
+            nodes_ui_name(panel->invite.node);
+        draw_brand();
+        mobile_draw(panel, game, node, now_ms(), add_zone);
+        /* Never export a QR code or a pairing confirmation to the SD capture. */
+        gfx_end();
+        return;
+    }
     if (g_guide_open) {
         guide_draw(g_guide_page, g_zh, g_es);
         save_capture_if_requested();
@@ -2022,6 +2079,7 @@ static void draw(const View *v)
         draw_brand();
         status_pill(v);
         draw_appointments_link(v);
+        if (appointment_entry_available(v)) draw_phone_link(1234, 92);
         if (v->provider_panel) provider_column(v);
         else if (v->private_panel || v->private_room) private_column(v);
         else groups_column(v);
@@ -2460,6 +2518,64 @@ static void select_room(View *v)
     if (selection.provider[0] || reserved) poll_lanywhere(v);
 }
 
+static bool mobile_can_select(const View *v)
+{
+    return v->status_valid && v->match_available && appointment_entry_available(v) &&
+        !v->password_edit.active && (v->st.state == StateIdle || v->st.state == StateError) &&
+        !atomic_load(&g_inventory_running) && mobile_review_valid(now_ms());
+}
+
+/* Called only by the review panel's local Select room button. The phone
+ * cannot supply an IPC request, a password, an endpoint, or a launch action. */
+static void select_mobile_room(View *v, PadState *pad)
+{
+    const MobilePanel *panel = mobile_panel();
+    const MobileCandidate *match = &panel->candidate;
+    const MobileInvite *invite = &panel->invite;
+    const bool eu = invite->node == NODE_SHARED_CAPACITY;
+    const bool gateway = invite->flags == NodeRoomGateway;
+    poll_lanywhere(v);
+    if (!mobile_can_select(v) || (!eu && !v->node_picker_available) ||
+        !mobile_matches(invite, &match->group, invite->room.provider, eu ? NULL : &match->row) ||
+        lobby_room_full(&match->group) || owns_direct_room(v, &match->row)) {
+        snprintf(v->message, sizeof(v->message), "%s", ui_text("That room cannot be selected now."));
+        mobile_close_review();
+        return;
+    }
+    /* One validated row makes the normal selection path unambiguous, even
+     * when another row or page has the same game ID and room code. */
+    View chosen = *v;
+    chosen.selection = invite->room;
+    chosen.node_directory = !eu;
+    chosen.discovery = LobbyDiscoveryUnified;
+    chosen.count = 1;
+    chosen.sel = 0;
+    chosen.groups[0] = match->group;
+    chosen.node_rows[0] = match->row;
+    memcpy(chosen.sources[0], invite->room.provider, sizeof(chosen.sources[0]));
+    memcpy(chosen.room_versions[0], match->version, sizeof(chosen.room_versions[0]));
+    if (block_incompatible_game_update(&chosen, 0)) {
+        memcpy(v->message, chosen.message, sizeof(v->message));
+        mobile_close_review();
+        return;
+    }
+    if (!eu && !nodes_ui_check_room(pad, gateway ? 0 : match->row.node_id, gateway,
+                                    gateway ? NULL : &match->row.locator)) return;
+    poll_lanywhere(&chosen);
+    if (!mobile_can_select(&chosen) || owns_direct_room(&chosen, &match->row)) return;
+    select_room(&chosen);
+    v->pinned = chosen.pinned;
+    v->pinned_group = chosen.pinned_group;
+    v->pinned_node = chosen.pinned_node;
+    v->external_confirm = chosen.external_confirm;
+    v->sel = -1;
+    v->selection = (LobbyRoomId){0};
+    memcpy(v->message, chosen.message, sizeof(v->message));
+    mobile_close_review();
+    poll_lanywhere(v);
+    ueventSignal(&g_refresh);
+}
+
 static bool open_selected_game(View *v)
 {
     if (!room_password_allows_launch(v)) return false;
@@ -2624,6 +2740,7 @@ int main(int argc, char **argv)
     bool thread_ok = thread_created && R_SUCCEEDED(threadStart(&thread));
     if (!thread_ok)
         v.count = g_list_page.count = ListUnavailable;
+    mobile_initialize(thread_ok ? &g_refresh : NULL);
 
     draw(&v);
     View last = {0};
@@ -2644,7 +2761,7 @@ int main(int argc, char **argv)
         u64 down = padGetButtonsDown(&pad) | touch;
         const bool update_shortcut = (down & HidNpadButton_StickL) && !g_guide_open &&
             !v.password_edit.active && (appointments_active() || !can_change_provider(&v));
-        if ((down & TOUCH_UPDATE) || update_shortcut) {
+        if (!mobile_panel()->active && ((down & TOUCH_UPDATE) || update_shortcut)) {
             if (update_ui_open(&pad, update_install_ready, NULL)) break;
             down = 0;
             dirty = true;
@@ -2728,6 +2845,25 @@ int main(int argc, char **argv)
             }
         }
         if (thread_ok && update_room_password(&v, now)) dirty = true;
+        if (mobile_panel()->active) {
+            /* Input belongs to the last rendered identity. Process it before
+             * applying a newer claim, invitation, or directory snapshot. */
+            if (mobile_input(down, now)) {
+                select_mobile_room(&v, &pad);
+                now = now_ms();
+                next_status = 0;
+                dirty = true;
+            }
+            if (mobile_tick(now)) dirty = true;
+            if (down || dirty || now / 1000 != last_draw / 1000) {
+                draw(&v);
+                last_draw = now;
+                dirty = false;
+            }
+            svcSleepThread(33000000ULL);
+            continue;
+        }
+        if (mobile_tick(now)) dirty = true;
         if (v.password_edit.active) {
             const bool room_changed = !can_share_game_password(&v) ||
                 memcmp(v.password_edit.change.room, v.st.code, sizeof(v.st.code)) != 0;
@@ -2783,6 +2919,13 @@ int main(int argc, char **argv)
                 dirty = false;
             }
             svcSleepThread(33000000ULL);
+            continue;
+        }
+        if ((down & HidNpadButton_StickR) && appointment_entry_available(&v)) {
+            mobile_open(now);
+            draw(&v);
+            last_draw = now;
+            dirty = false;
             continue;
         }
         if (room_filters_requested(&v, down, padGetButtons(&pad))) {
@@ -3098,6 +3241,7 @@ int main(int argc, char **argv)
     g_quit = true;
     mutexUnlock(&g_list_lock);
     ueventSignal(&g_refresh);
+    mobile_shutdown();
     if (thread_ok)
         threadWaitForExit(&thread);
     if (thread_created)

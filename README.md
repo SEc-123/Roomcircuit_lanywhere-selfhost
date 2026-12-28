@@ -2,7 +2,7 @@
 
 RoomCircuit brings **Local Wireless multiplayer** for compatible Nintendo Switch games online. Its main client runs on **Atmosphère** in both **emuMMC** and **sysMMC** modes. Players can find rooms across different servers, choose a faster route, and schedule a game before anyone needs to open a room.
 
-[Download the latest release](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/latest) · [Install](#install) · [Play](#play) · [Update](#update)
+[Download the latest release](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/latest) · [Open the phone lobby](https://49.233.147.207/) · [Install](#install) · [Play](#play) · [Update](#update)
 
 ## Supported clients
 
@@ -50,6 +50,17 @@ You can also choose the hosting node from the RoomCircuit overlay in Ultrahand. 
 
 While in a game, open **RoomCircuit → Join room** in Ultrahand and choose a public room. Return to the game's **Local Wireless** menu and search.
 
+### Send a room from your phone
+
+Open the [phone lobby](https://49.233.147.207/) to browse public rooms, chat and plan games as a guest. To send a room to your Switch, link it using the standard RoomCircuit build, version 0.9.26 or later.
+
+1. In the RoomCircuit lobby on Switch, press the right stick (**RS**) or tap **Phone**.
+2. Scan the QR code with your phone. Check your profile and tap **Start pairing**. If the name and all six digits match on both screens, choose **Link phone** on Switch.
+3. On your phone, open a room with a free seat, tap **Send to Switch** and choose your console.
+4. Press **RS** in the lobby. Choose **Review room**, check the game and host, then choose **Select room**. Return to the game and join through **Local Wireless**.
+
+See the [phone guide](docs/WEB-APPOINTMENTS.md) to save your guest profile, set up notifications or unlink a console.
+
 ### Pair in a game
 
 1. On both consoles, press **Y** in RoomCircuit and choose the same node. Skip room selection.
@@ -65,9 +76,10 @@ To run a LAN Play node and offer it as a shared hosting option, follow the [LAN 
 
 ### Schedule a session
 
-Open **Appointments** with **−** from the lobby. Press **L** to create a session and **A** to join or leave one. From 30 minutes before the start, press **Y** to mark yourself ready. Press **X** to find rooms near the start time. Game-time room alerts require **Main server** and Ultrahand with API notifications enabled.
+The [phone lobby](https://49.233.147.207/) and **Appointments** on Switch share the same schedule. On your phone, choose **Plans → New plan**, select the game and local start time, then tap **Create plan**. To join an existing plan, open it and tap **Join**.
 
-On a phone or computer, use the [shared appointments panel](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/blob/main/docs/WEB-APPOINTMENTS.md) to schedule games with Switch players.
+1. On Switch, press **−** in the lobby to open **Appointments**. Press **A** to join or leave a session, or **L** to create one.
+2. From 30 minutes before the start, press **Y** to mark yourself ready. Press **X** to find rooms. In-game alerts require **Main server** and Ultrahand with API notifications enabled.
 
 Supported emulator builds can open the same appointments inside the app. See [native emulator integrations](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/blob/main/docs/NATIVE-INTEGRATIONS.md).
 
@@ -93,6 +105,7 @@ Use the [full SD ZIP](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/
 
 - Build with `bash scripts/build-container.sh --embedded` using the [pinned toolchain](scripts/toolchain/README.md).
 - Start the relay with `npm start` on Node.js 22 or later. See the [deployment guide](docs/DEPLOY.zh-CN.md) and [connection profile](common/relay_profile.h).
+- You can also offer the [optional appointments panel](docs/WEB-APPOINTMENTS.md#self-hosted-appointments-panel) on your own relay.
 - See [update publishing](docs/distribution/ONLINE-UPDATES.md#publishing) and [pack and store integration](docs/distribution/INTEGRATORS.md).
 
 ## Credits

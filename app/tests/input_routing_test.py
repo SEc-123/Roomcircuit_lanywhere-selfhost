@@ -64,8 +64,12 @@ def main():
         'FIND_APPOINTMENT_ROOMS': function(source, 'static void open_appointment_rooms('),
         'SELECT_ROOM': function(source, 'static const char *external_join_hint(') + '\n' +
                        function(source, 'static void select_room('),
+        'MOBILE_SELECTION': function(source, 'static bool mobile_can_select(') + '\n' +
+                            function(source, 'static void select_mobile_room('),
         'START_SCREEN': between(source, '    draw(&v);', '    View last = {0};',
                                 source.index('    bool thread_ok =', loop)),
+        'OPEN_MOBILE': between(source, '        if ((down & HidNpadButton_StickR) && appointment_entry_available(&v)) {',
+                             '        if (room_filters_requested(&v, down, padGetButtons(&pad))) {', loop),
         'OPEN_APPOINTMENTS': between(source, '        if (((down & HidNpadButton_Minus) || (!room_board_available(&v) && (down & HidNpadButton_Left))) &&',
                                       '        if ((down & HidNpadButton_B) && v.appointment_game_id', loop),
         'GUIDE': between(source, '        if (guide_input(&v, down)) {', '        if (appointments_active()) {', loop) +
@@ -74,6 +78,7 @@ def main():
         'BUSINESS': between(source, '        if (v.external_confirm) {',
                             '        if (down & (HidNpadButton_A | HidNpadButton_X | HidNpadButton_Y | HidNpadButton_B))', loop),
         'TOUCH': function(source, 'static void add_zone(') + '\n' + function(source, 'static u64 touch_action_at('),
+        'MOBILE_TOUCH': function(source, 'static u64 touch_button(').replace('touch_button(', 'mobile_real_touch_button('),
         'APPOINTMENTS_LINK': function(source, 'static void draw_appointments_link('),
         'NO_SERVICE': function(source, 'static void draw_no_service(') + '\n' + function(source, 'static void no_service('),
         'PAGE_LIMIT': re.search(r'^#define MAX_PAGE_HISTORY\s+\d+$', source, re.M).group(),
@@ -96,7 +101,8 @@ def main():
             raise ValueError('CC is empty')
         subprocess.run(compiler + ['-std=c11', '-Wall', '-Wextra', '-Werror',
                        '-I' + str(ROOT / 'app/tests/preview'), '-I' + str(ROOT / 'app/source'),
-                       str(generated), str(ROOT / 'app/source/lobby_model.c'), '-o', str(binary)], check=True, timeout=30)
+                       str(generated), str(ROOT / 'app/source/lobby_model.c'),
+                       str(ROOT / 'app/source/mobile_protocol.c'), '-o', str(binary)], check=True, timeout=30)
         subprocess.run([str(binary)], check=True, timeout=10)
     print('Input source snapshot SHA-256:', hashlib.sha256(source.encode()).hexdigest())
     print('Host input routing only; no Switch hardware, graphics acceptance, or network test.')

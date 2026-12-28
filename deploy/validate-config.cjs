@@ -10,7 +10,7 @@ const { validOrigin, validRelayHost } = require(fs.existsSync(path.join(__dirnam
     './appointments-web.js' : '../server/relay/appointments-web.js');
 
 // Keep the managed service ports and state directory in the unit, and only
-// accept documented tuning values, regional address and operations token here.
+// accept managed tuning, regional addresses, operations and feed credentials here.
 const integerRanges = new Map([
     ['LANYWHERE_LANPLAY_PORT', [0, 65535]],
     ['ROOMCIRCUIT_EDEN_PORT', [0, 65535]],
@@ -57,6 +57,9 @@ function validateConfig(source, { localAddresses = Object.values(os.networkInter
         } else if (key === 'LANYWHERE_OPS_TOKEN') {
             if (!/^[A-Za-z0-9_-]{43}$/.test(value) || Buffer.from(value, 'base64url').toString('base64url') !== value)
                 throw new Error(`${prefix}: ${key} must be a generated 32-byte base64url token`);
+        } else if (key === 'ROOMCIRCUIT_COMMUNITY_KEY') {
+            if (!/^[A-Za-z0-9_-]{32,128}$/.test(value))
+                throw new Error(`${prefix}: ${key} must contain 32 to 128 base64url characters`);
         } else if (key === 'LANYWHERE_EU_RELAY') {
             try { parseEndpoint(value); } catch (error) { throw new Error(`${prefix}: ${error.message}`); }
         } else if (key === 'ROOMCIRCUIT_CUSTOM_NODES') {
@@ -96,6 +99,8 @@ function validateConfig(source, { localAddresses = Object.values(os.networkInter
     if (yuzu && [11460, lanplay, eden].includes(yuzu)) throw new Error('The Yuzu UDP listener needs its own port');
     if ([11460, 11461, 11462].includes(ryuldn)) throw new Error('The RyuLDN TCP listener needs its own port');
     if (web && [11460, 11461, 11462, 11463, ryuldn].includes(web)) throw new Error('The appointments web listener needs its own TCP port');
+    if (settings.has('ROOMCIRCUIT_COMMUNITY_KEY') && (settings.get('ROOMCIRCUIT_WEB_BIND') || '127.0.0.1') !== '127.0.0.1')
+        throw new Error('ROOMCIRCUIT_COMMUNITY_KEY requires the loopback listener ROOMCIRCUIT_WEB_BIND=127.0.0.1');
     if (web && settings.get('ROOMCIRCUIT_WEB_BIND') === '0.0.0.0' && !settings.get('ROOMCIRCUIT_WEB_ORIGIN'))
         throw new Error('Set ROOMCIRCUIT_WEB_ORIGIN for the all-interface web listener');
     if (Number(settings.get('LANYWHERE_ENABLE_COMMUNITY_DIRECT')) === 1 &&

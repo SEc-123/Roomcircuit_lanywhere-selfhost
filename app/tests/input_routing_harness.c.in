@@ -4,6 +4,9 @@
 #include <string.h>
 #include "switch.h"
 #include "lobby_model.h"
+typedef int UEvent;
+#include "mobile_link.h"
+#include "../../common/game_identity_sha256.h"
 #include "relay_config.h"
 bool roomcircuit_storage_current(void) { return false; }
 unsigned roomcircuit_storage_generation(void) { return 0; }
@@ -116,6 +119,15 @@ static bool unified_ipc_missing(Result rc) { return rc == 1; }
 static LobbyNodeSelection node_selection;
 static Result lanywhere_select_node(LobbyNodeSelection request){node_selection=request;calls.select_route++;return route_result;}
 /* SOURCE_SELECT_ROOM */
+static MobilePanel phone;
+void mobile_open(u64 now) { assert(now == now_ms()); phone.active = true; }
+static UEvent g_refresh;
+static int valid_checks, valid_limit;
+static void ueventSignal(UEvent *event) { assert(event == &g_refresh); }
+const MobilePanel *mobile_panel(void) { return &phone; }
+bool mobile_review_valid(u64 now) { return now == now_ms() && ++valid_checks <= valid_limit; }
+void mobile_close_review(void) { phone.active = false; }
+/* SOURCE_MOBILE_SELECTION */
 static u64 filtered_game;
 static u32 requested_snapshot;
 static void restart_group_query(u32 offset, u32 snapshot, bool available, const char *provider, bool set_game, u64 game_id)
@@ -172,6 +184,7 @@ static int step(View *target, u64 down) {
 /* SOURCE_PLUS */
         phase = 2;
 /* SOURCE_GUIDE */
+/* SOURCE_OPEN_MOBILE */
 /* SOURCE_OPEN_APPOINTMENTS */
 /* SOURCE_SELECTION */
         phase = 3;
@@ -197,6 +210,24 @@ static int g_zone_count, applet_ticks;
 enum { MARGIN=56, SIDE_X=848, FOOTER_Y=648, GFX_W=1280, C_OK=0, C_BG_TOP=0, C_BG_BOTTOM=0, C_TEXT=0, C_PANEL=0, C_DIM=0, C_LINE=0, C_WARN=0 };
 static u64 guide_touch_action(int x,int y,int page) { (void)x;(void)y;(void)page;return HidNpadButton_B; }
 /* SOURCE_TOUCH */
+typedef struct { int count; struct { int x,y; } touches[1]; } HidTouchScreenState;
+static bool finger_down;
+static unsigned phone_generation;
+static LobbyRoomId g_rendered_rooms[LOBBY_PAGE_SIZE];
+static LobbyNodeRoom g_rendered_node_rows[LOBBY_PAGE_SIZE];
+#define APPOINTMENT_TOUCH_ROW (1ULL << 60)
+#define APPOINTMENT_TOUCH_JOIN (1ULL << 57)
+static void appointments_capture_touch(u64 key) { (void)key; assert(0); }
+unsigned mobile_input_generation(void) { return phone_generation; }
+static int hidGetTouchScreenStates(HidTouchScreenState *state, int n)
+{
+    assert(n==1);
+    state->count = finger_down;
+    state->touches[0].x = 1100;
+    state->touches[0].y = 681;
+    return 1;
+}
+/* SOURCE_MOBILE_TOUCH */
 static void gfx_begin(void) {}
 static void gfx_end(void) {}
 static void gfx_clear_gradient(u32 a,u32 b) {(void)a;(void)b;}
@@ -222,6 +253,88 @@ static View lobby(void) {
 static int effects(void) {return calls.create+calls.join+calls.leave+calls.cancel+calls.quick+calls.select+calls.select_route+calls.launch+calls.public_write+calls.provider_write+calls.set_region;}
 static void checked(void) {checks++;}
 static void choose(View *v) {v->count=1;strcpy(v->groups[0].code,"ABC234");v->groups[0].game_id=1;v->selection=lobby_room_id(&v->groups[0]);v->sel=0;}
+
+static View phone_lobby(unsigned node, unsigned flags)
+{
+    View v = lobby();
+    choose(&v); /* Unrelated selected row on the currently displayed page. */
+    v.node_directory = v.node_picker_available = true;
+    v.discovery = LobbyDiscoveryUnified;
+    v.game_filter = 123;
+    v.region_filter = 4;
+    v.page_index = 2;
+    phone = (MobilePanel){.active=true,.mode=MobileReview};
+    phone.invite.node = node;
+    phone.invite.flags = flags;
+    phone.candidate.group = (LobbyGroup){.game_id=0x0100A3D008C5C000ULL, .code="ABC234", .players=1,
+        .max_players=4, .room_access=RoomAccessHidden};
+    const char *provider = node == NODE_SHARED_CAPACITY ? REGION_PROVIDER_EU :
+        node == 1 && flags == NodeRoomDirect ? REGION_PROVIDER_COMMUNITY : nodes_ui_provider(node);
+    phone.invite.room = lobby_room_id_on(&phone.candidate.group,provider);
+    if (node != NODE_SHARED_CAPACITY) {
+        phone.candidate.row = (LobbyNodeRoom){.group=phone.candidate.group,.node_id=node,.flags=flags,
+            .locator={.code="ABC234",.host_ip=0x0a0d0101,.network_id={44,22},.bssid={1,2,3,4,5,6}}};
+        GameIdentitySha256 sha;
+        gi_sha256_init(&sha);
+        gi_sha256_update(&sha,&phone.candidate.row.locator,sizeof(phone.candidate.row.locator));
+        gi_sha256_final(&sha,phone.invite.locator_hash);
+    }
+    node_probes = valid_checks = 0;
+    valid_limit = 2;
+    return v;
+}
+
+static void phone_selection_checks(void)
+{
+    View v = phone_lobby(2,NodeRoomDirect);
+    g_zone_count = 0;
+    add_zone(1000,650,220,70,HidNpadButton_A);
+    finger_down = true; assert(!mobile_real_touch_button());
+    ++phone_generation;
+    finger_down = false; assert(!mobile_real_touch_button());checked();
+    finger_down = true; assert(!mobile_real_touch_button());
+    phone.active = false;
+    finger_down = false; assert(!mobile_real_touch_button());checked();
+    finger_down = true; assert(!mobile_real_touch_button());
+    phone.active = true;
+    finger_down = false; assert(!mobile_real_touch_button());checked();
+    finger_down = true; assert(!mobile_real_touch_button());
+    finger_down = false; assert(mobile_real_touch_button() == HidNpadButton_A);checked();
+    select_mobile_room(&v,&pad);
+    assert(!phone.active && calls.select_route == 1 && node_probes == 1 && measured_node == 2 && measured_locator);
+    assert(node_selection.game_id == phone.invite.room.game_id && !memcmp(&node_selection.locator,&phone.candidate.row.locator,sizeof(node_selection.locator)));
+    assert(v.external_confirm && has_pinned_direct_room(&v) && v.pinned_group.room_access == RoomAccessHidden);
+    assert(v.game_filter == 123 && v.region_filter == 4 && v.page_index == 2 && v.groups[0].game_id == 1 && effects() == 1);checked();
+    v = phone_lobby(1,NodeRoomGateway);
+    select_mobile_room(&v,&pad);
+    assert(measured_gateway && measured_node == 0 && !measured_locator && !strcmp(selected_route.provider,"lanywhere-public"));
+    assert(calls.select_route == 1 && effects() == 1 && !calls.join && !calls.launch);checked();
+    v = phone_lobby(0,NodeRoomDirect);
+    select_mobile_room(&v,&pad);
+    assert(!v.external_confirm && v.pinned_group.room_access == RoomAccessHidden && !strcmp(v.pinned.provider,"self"));
+    assert(!calls.launch && !calls.join && measured_node == 0 && calls.select_route == 1);checked();
+    v = phone_lobby(NODE_SHARED_CAPACITY,NodeRoomDirect);
+    select_mobile_room(&v,&pad);
+    assert(!node_probes && calls.select_route == 1 && !strcmp(selected_route.provider,REGION_PROVIDER_EU));checked();
+    v = phone_lobby(2,NodeRoomDirect); ++phone.candidate.row.locator.bssid[4];
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes);checked();
+    v = phone_lobby(2,NodeRoomDirect); phone.candidate.group.game_id=0x01008F6008C5E000ULL;
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes);checked();
+    v = phone_lobby(2,NodeRoomDirect); phone.candidate.group.players = 4;
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes);checked();
+    v = phone_lobby(2,NodeRoomDirect); v.st.state = StateInRoom;
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes);checked();
+    v = phone_lobby(2,NodeRoomDirect); v.match.mode = LobbyQuick;
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes);checked();
+    v = phone_lobby(2,NodeRoomDirect); reject_update_version=true;
+    select_mobile_room(&v,&pad);assert(!effects() && !node_probes && !strcmp(v.message,"Versions incompatible"));
+    reject_update_version=false;checked();
+    v = phone_lobby(2,NodeRoomDirect); accept_probe=false;
+    select_mobile_room(&v,&pad);assert(!effects() && node_probes == 1 && phone.active);
+    accept_probe=true;checked();
+    v = phone_lobby(2,NodeRoomDirect); valid_limit=1;
+    select_mobile_room(&v,&pad);assert(!effects() && node_probes == 1 && phone.active);checked();
+}
 
 int main(void) {
     View v=lobby();step(&v,HidNpadButton_A);assert(effects()==0);checked();
@@ -481,7 +594,12 @@ int main(void) {
     test_update=true;update_calls=0;applet_ticks=2;no_service(&pad,false);assert(update_calls==1);checked();
     update_calls=0;applet_ticks=2;no_service(&pad,true);assert(update_calls==1);checked();test_update=false;
     v=lobby();step(&v,HidNpadButton_StickR);
-    assert(!g_zh && !calls.language && !effects());checked();
+    assert(phone.active && !g_zh && !calls.language && !effects());checked();
+    phone.active=false;
+    v=lobby();v.external_confirm=true;step(&v,HidNpadButton_StickR);
+    assert(!phone.active && !effects());checked();
+    v=lobby();v.match.mode=LobbyQuick;step(&v,HidNpadButton_StickR);
+    assert(!phone.active && !effects());checked();
     v=lobby();step(&v,HidNpadButton_Minus);
     assert(calls.appointment_open==1 && !effects());checked();
     v=lobby();v.node_directory=true;v.discovery=LobbyDiscoveryUnified;choose(&v);
@@ -542,6 +660,7 @@ int main(void) {
     v.node_rows[0]=(LobbyNodeRoom){.group=v.groups[0],.node_id=2,.flags=NodeRoomDirect};
     accept_probe=false;int prior_select=calls.select_route;
     step(&v,HidNpadButton_A);assert(calls.select_route==prior_select&&v.selection.code[0]);accept_probe=true;checked();
+    phone_selection_checks();
     printf("Actual main.c slices: %u input, touch and anonymous room scenarios passed.\n",checks);
     return 0;
 }

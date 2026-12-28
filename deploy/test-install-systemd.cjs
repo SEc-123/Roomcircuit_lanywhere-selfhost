@@ -101,7 +101,7 @@ test('successful rollback restores previous release/unit and clears transient ba
 test('successful install publishes UDP helper and v2 smoke and clears rollback backup',async t=>{
     const f=await fixture(t,{healthFail:false,rollbackFail:false});assert.equal(f.result.code,0,f.result.stderr);
     const current=await fs.readlink(path.join(f.app,'current'));assert.notEqual(current,f.old);
-    for(const name of ['udp-fragments.js','smoke-relay-v2.cjs','upstream-gateway.js','room-metadata.js','lanplay-providers.js','lanplay-realms.js'])assert((await fs.stat(path.join(current,name))).isFile());
+    for(const name of ['udp-fragments.js','smoke-relay-v2.cjs','upstream-gateway.js','room-metadata.js','lanplay-providers.js','lanplay-realms.js','community-feed.js'])assert((await fs.stat(path.join(current,name))).isFile());
     const unitText=await fs.readFile(f.unit,'utf8');
     assert(unitText.includes(`ExecStart=${f.nodeBin} server.js --port 11460`));
     assert(unitText.includes(`ExecStartPost=${f.nodeBin} healthcheck.cjs --allow-paused`));

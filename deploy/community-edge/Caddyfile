@@ -1,0 +1,79 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	# Browsers may omit SNI for an IP literal. The local address can be a NAT address.
+	default_sni {$RC_COMMUNITY_HOST}
+	grace_period 30s
+	servers {
+		protocols h1 h2
+		max_header_size 16KiB
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 90s
+		}
+	}
+}
+
+(community_proxy) {
+	reverse_proxy {args[0]} 127.0.0.1:11465 {
+		# Keep Host. The application accepts client identity only from this proxy.
+		header_up X-Real-IP {remote_host}
+		header_up -Forwarded
+		# Switch requires an unencoded response with an explicit Content-Length.
+		header_up Accept-Encoding identity
+		transport http {
+			compression off
+			dial_timeout 2s
+			keepalive 4s
+			response_header_timeout 15s
+		}
+	}
+}
+
+https://{$RC_COMMUNITY_HOST} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+
+	# Match the original, escaped URI so alternate path spellings do not pass.
+	@browser {
+		method GET HEAD
+		expression `{http.request.orig_uri}.matches('^/(index[.]html|favicon[.]ico|licences[.]txt|[a-zA-Z0-9_-][a-zA-Z0-9._-]*[.](js|css|svg|png|webmanifest))?([?].*)?$')`
+	}
+	@bootstrap {
+		method GET
+		expression `{http.request.orig_uri}.matches('^/api/community/bootstrap([?].*)?$')`
+	}
+	@action {
+		method POST
+		expression `{http.request.orig_uri}.matches('^/api/(community|switch/(pair/(start|poll|confirm|cancel)|inbox|accept|dismiss|unlink))$')`
+	}
+	@socket {
+		method GET
+		expression `{http.request.orig_uri}.matches('^/socket([?].*)?$')`
+		header_regexp Connection (?i)(^|,)[[:space:]]*upgrade[[:space:]]*(,|$)
+		header_regexp Upgrade (?i)^websocket$
+	}
+	route {
+		request_body {
+			max_size 128KiB
+		}
+		import community_proxy @socket
+		@upgrade header Upgrade *
+		respond @upgrade 404
+		import community_proxy @browser
+		import community_proxy @bootstrap
+		import community_proxy @action
+		respond 404
+	}
+}
+
+https://:443 {
+	respond 421
+}

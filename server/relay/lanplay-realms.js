@@ -6,7 +6,7 @@ const { DELIVERY_KIND } = require('./udp-fragments');
 
 // Each external LAN owns its own member/IP maps and LDN TCP state. Dormant
 // realms live longer than the gateway's 55-second resume-token window.
-function create({ count = () => {}, paused = () => false, log = () => {}, onEvent = () => {}, idleMs = 65000,
+function create({ count = () => {}, paused = () => false, log = () => {}, onEvent = () => {}, idleMs = 65000, includeFullPublic = false,
     startupMs = 12000, maxRealms = 3, serverFile = path.join(__dirname, 'server.js'), providers = catalog } = {}) {
     if (!Number.isInteger(maxRealms) || maxRealms < 1 || maxRealms > 8) throw Error('Invalid LAN Play realm limit');
     const realms = new Map(); let stopping = false;
@@ -28,6 +28,7 @@ function create({ count = () => {}, paused = () => false, log = () => {}, onEven
                 LANYWHERE_STATE_DIR: dir, LANYWHERE_STATS_PORT: '0', LANYWHERE_PUBLIC_PORT: '0', LANYWHERE_OPS_PORT: '0',
                 LANYWHERE_CONTROL_BIND_ADDRESS: '127.0.0.1', LANYWHERE_UDP_BIND_ADDRESS: '127.0.0.1',
                 LANYWHERE_ENABLE_PUBLIC_UPSTREAM: '0', LANYWHERE_ENABLE_LANPLAY_UPSTREAM: '0', LANYWHERE_LANPLAY_PORT: '0',
+                LANYWHERE_REALM_FULL_PUBLIC: includeFullPublic ? '1' : '0',
                 LANYWHERE_LANPLAY_REALM: provider.id, LANYWHERE_LANPLAY_PROVIDERS: provider.id, LANYWHERE_MAX_CONNECTIONS: '8', LANYWHERE_MAX_CONNECTIONS_PER_IP: '8',
                 LANYWHERE_SHUTDOWN_GRACE_MS: '0', LANYWHERE_CREATE_PER_MIN: '60', LANYWHERE_CAP_GB: '8000' } });
         const r = { id: provider.id, child, dir, refs: 0, foregroundRefs: 0, stopping: false, endpoint: null, idleSince: 0 };
@@ -114,7 +115,8 @@ function create({ count = () => {}, paused = () => false, log = () => {}, onEven
     const timer = setInterval(() => { if (paused()) for (const r of realms.values()) stop(r); }, 250).unref();
     return {
         providers: providers.map(p => ({ id: p.id, maxConnections: 8, acquire: ({ discoveryOnly = false } = {}) => acquire(p, discoveryOnly),
-            connectTimeoutMs: startupMs + 2000, localTransport: true, lanplay: true, udpCaps: 12 | DELIVERY_KIND, capabilities: 78 | 128 | 256 | DELIVERY_KIND })),
+            connectTimeoutMs: startupMs + 2000, localTransport: true, lanplay: true, includeFullPublic,
+            udpCaps: 12 | DELIVERY_KIND, capabilities: 78 | 128 | 256 | DELIVERY_KIND })),
         snapshot: () => [...realms].map(([id, r]) => ({ id, pid: r.child.pid, refs: r.refs, stopping: r.stopping, ready: !!r.endpoint })),
         shutdown: () => { stopping = true; clearInterval(timer); return Promise.all([...realms.values()].map(r => stop(r))); },
     };

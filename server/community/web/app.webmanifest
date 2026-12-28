@@ -1,0 +1,11 @@
+{
+  "name":"RoomCircuit",
+  "short_name":"RoomCircuit",
+  "display":"standalone",
+  "id":"/",
+  "start_url":"/",
+  "scope":"/",
+  "background_color":"#07090b",
+  "theme_color":"#07090b",
+  "icons":[{"src":"/logo-192.png","sizes":"192x192","type":"image/png"},{"src":"/logo-512.png","sizes":"512x512","type":"image/png"}]
+}

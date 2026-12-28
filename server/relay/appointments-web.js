@@ -19,6 +19,7 @@ const SECURITY = {
     'Referrer-Policy': 'no-referrer',
 };
 const OPTIONS_PATH = '/api/appointments/options';
+const COMMUNITY_PATH = '/api/appointments/community';
 
 function validOrigin(value) {
     try {
@@ -35,7 +36,7 @@ function validRelayHost(value) {
         /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-function create({ port, bind, origin, relayHost, relayPorts, store, available, rooms, rateAllowed, log }) {
+function create({ port, bind, origin, relayHost, relayPorts, store, available, rooms, rateAllowed, community, log }) {
     if (!port) return;
     if (!net.isIPv4(bind) || (bind === '0.0.0.0' && !origin) ||
         (origin && !validOrigin(origin)) || (relayHost && !validRelayHost(relayHost)))
@@ -72,10 +73,12 @@ function create({ port, bind, origin, relayHost, relayPorts, store, available, r
     const apiOptions = { store, available, rooms, rateAllowed, origin: expectOrigin, sourceAddress };
     const handle = api.create(apiOptions);
     const handleNative = api.create({ ...apiOptions, native: true });
+    const handleCommunity = community && api.createCommunity({ ...community, bind, port, available });
 
     const server = http.createServer({ maxHeaderSize: 8192, headersTimeout: 5000,
         requestTimeout: 10000, keepAliveTimeout: 5000 }, (req, res) => {
         for (const [key, value] of Object.entries(SECURITY)) res.setHeader(key, value);
+        if (handleCommunity && req.url === COMMUNITY_PATH) return handleCommunity(req, res);
         const trusted = expectOrigin(req);
         if (!trusted) {
             res.writeHead(421, { Connection: 'close' });
