@@ -126,4 +126,91 @@ const payload = Buffer.alloc(2205); for (let i = 0; i < payload.length; i++) pay
         assert.equal(r.bytes, 0);
     }
 }
+{
+    // Three sources can each have four reordered messages in flight. IDs
+    // deliberately coincide across members, and each payload is distinct.
+    for (const bytes of [1101, 1472, 2048]) {
+        const r = create({ now: clock });
+        const peers = [{}, {}, {}];
+        for (const phase of [0, 1]) {
+            for (let id = 1; id <= 4; ++id) for (const [i, peer] of peers.entries()) {
+                const data = Buffer.alloc(bytes, i * 10 + id);
+                const off = ((id + i + phase) % 2) * 1100;
+                const push = () => r.push(peer, id, meta, bytes, off, data.subarray(off, off + 1100));
+                assert.deepEqual(push(), phase ? data : null);
+                assert.equal(push(), null); // duplicate or completed ID
+            }
+            assert.equal(r.bytes, phase ? 0 : 12 * bytes);
+            time += 50;
+        }
+    }
+}
+{
+    const r = create({ now: clock });
+    const send = (id, off = 0, bytes = 1472) => r.push(owner, id, meta, bytes, off, Buffer.alloc(Math.min(1100, bytes - off), id));
+    send(1); send(2); // missing tails
+    for (let id = 3; id <= 6; ++id) {
+        time += 10;
+        assert.equal(send(id, 1100), null);
+        assert.deepEqual(send(id), Buffer.alloc(1472, id));
+    }
+    send(7, 0, 2049);
+    assert.equal(r.bytes, 2 * 1472);
+    send(8); send(9);
+    time += 109;
+    send(10);
+    assert.equal(r.bytes, 4 * 1472);
+    time += 1;
+    send(11, 1100); // live transfers protect against an unrelated tail
+    assert.equal(send(10), null);
+    assert.deepEqual(send(10, 1100), Buffer.alloc(1472, 10));
+    assert.equal(send(1, 1100), null);
+    for (const id of [2, 8, 9]) assert.deepEqual(send(id, 1100), Buffer.alloc(1472, id));
+    assert.equal(r.bytes, 0);
+
+    r.clear(owner);
+    for (let id = 1; id <= 4; ++id) send(id);
+    time += 150;
+    send(5, 0, 65507); send(6, 0, 65507);
+    assert.equal(r.bytes, 3 * 1472 + 65507);
+    for (const id of [2, 3, 4]) assert.deepEqual(send(id, 1100), Buffer.alloc(1472, id));
+    send(6, 0, 65507); send(7);
+    assert.equal(r.bytes, 2 * 65507);
+    time += 2000; r.sweep();
+    assert.equal(r.bytes, 0);
+}
+{
+    for (const limits of [{ perMember: 2 }, { maxTotal: 2944 }, { maxRecentPerMember: 2 }, { maxRecentTotal: 2 }]) {
+        const r = create({ now: clock, ...limits });
+        for (const id of [1, 2, 3]) r.push(owner, id, meta, 1472, 0, Buffer.alloc(1100, id));
+        assert.equal(r.bytes, 2944);
+        for (const id of [1, 2])
+            assert.deepEqual(r.push(owner, id, meta, 1472, 1100, Buffer.alloc(372, id)), Buffer.alloc(1472, id));
+        assert.equal(r.bytes, 0);
+    }
+}
+{
+    const r = create({ now: clock, maxTotal: 2944 });
+    for (const id of [1, 2]) r.push(owner, id, meta, 1472, 0, Buffer.alloc(1100, id));
+    time += 150;
+    r.push(owner, 3, meta, 1472, 0, Buffer.alloc(1100, 3));
+    assert.equal(r.bytes, 2944);
+    assert.deepEqual(r.push(owner, 3, meta, 1472, 1100, Buffer.alloc(372, 3)), Buffer.alloc(1472, 3));
+    assert.equal(r.push(owner, 1, meta, 1472, 1100, Buffer.alloc(372, 1)), null);
+    assert.equal(r.bytes, 1472);
+}
+{
+    const r = create({ now: clock });
+    const part = (id, offset, total) => r.push(owner, id, meta, total, offset,
+        Buffer.alloc(Math.min(total - offset, 1100), id));
+    for (let id = 1; id <= 4; ++id) part(id, 0, 1472);
+    time += 160;
+    for (const offset of [0, 1100, 2200, 3300]) for (const id of [5, 6]) {
+        const result = part(id, offset, 4096);
+        if (offset === 3300) assert.deepEqual(result, Buffer.alloc(4096, id));
+        else assert.equal(result, null);
+    }
+    r.clear(owner);
+    assert.equal(r.bytes, 0);
+}
 console.log('UDP fragments: reordered/duplicate coverage, stalled-slot recovery, strict invalidation, owner isolation, deadlines, byte/message limits, replay and max datagram passed');

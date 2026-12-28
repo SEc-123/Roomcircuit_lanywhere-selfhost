@@ -14,6 +14,7 @@ namespace ams::mitm::lanywhere {
         static constexpr std::size_t Reserved = 2048;
         static constexpr std::size_t Capacity = 2 * MaxUdpPayload + (MaxPending - 2) * Reserved;
         static constexpr std::size_t Extra(uint16_t n) { return n <= Reserved ? 0 : n - Reserved; }
+        static constexpr bool Small(uint16_t n) { return n > FragmentChunk && n <= Reserved; }
         struct Slot {
             uint64_t started{}, progress{};
             uint32_t source{}, id{}, base{};
@@ -49,31 +50,56 @@ namespace ams::mitm::lanywhere {
 
         Slot *Open(uint32_t source, uint16_t total, uint16_t offset, uint64_t now, Replay *&marker) {
             Slot *empty = nullptr;
-            unsigned same = 0;
+            unsigned same = 0, regular = Small(total) ? 0 : 1;
             bool all_stalled = true, own_stalled = true;
+            std::size_t ownBytes = total;
             std::size_t needed = MaxPending * Reserved + Extra(total);
             for (auto &s : slots) {
                 if (!s.total) { if (!empty) empty = &s; continue; }
                 needed += Extra(s.total);
-                if (s.source == source) ++same;
+                if (s.source == source) {
+                    ++same;
+                    ownBytes += s.total;
+                    if (!Small(s.total)) ++regular;
+                }
                 if (now - s.progress < StalledMs) {
                     all_stalled = false;
                     if (s.source == source) own_stalled = false;
                 }
             }
-            if (same >= PerSource || !empty || needed > Capacity) {
+            // Only a burst of small fragmented datagrams can grow past two.
+            // Borrow free slots from the same 14-slot arena, never evict a
+            // different source to extend a burst.
+            const unsigned limit = regular ? PerSource : 4;
+            if (same >= limit || !empty || needed > Capacity) {
                 // Prefer retiring our own stalled ID. A reordered tail may
                 // only replace an ID if that source has no active transfers.
                 Slot *own = nullptr, *other = nullptr;
                 for (auto &s : slots) {
                     if (!s.total || now - s.progress < StalledMs || needed > Capacity + Extra(s.total)) continue;
                     if (s.source == source) {
+                        // Restore both ordinary slots after a small burst,
+                        // without increasing the per-source byte ceiling.
+                        if (same > PerSource && (regular - !Small(s.total) > PerSource ||
+                            ownBytes - s.total > PerSource * MaxUdpPayload)) continue;
                         if ((!offset || own_stalled) && (!own || s.progress < own->progress)) own = &s;
                     } else if (same < PerSource && all_stalled && (!other || s.progress < other->progress)) {
                         other = &s;
                     }
                 }
-                Slot *victim = own ? own : other;
+                // A burst may borrow unused slots, not another console's
+                // base quota. Reclaim the newest borrowed small slot first.
+                Slot *borrowed = nullptr;
+                if (!empty && same < PerSource && needed <= Capacity) {
+                    for (auto &s : slots) {
+                        if (!Small(s.total) || s.source == source) continue;
+                        unsigned owned = 0;
+                        for (const auto &candidate : slots)
+                            if (candidate.total && candidate.source == s.source) ++owned;
+                        if (owned > PerSource && (!borrowed || s.started >= borrowed->started)) borrowed = &s;
+                    }
+                }
+                Slot *victim = borrowed ? borrowed : (own ? own : other);
                 if (!victim) return nullptr;
                 Retire(*victim, *marker, now);
                 empty = victim;

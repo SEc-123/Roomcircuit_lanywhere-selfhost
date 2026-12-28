@@ -50,9 +50,10 @@ namespace ams::mitm::bsd {
 
             // The kernel sees a wildcard for an explicit virtual bind. Preserve
             // that logical interface, and keep real loopback traffic local.
-            // A second BSD session can bind this socket while a read is waiting.
-            bool mayWaitForRoom() const { return used && !physical_peer && (!bound_ip || virtual_bound); }
-            bool watchesRoomPort() const { return bound_port && mayWaitForRoom(); }
+            // A second session can bind a wildcard or change its physical peer
+            // while a read is waiting. Only the current room listener may read.
+            bool mayWaitForRoom() const { return used && (!bound_ip || virtual_bound); }
+            bool watchesRoomPort() const { return bound_port && !physical_peer && mayWaitForRoom(); }
             bool roomReadsOnly() const { return virtual_bound || peer_ip; }
             bool rejectsDestination(u32 ip) const {
                 if (!bound_ip && !virtual_bound) return false;
@@ -75,10 +76,28 @@ namespace ams::mitm::bsd {
             return nullptr;
         }
 
-        s32 AliasFd(u64 identity) {
-            std::scoped_lock lock(g_lock);
-            const auto *alias = FindAlias(identity);
-            return alias ? alias->fd : -1;
+        // A close can recycle the chosen fd before BSD processes getsockname.
+        // Retry only that read-only query on a surviving alias. Never retry a
+        // bind, connect or send, or hold the descriptor lock across IPC.
+        template<class Query> bool QueryAliasName(u64 identity, Query query) {
+            // Visit each descriptor at most once. An EBADF can precede the
+            // Close reply that removes an otherwise valid-looking table entry.
+            for (size_t i = 0; i < MaxSockets; ++i) {
+                s32 fd;
+                u64 serial;
+                {
+                    std::scoped_lock lock(g_lock);
+                    while (i < MaxSockets && (!g_sockets[i].used || g_sockets[i].identity != identity)) ++i;
+                    if (i == MaxSockets) return false;
+                    fd = g_sockets[i].fd;
+                    serial = g_sockets[i].descriptor_serial;
+                }
+                if (!query(fd)) continue;
+                std::scoped_lock lock(g_lock);
+                const auto &s = g_sockets[i];
+                if (s.used && s.identity == identity && s.fd == fd && s.descriptor_serial == serial) return true;
+            }
+            return false;
         }
 
         os::Tick g_last_summary;
@@ -283,11 +302,12 @@ namespace ams::mitm::bsd {
         // The observation never changes the result returned to the game.
         void ObserveNativeSend(tcpstream::Forward &forward, const SocketStats &socket) {
             if (!socket.used || socket.bound_port) return;
-            const s32 fd = AliasFd(socket.identity);
-            if (fd < 0) return;
             tcpstream::Endpoint local{};
-            const auto named = forward.Name(fd, &local);
-            if (!named.ipc && named.ret == 0) RecordImplicitPort(socket, local.port);
+            tcpstream::Reply named{};
+            if (QueryAliasName(socket.identity, [&](s32 fd) {
+                named = forward.Name(fd, &local);
+                return named.ipc || named.ret >= 0 || named.error != 9;
+            }) && !named.ipc && named.ret == 0) RecordImplicitPort(socket, local.port);
         }
 
         bool UdpReadable(tcpstream::Owner owner, s32 fd) {
@@ -394,13 +414,14 @@ namespace ams::mitm::bsd {
         const auto current = [&] { return serial && UdpSocket(TcpOwner(m_client_info), fd).descriptor_serial == serial; };
         Result ipc_result = 0, ipc_failure = 0;
         const auto resolved = ResolveUdpPort(bind_if_needed, [&]() -> PortResult {
-            const s32 query_fd = AliasFd(identity);
-            if (query_fd < 0) return {0, 9};
             sockaddr_in addr{};
             struct { s32 ret; s32 err; u32 addrlen; } out{};
-            ipc_result = serviceDispatchInOut(m_forward_service.get(), 16, query_fd, out,
-                .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
-                .buffers = { { std::addressof(addr), sizeof(addr) } });
+            if (!QueryAliasName(identity, [&](s32 query_fd) {
+                ipc_result = serviceDispatchInOut(m_forward_service.get(), 16, query_fd, out,
+                    .buffer_attrs = { SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out },
+                    .buffers = { { std::addressof(addr), sizeof(addr) } });
+                return R_FAILED(ipc_result) || out.ret >= 0 || out.err != 9;
+            })) return {0, 9};
             if (R_FAILED(ipc_result)) { ipc_failure = ipc_result; return {0, ErrnoIo}; }
             if (out.ret < 0) return {0, out.err};
             if (out.addrlen < sizeof(addr) || addr.sin_family != AF_INET) return {0, ErrnoFamily};
@@ -681,7 +702,7 @@ namespace ams::mitm::bsd {
         if(tcpstream::Global().IsStreamSocket(TcpOwner(m_client_info),fd))R_SUCCEED();
         const auto owner = TcpOwner(m_client_info);
         const auto socket = UdpSocket(owner, fd);
-        if (!socket.mayWaitForRoom()) R_SUCCEED();
+        if (!socket.mayWaitForRoom() || (socket.physical_peer && (flags & BsdDontWait))) R_SUCCEED();
         *handled = true;
         if (socket.roomReadsOnly() && !lanywhere::InRoom()) {
             *ret = -1; *err = ErrnoHost; *addrlen = 0; R_SUCCEED();
@@ -1142,11 +1163,11 @@ namespace ams::mitm::bsd {
         bool observed_port = false;
         if (out.ret == 0 && before.used) {
             tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
-            const s32 query_fd = AliasFd(before.identity);
-            if (query_fd >= 0) {
-                const auto named = forward.Name(query_fd, &local);
-                observed_port = !named.ipc && named.ret == 0;
-            }
+            tcpstream::Reply named{};
+            observed_port = QueryAliasName(before.identity, [&](s32 query_fd) {
+                named = forward.Name(query_fd, &local);
+                return named.ipc || named.ret >= 0 || named.error != 9;
+            }) && !named.ipc && named.ret == 0;
         }
 
         char a[48];
@@ -1355,7 +1376,7 @@ namespace ams::mitm::bsd {
         // A forwarded blocking recvmmsg cannot wake on a later relay packet.
         const bool ordinary = valid && !ancillary &&
             !(input.flags & ~(NativePeek | NativeDontWait | mmsg::WaitForOne));
-        bool room_seen = lanywhere::InRoom();
+        bool room_seen = !socket.physical_peer && lanywhere::InRoom();
         bool watch = socket.roomReadsOnly() || (room_seen && socket.watchesRoomPort()) ||
                      (ordinary && !socket.bound_port);
         if (!watch && ordinary && !(input.flags & NativeDontWait)) {
@@ -1420,8 +1441,9 @@ namespace ams::mitm::bsd {
                 const auto current = UdpSocket(owner, input.fd);
                 if (current.descriptor_serial != socket.descriptor_serial) { finish(9); R_SUCCEED(); }
                 const bool joined = lanywhere::InRoom();
+                if (current.physical_peer) room_seen = false;
                 if (!joined && (room_seen || current.roomReadsOnly())) { finish(ErrnoHost); R_SUCCEED(); }
-                room_seen |= joined;
+                room_seen |= joined && !current.physical_peer;
                 const s32 flags = (input.flags & ~mmsg::WaitForOne) | ((sliced || immediate) ? NativeDontWait : 0);
                 const Result rc = RecvFrom({&bytes}, {&err}, {&length}, input.fd, flags,
                     {payload.get(), size}, {address.bytes, sizeof(address)});

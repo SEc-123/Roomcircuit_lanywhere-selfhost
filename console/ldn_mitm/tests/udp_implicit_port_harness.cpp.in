@@ -292,3 +292,215 @@ static void testUdpLateReplies() {
     }
     std::cout << "PASS late UDP replies after close or fd reuse, including duplicate, shutdown and queued data" << std::endl;
 }
+
+// A wildcard socket can be connected to loopback while a second BSD
+// session switches it to an in-room destination on a duplicate descriptor.
+static void testUdpHandoffs() {
+    GameNamespace kernel;
+    kernel.next = 30;
+    const sm::MitmProcessInfo client{{434}, {0x0100559011740000}};
+    const tcpstream::Owner owner{client.process_id.value, client.program_id.value};
+    BsdSpyService reader(std::make_shared<Service>(Service{&kernel}), client);
+    BsdSpyService writer(std::make_shared<Service>(Service{&kernel}), client);
+    const auto create = [&] {
+        int fd = -1, err = -1;
+        assert(!writer.Socket({&fd}, {&err}, AF_INET, SOCK_DGRAM, 0) && fd >= 0);
+        return fd;
+    };
+    const auto close_fd = [&](int fd) {
+        int ret = -1, err = -1;
+        assert(!writer.Close({&ret}, {&err}, fd) && !ret);
+    };
+    const auto kernel_port = [&](int fd) {
+        ::sockaddr_in local{};
+        socklen_t size = sizeof(local);
+        assert(!::getsockname(kernel.Real(fd), reinterpret_cast<sockaddr*>(&local), &size));
+        return ntohs(local.sin_port);
+    };
+    const auto duplicate = [&](int fd) {
+        int copy = -1, err = -1;
+        assert(!writer.DuplicateSocket({&copy}, {&err}, {fd, 0, 0}) && copy >= 0);
+        return copy;
+    };
+    const auto connect_peer = [&](int fd, u32 ip, u16 port) {
+        int ret = -1, error = -1;
+        const auto peer = tcpstream::MakeAddress({ip, port});
+        assert(!writer.Connect({&ret}, {&error}, fd, Input(&peer, sizeof(peer))) && !ret);
+    };
+    const u32 peer = 0x0a0d4321;
+    const u8 value = 0x78;
+    const int physical = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ::sockaddr_in loop{};
+    loop.sin_family = AF_INET;
+    loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof(loop);
+    assert(physical >= 0 && !::bind(physical, reinterpret_cast<sockaddr*>(&loop), n));
+    assert(!::getsockname(physical, reinterpret_cast<sockaddr*>(&loop), &n));
+    const u16 port = ntohs(loop.sin_port);
+    // Keep native traffic, peek and the original timeout on a physical
+    // connection. A queued room datagram cannot satisfy that wait.
+    {
+        const int fd = create();
+        connect_peer(fd, INADDR_LOOPBACK, port);
+        timeval timeout{0, 50000};
+        assert(!::setsockopt(kernel.Real(fd), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        auto destination = loop;
+        destination.sin_port = htons(kernel_port(fd));
+        const u8 local = 0x42;
+        assert(lanywhere::queue.Push(peer, 34002, kernel_port(fd), &value, 1, udp::Delivery::Unicast));
+        assert(::sendto(physical, &local, 1, 0, reinterpret_cast<sockaddr*>(&destination), n) == 1);
+        u8 byte = 0;
+        int ret = -1, err = 0;
+        for (int flags : {2, 0})
+            assert(!reader.Recv({&ret}, {&err}, fd, flags, Output(&byte, 1)) && ret == 1 && byte == local);
+        const auto calls = kernel.command_count[6];
+        assert(!reader.Recv({&ret}, {&err}, fd, 0x80, Output(&byte, 1)) && ret == -1 && err == 11);
+        assert(kernel.command_count[6] == calls);
+        const auto start = std::chrono::steady_clock::now();
+        assert(!reader.Recv({&ret}, {&err}, fd, 0, Output(&byte, 1)) && ret == -1 && err == 11);
+        assert(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(45));
+        assert(lanywhere::queue.Has(kernel_port(fd)));
+        close_fd(fd);
+        lanywhere::queue.Clear();
+    }
+    for (u32 op : {5, 6, 8, 9, 29}) {
+        const int fd = create(), alias = duplicate(fd);
+        connect_peer(fd, INADDR_LOOPBACK, port);
+        timeval timeout{0, 80000};
+        assert(!::setsockopt(kernel.Real(fd), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        bool moved = false;
+        kernel.before_dispatch = [&](u32 cmd) {
+            if (moved || (cmd != op && !(op == 29 && cmd == 9))) return;
+            moved = true;
+            connect_peer(alias, peer, 34002);
+            assert(lanywhere::queue.Push(peer, 34002, kernel_port(fd), &value, 1, udp::Delivery::Unicast));
+        };
+        int ret = -1, err = 0;
+        u32 length = 0;
+        u8 address[16]{}, data[2]{};
+        const auto native_batches = kernel.command_count[29];
+        if (op == 5) {
+            u8 bits[128]{}, out[128]{};
+            const u8 mask = 1u << (fd % 8);
+            bits[fd / 8] |= mask;
+            tcpstream::NativeSelectData select{};
+            select.nfds = fd + 1;
+            select.microseconds = 80000;
+            assert(!reader.Select({&ret}, {&err}, select, Input(bits, sizeof(bits)), {}, {},
+                                   Output(out, sizeof(out)), {}, {}));
+            assert(ret == 1 && (out[fd / 8] & mask) && kernel.last_select_us <= 5000);
+        } else if (op == 6) {
+            tcpstream::NativePollFd item{fd, 1, 0};
+            assert(!reader.Poll({&ret}, {&err}, 1, 80, Input(&item, sizeof(item)), Output(&item, sizeof(item))));
+            assert(ret == 1 && (item.revents & 1) && kernel.last_poll_ms <= 5);
+        } else if (op == 8 || op == 9) {
+            if (op == 8) assert(!reader.Recv({&ret}, {&err}, fd, 0, Output(data, sizeof(data))));
+            else assert(!reader.RecvFrom({&ret}, {&err}, {&length}, fd, 0,
+                                         Output(data, sizeof(data)), Output(address, sizeof(address))));
+            assert(ret == 1 && !err && data[0] == value);
+        } else {
+            Messages batch;
+            batch.add({0, 0});
+            assert(!reader.RecvMMsg({&ret}, {&err}, {fd, 1, 0, 0, 0, 80000000}, batch.buffer()));
+            assert(ret == 1 && !err && kernel.command_count[29] == native_batches);
+            batch.check({value});
+        }
+        kernel.before_dispatch = {};
+        assert(moved);
+        if (op == 5 || op == 6) {
+            assert(!reader.Recv({&ret}, {&err}, fd, 0x80, Output(data, sizeof(data))) && ret == 1 && data[0] == value);
+        }
+        close_fd(fd);
+        close_fd(alias);
+    }
+    // The kernel has closed fd, but its BSD session has not yet received
+    // the close reply. A successful operation on the copy must still publish
+    // the copy's real port. Only getsockname may be retried.
+    for (int command : {11, 13, 14}) {
+        const int fd = create(), alias = duplicate(fd);
+        const auto before = kernel.command_count[command];
+        int ret = -1, err = 0;
+        kernel.after_close = [&](int released) {
+            assert(released == fd && bsd::UdpSocket(owner, fd).used);
+            const auto local = tcpstream::MakeAddress({INADDR_LOOPBACK, port});
+            const auto any = tcpstream::MakeAddress({0, 0});
+            if (command == 11)
+                assert(!reader.SendTo({&ret}, {&err}, alias, 0, Input(&value, 1), Input(&local, sizeof(local))) && ret == 1);
+            else if (command == 13)
+                assert(!reader.Bind({&ret}, {&err}, alias, Input(&any, sizeof(any))) && !ret);
+            else connect_peer(alias, INADDR_LOOPBACK, port);
+        };
+        close_fd(fd);
+        kernel.after_close = {};
+        assert(kernel.command_count[command] == before + 1);
+        const u16 actual = kernel_port(alias);
+        assert(actual && bsd::UdpSocket(owner, alias).bound_port == actual);
+        if (command != 14) {
+            assert(lanywhere::queue.Push(peer, 34002, actual, &value, 1, udp::Delivery::Unicast));
+            u8 data = 0;
+            assert(!reader.Recv({&ret}, {&err}, alias, 0x80, Output(&data, 1)) && ret == 1 && data == value);
+        }
+        close_fd(alias);
+    }
+    // Replacing the queried descriptor with a duplicate of the very same
+    // socket preserves both identity and fd. Reject the old serial's reply.
+    {
+        const int fd = create(), alias = duplicate(fd);
+        const auto names = kernel.command_count[16];
+        const auto local = tcpstream::MakeAddress({INADDR_LOOPBACK, port});
+        bool replaced = false;
+        kernel.after_dispatch = [&](u32 command) {
+            if (replaced || command != 16) return;
+            replaced = true;
+            close_fd(fd);
+            const int next = kernel.next;
+            kernel.next = fd;
+            assert(duplicate(alias) == fd);
+            kernel.next = next;
+        };
+        int ret = -1, err = 0;
+        assert(!reader.SendTo({&ret}, {&err}, alias, 0, Input(&value, 1), Input(&local, sizeof(local))) && ret == 1);
+        kernel.after_dispatch = {};
+        assert(replaced && kernel.command_count[16] == names + 2);
+        assert(kernel_port(alias) && bsd::UdpSocket(owner, alias).bound_port == kernel_port(alias));
+        close_fd(fd);
+        close_fd(alias);
+    }
+    // BSD can reuse the number after the alias lookup, before getsockname
+    // runs. The copy still refers to the old, kernel-bound socket.
+    for (bool bind : {false, true}) {
+        const int fd = create(), alias = duplicate(fd);
+        const auto any = tcpstream::MakeAddress({0, 0});
+        int ret = -1, err = 0;
+        bool moved = false;
+        kernel.before_dispatch = [&](u32 cmd) {
+            if (moved || cmd != 16) return;
+            moved = true;
+            close_fd(fd);
+            const int next = kernel.next;
+            kernel.next = fd;
+            assert(create() == fd);
+            kernel.next = next;
+            int rc = -1, error = 0;
+            assert(!writer.Bind({&rc}, {&error}, fd, Input(&any, sizeof(any))) && !rc);
+        };
+        if (bind) assert(!reader.Bind({&ret}, {&err}, fd, Input(&any, sizeof(any))) && !ret);
+        else {
+            auto local = tcpstream::MakeAddress({INADDR_LOOPBACK, port});
+            assert(!reader.SendTo({&ret}, {&err}, fd, 0, Input(&value, 1), Input(&local, sizeof(local))) && ret == 1);
+        }
+        kernel.before_dispatch = {};
+        assert(moved && kernel_port(alias) && kernel_port(fd) && kernel_port(alias) != kernel_port(fd));
+        assert(lanywhere::queue.Push(peer, 34002, kernel_port(alias), &value, 1, udp::Delivery::Unicast));
+        const auto recorded = bsd::UdpSocket(owner, alias).bound_port;
+        assert(recorded == kernel_port(alias) && bsd::UdpReadable(owner, alias));
+        assert(!bsd::UdpReadable(owner, fd));
+        u8 data = 0;
+        assert(!reader.Recv({&ret}, {&err}, alias, 0x80, Output(&data, 1)) && ret == 1 && data == value);
+        close_fd(fd);
+        close_fd(alias);
+        lanywhere::queue.Clear();
+    }
+    ::close(physical);
+    std::cout << "PASS alias port lookup during fd reuse and physical-to-room UDP waits" << std::endl;
+}

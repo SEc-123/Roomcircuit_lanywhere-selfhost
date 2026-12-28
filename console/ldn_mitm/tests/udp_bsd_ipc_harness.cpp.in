@@ -451,6 +451,7 @@ int main(){
  testVirtualSocketQueries(*service);
  testImplicitPortAndWait();
  testUdpLateReplies();
+ testUdpHandoffs();
  testRoomEntryDuringWait(*service, kernel);
  testReusablePoll(*service, kernel);
  testExplicitUdpBind(*service, kernel);

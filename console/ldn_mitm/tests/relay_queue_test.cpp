@@ -157,7 +157,51 @@ static void testQuestTransitionPressure() {
     udp::listeners.Set(guest,0,0,0,false);
 }
 
+// The lobby stays bound during loading. Other players may keep sending
+// while the receiver pauses. Exercise the byte and packet limits separately.
+static void testBoundFlowPressure() {
+    using namespace ams::mitm;
+    constexpr auto quest = udp::ListenerKey(93, 0), lobby = udp::ListenerKey(94, 1);
+    constexpr uint32_t host = 0x0a0d0111;
+    constexpr uint16_t source = 4400;
+    constexpr uint8_t marker = 109;
+    enum Mode { Separate, Reused, Broadcast, Shared };
+    for (int players : {2, 3, 4}) for (uint16_t port : {4500, 4600})
+    for (auto mode : {Separate, Reused, Broadcast, Shared}) for (int size : {1200, 16384}) {
+        const uint16_t other = mode == Separate ? 9100 - port : port;
+        const auto kind = mode == Broadcast ? udp::Delivery::Broadcast : udp::Delivery::Unicast;
+        lanywhere::RelayQueue q;
+        udp::listeners.Set(quest, port, mode == Shared ? 0 : host, mode == Shared ? 0 : source, true);
+        if (mode != Shared) udp::listeners.Set(lobby, other, 0, 0, false);
+        assert(q.Push(host, source, port, &marker, 1, udp::Delivery::Unicast));
+        std::vector<uint8_t> block(size, 0xee);
+        for (int i = 0; i < 256; ++i) {
+            const auto ip = players == 2 ? host : host + 1 + i % (players - 2);
+            assert(q.Push(ip, players == 2 ? source + 1 : source, other, block.data(), size, kind));
+        }
+        // The same busy sender switches port while the queue is full.
+        assert(q.Push(host + 1, source + 2, other, block.data(), size, kind));
+        uint8_t out = 0;
+        uint32_t ip = 0;
+        uint16_t from = 0;
+        assert(q.NextSize(port, 0, 0, quest) == 1);
+        assert(q.Take(port, &out, 1, &ip, &from, false, 0, 0, quest) == 1);
+        assert(out == marker && ip == host && from == source);
+        const auto remaining = mode == Shared ? quest : lobby;
+        unsigned drained = 0;
+        std::vector<uint8_t> data(size);
+        while (q.Has(other, 0, 0, remaining)) {
+            assert(q.Take(other, data.data(), size, &ip, &from, false, 0, 0, remaining) == size);
+            assert(data == block && (ip != host || from != source));
+            ++drained;
+        }
+        assert(drained && drained < 128 && drained + q.Dropped() == 257);
+        for (auto key : {quest, lobby}) udp::listeners.Set(key, 0, 0, 0, false);
+    }
+}
+
 int main() {
+    testBoundFlowPressure();
     testQuestTransitionPressure();
     testRecipients();
     testRecipientStorageBudget();

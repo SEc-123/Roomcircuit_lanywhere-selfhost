@@ -161,6 +161,8 @@ try {
     }
     await suite('UDP fragment memory and replay bounds', process.execPath, ['--test', 'server/relay/test-udp-fragments.js']);
     await suite('UDP v2 MTU-safe public wire protocol', process.execPath, ['--test', 'server/relay/test-udp-v2.js']);
+    await suite('Monster Hunter Rise lobby and quest transitions for 2–4 players', process.execPath,
+        ['--test', 'server/relay/soak-rise.js'], { ...process.env, RISE_ROUNDS: '4' }, 120_000);
     await suite('LAN Play isolation and fragment safety', process.execPath, ['--test', 'server/relay/test-lanplay-safety.js']);
     for (const name of ['public_scan_pages', 'udp_reassembly', 'relay_queue', 'virtual_receive', 'udp_heartbeat', 'udp_port_policy']) {
         const binary = path.join(temp, `${name}-test`);

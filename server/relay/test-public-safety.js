@@ -641,3 +641,79 @@ test('an explicit low creation quota remains enforced after local-search cleanup
     assert.equal((await players[0].recv(T.ERROR))[0], 7, 'the former default rejects attempt eleven');
     await players[0].sync();
 });
+
+test('a live guest with a partial SYNC can resume even when its periodic PING crossed the update', {timeout: 15000}, async t => {
+    const port = await launch(t), game = 0x0100559011740000n;
+    const host = await new Peer(t, port).connect();
+    const guest = await new Peer(t, port).connect();
+    const buddy = await new Peer(t, port).connect();
+    await host.create(game);
+    host.send(T.PUBLISH, network(game, [host]));
+    await host.sync();
+    await guest.join(host, game);
+    await buddy.join(host, game);
+    const from = await host.register(t), samePort = await guest.register(t);
+    const info = network(game, [host, guest, buddy]);
+    info.writeUInt16LE(1, 0x26a);
+    const publish = async marker => {
+        info[0x26c] = marker;
+        host.send(T.PUBLISH, info);
+        for (const to of [guest, buddy]) host.send(T.RELAY, Buffer.concat([Buffer.from([to.index, LDN.SYNC]), info]));
+        assert.equal((await buddy.recv(T.RELAY_IN))[2 + 0x26c], marker);
+    };
+    const token = Buffer.alloc(4);
+    token.writeUInt32LE(guest.token);
+    const resume = async (old, expected) => {
+        old.socket.destroy();
+        await old.closed;
+        await host.sync();
+        const next = await new Peer(t, port).connect();
+        next.send(T.RESUME, Buffer.concat([token, host.code]));
+        await next.readRoom();
+        assert.deepEqual([next.index, next.ip, next.token], [guest.index, guest.ip, guest.token]);
+        if (expected === null) return next; // The UDP handshake will be abandoned.
+        guest.datagrams.length = 0;
+        next.udpSend(samePort, U.REGISTER);
+        await waitFor(() => guest.datagrams.some(d => d[4] === U.REGISTERED), 'same-port registration');
+        host.data(from, next, 10);
+        await waitFor(() => guest.datagrams.some(d => d[4] === U.DATA_IN), 'same-port downlink');
+        await next.sync();
+        const updates = next.frames.filter(f => f.type === T.RELAY_IN && f.body[1] === LDN.SYNC);
+        assert.deepEqual(updates.map(f => f.body[2 + 0x26c]), expected);
+        return next;
+    };
+
+    await publish(1);
+    await guest.recv(T.RELAY_IN);
+    await guest.sync();
+    // Limit the reader to a frame prefix. A Switch can send its periodic
+    // PING while the rest of the TCP frame is still outstanding.
+    guest.socket.pause();
+    guest.socket.removeAllListeners('data');
+    guest.socket.on('readable', () => {});
+    await publish(2);
+    await waitFor(() => guest.socket.readableLength >= 19, 'partial SYNC');
+    const prefix = guest.socket.read(19);
+    assert.deepEqual([...prefix.subarray(2, 5)], [T.RELAY_IN, host.index, LDN.SYNC]);
+    const size = prefix.readUInt16LE() + 2;
+    assert.equal(size, 5 + info.length);
+    guest.send(T.PING);
+    await waitFor(() => guest.socket.readableLength >= size - prefix.length + 3, 'crossing PONG');
+    const first = await resume(guest, [2]);
+    const second = await resume(first, []); // The adopted replay is consumed.
+    const unready = await resume(second, null);
+    await publish(3);
+    await publish(3); // Same network, same advertisement and another explicit SYNC.
+    await publish(4);
+    const recovered = await resume(unready, [4]);
+    await publish(5);
+    await recovered.recv(T.RELAY_IN);
+    await recovered.sync();
+    await recovered.sync();
+    const settled = await resume(recovered, []);
+    await publish(6);
+    host.send(T.PUBLISH, network(game, [host, buddy]));
+    host.send(T.PUBLISH, info); // Same seat and address readmitted without another SYNC.
+    await host.sync();
+    await resume(settled, []);
+});

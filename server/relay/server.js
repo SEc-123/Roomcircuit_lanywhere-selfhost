@@ -765,11 +765,25 @@ function join(socket, room, nickname, onJoined, features = 0) {
     return member;
 }
 
-// RESUME keeps the token but creates a new UDP socket. Remember just the
-// previous mapping for the two-second reordering window, even if the old
-// TCP socket is already destroyed but its close event has not run yet.
+// RESUME keeps the token. Several UDP sockets can retire inside the
+// same two-second reorder window. Bound the history per member, and keep
+// previous live NAT mappings separate from disconnected transports.
+function retireUdp(member, detached, now) {
+    const previous = (member.retiredUdp || []).filter(p => p.until > now);
+    previous.push({ ...member.udp, until: now + 2000, detached });
+    member.retiredUdp = previous.slice(-32);
+}
+
 function detachUdp(member) {
-    if (member.udp) member.detachedUdp = { ...member.udp, until: performance.now() + 2000 };
+    if (member.udp) {
+        const now = performance.now();
+        retireUdp(member, true, now);
+        for (const p of member.retiredUdp) {
+            if (p.detached) continue;
+            p.detached = true;
+            p.until = now + 2000;
+        }
+    }
     member.udp = null;
     member.udpFeatures = 0;
     fragments.clear(member);
@@ -793,6 +807,8 @@ function resumeMember(socket, old, ip) {
     if (publication?.missedSync?.has(old) && publication.connected.has(old) &&
         active(publication.member) && [...publication.connected].every(m => old.room.members[m.index] === m)) {
         relayControl(publication.member, Buffer.concat([Buffer.from([old.index, LDN.SYNC]), publication.info]));
+        // Only a client that adopted this resumed connection will start PING.
+        publication.missedSync.set(old, 1);
     }
     matches.roomChanged(old.room);
     appointmentPush?.roomChanged(old.room);
@@ -916,14 +932,13 @@ function relayControl(member, body) {
     const out = Buffer.concat([Buffer.from([member.index, type]), payload]);
     if (publicRoom && type === LDN.SYNC) {
         const publication = room.published;
-        // The socket may have ended before its close callback sets the lease.
-        // Keep only an exact current snapshot explicitly sent to an admitted guest.
-        if (!payload.equals(publication.info)) publication.missedSync?.delete(target);
-        if (!detachedSync && send(target.socket, T.RELAY_IN, out)) {
-            publication.synced.add(target);
-        } else if (publication.synced.has(target) && payload.equals(publication.info)) {
-            (publication.missedSync ??= new Set()).add(target);
-        }
+        // A TCP write can finish locally while the guest has only a prefix.
+        // Keep the current host snapshot eligible for recovery since one
+        // PING can already be in flight when the host sends the update.
+        const exact = payload.equals(publication.info);
+        if (!detachedSync && send(target.socket, T.RELAY_IN, out)) publication.synced.add(target);
+        if (exact && publication.synced.has(target)) (publication.missedSync ??= new Map()).set(target, 2);
+        else publication.missedSync?.delete(target);
         return;
     }
     for (const m of others(room, member))
@@ -1289,12 +1304,14 @@ function onFrame(socket, type, body) {
             if (!result.ok && result.reason === 'invalid') sendError(socket, E.BAD_REQUEST, 'invalid game stream frame');
             return;
         }
-        case T.PING:
+        case T.PING: {
             if (body.length !== 0) return sendError(socket, E.BAD_REQUEST, 'PING no válido');
-            // A Switch only begins PING after adopting the resumed transport.
-            // If UDP registration failed, the next RESUME still needs the roster.
-            member?.room.published?.missedSync?.delete(member);
+            const pending = member?.room.published?.missedSync;
+            const remaining = pending?.get(member);
+            if (remaining === 1) pending.delete(member);
+            else if (remaining) pending.set(member, remaining - 1);
             return send(socket, T.PONG);
+        }
         default:
             return sendError(socket, E.BAD_REQUEST, `tipo ${type} desconocido`);
     }
@@ -1409,19 +1426,27 @@ udp.on('message', (msg, rinfo) => {
     }
     if (!allowDatagram(member, msg.length)) return;
     const registering = type === U.REGISTER || type === U.REGISTER_V2;
-    const old = member.detachedUdp;
-    const fromOld = old && old.port === rinfo.port && old.address === rinfo.address;
-    // A delayed packet from the retired socket cannot take back the new
-    // downlink. Still answer heartbeat probes at their observed endpoint.
-    // Explicit registration, including same-port reuse, and a new NAT
-    // mapping to any other port remain immediate.
-    const delayed = fromOld && !registering && performance.now() < old.until;
-    if (delayed) {
-        if (type !== U.HEARTBEAT) return;
-    } else {
-        if (fromOld) member.detachedUdp = null;
-        member.udp = { address: rinfo.address, port: rinfo.port };
+    const current = member.udp;
+    const now = performance.now();
+    let delayed = false;
+    if (!current || current.port !== rinfo.port || current.address !== rinfo.address) {
+        const history = member.retiredUdp;
+        const index = history?.findIndex(p => p.port === rinfo.port && p.address === rinfo.address) ?? -1;
+        const old = index < 0 ? null : history[index];
+        // Retired sockets may still receive probe ACKs. A live NAT change
+        // only protects the downlink, preserving reordered game packets.
+        // Explicit registration and new mappings always take effect at once.
+        delayed = !registering && old && now < old.until &&
+            (old.detached || now - member.lastUdpAt < 250);
+        if (delayed) {
+            if (old.detached && type !== U.HEARTBEAT) return;
+        } else {
+            if (old) history.splice(index, 1);
+            if (current) retireUdp(member, false, now);
+            member.udp = { address: rinfo.address, port: rinfo.port };
+        }
     }
+    if (!delayed) member.lastUdpAt = now;
 
     if (registering) {
         fragments.clear(member);

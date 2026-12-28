@@ -376,3 +376,94 @@ test('UDP fragments cross a lock or unrelated departure, never a new session or 
     await split(two, async () => { await host.publish(); await publish(); });
     await split(two, () => publish(undefined, 2));
 });
+
+test('a delayed UDP heartbeat across two consecutive RESUMEs must not redirect current guest traffic', async t => {
+    const { open, game, host, one, two, publish } = await threePlayers(t);
+    await publish(undefined, 1, 1);
+    const token = Buffer.alloc(4);
+    token.writeUInt32LE(one.token);
+    async function resume(old, n) {
+        old.tcp.destroy();
+        await until(() => (open.output().match(/se cortó seat 2/g) || []).length === n, 'guest detached');
+        const next = await open('Rejoined' + n);
+        next.send(6, token, Buffer.from(host.code));
+        assert.equal(await next.room(game), 3);
+        for (const key of ['index', 'ip', 'token']) assert.equal(next[key], one[key]);
+        await next.registerV2();
+        await host.sendGameData(one.ip, 'before');
+        await next.gameData(host, 'before');
+        return next;
+    }
+    // Hold an actual heartbeat in the guest's UDP proxy until two RESUMEs complete.
+    const forward = one.proxy.listeners('message')[0];
+    one.proxy.off('message', forward);
+    const captured = once(one.proxy, 'message');
+    await one.sendUdp(6, Buffer.alloc(4, 17));
+    const [delayed, source] = await captured;
+    one.proxy.on('message', forward);
+    const start = performance.now();
+    const previous = await resume(one, 1);
+    const current = await resume(previous, 2);
+    await heartbeat(previous);
+    forward(delayed, source);
+    await one.receive(one.datagrams, b => b[4] === 0x86 && b[5] === 17, 'delayed heartbeat ACK');
+    const elapsed = Math.round(performance.now() - start);
+    assert(elapsed < 2000, 'outside the reorder window');
+    await host.sendGameData(0xffffffff, 'quest');
+    await two.gameData(host, 'quest');
+    await two.sendGameData(one.ip, 'reply');
+    await two.sendGameData(host.ip, 'other');
+    await host.gameData(two, 'other');
+    const traffic = p => p.datagrams.filter(b => b[4] === 0x82).map(b => b.toString('ascii', 13)).sort();
+    await until(() => [one, previous, current].flatMap(traffic).length >= 2, 'guest packets');
+    const got = [one, previous, current].map(traffic);
+    console.log(JSON.stringify({ elapsed, first: got[0], second: got[1], current: got[2] }));
+    await heartbeat(current);
+    await host.sendGameData(one.ip, 'restored');
+    await current.receive(current.datagrams, b => b.toString('ascii', 13) === 'restored', 'recovery');
+    assert.deepEqual(got, [[], [], ['quest', 'reply']]);
+});
+
+test('live NAT changes keep reordered data, permit rapid re-registration, and allow the route to revert', async t => {
+    const { open, host, one } = await threePlayers(t);
+    const next = await open('NAT');
+    next.token = one.token;
+    const verify = async (receiver, body) => {
+        await host.sendGameData(one.ip, body);
+        await receiver.gameData(host, body);
+    };
+    await next.sendGameData(host.ip, 'after remap');
+    await host.gameData(one, 'after remap');
+    await heartbeat(one);
+    await verify(next, 'after delayed heartbeat');
+    await heartbeat(next);
+    await one.sendGameData(host.ip, 'reordered');
+    await host.gameData(one, 'reordered');
+    await verify(next, 'after delayed data');
+    await delay(300);
+    await heartbeat(one);
+    await verify(one, 'NAT returned');
+    await next.registerV2();
+    await next.registerV2();
+    await verify(next, 'registered twice');
+    await one.registerV2();
+    await verify(one, 'explicit return');
+    next.assertNoGameData();
+});
+
+test('a retired guest UDP mapping can be rediscovered when the reorder window expires', async t => {
+    const { open, host, one, game } = await threePlayers(t);
+    one.tcp.destroy();
+    await until(() => open.output().includes('se cortó seat 2'), 'guest detached');
+    const fresh = await open('Fresh');
+    const token = Buffer.alloc(4);
+    token.writeUInt32LE(one.token);
+    fresh.send(6, token, Buffer.from(host.code));
+    assert.equal(await fresh.room(game), 3);
+    await fresh.registerV2();
+    await delay(2050);
+    await heartbeat(one);
+    await host.sendGameData(one.ip, 'rediscovered');
+    await one.gameData(host, 'rediscovered');
+    fresh.assertNoGameData();
+});

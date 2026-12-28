@@ -30,11 +30,47 @@ namespace ams::mitm::lanywhere {
             --count;
         }
 
+        // A guest can pause reads while the others enter a quest. A busy
+        // stream must not flush a sparse peer's only queued transition packet,
+        // even if a wildcard socket receives both on the same local port.
+        size_t Victim(const udp::Datagram *incoming) {
+            if (!incoming || incoming->delivery == udp::Delivery::Legacy) return 0;
+            const auto same = [](const auto &a, const auto &b) {
+                return a.source == b.source && a.source_port == b.source_port &&
+                       a.destination_port == b.destination_port && a.delivery == b.delivery;
+            };
+            // Keep the search bounded even for many different ports. Count
+            // the incoming stream first, then the oldest competing streams.
+            struct Load { size_t first, messages, bytes; };
+            Load load[8]{};
+            size_t n = 1;
+            for (size_t i = 0; i < count; ++i) {
+                const auto &p = At(i);
+                if (p.delivery == udp::Delivery::Legacy) continue;
+                size_t index = 0;
+                if (!same(p, *incoming)) {
+                    index = 1;
+                    while (index < n && !same(p, At(load[index].first))) ++index;
+                    if (index == 8) continue;
+                    if (index == n) ++n;
+                }
+                auto &flow = load[index];
+                if (!flow.messages++) flow.first = i;
+                flow.bytes += p.size + p.ExtraBytes();
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const auto &flow = load[i];
+                if (flow.messages > 1 && (flow.messages * 8 >= MaxCount || flow.bytes * 8 >= MaxBytes))
+                    return flow.first;
+            }
+            return 0;
+        }
+
         // Old peers can keep sending to a port after a game switches scenes.
         // Keep early packets while space permits. Under pressure, reclaim only
         // deferred entries that still have no listener before evicting live data.
         // If keep is non-null we are growing one existing broadcast in place.
-        bool MakeRoom(size_t allocation, bool live, size_t *keep = nullptr) {
+        bool MakeRoom(size_t allocation, const udp::Datagram *incoming, size_t *keep = nullptr) {
             if (allocation > MaxBytes) return false;
             const bool full = !keep && count == MaxCount;
             if (!full && allocation <= MaxBytes - bytes) return true;
@@ -52,7 +88,8 @@ namespace ams::mitm::lanywhere {
             }
             // A deferred packet must never displace a known receiver. Check
             // feasibility first so a failed admission leaves the queue intact.
-            if ((!reclaim || free < allocation) && (!live || keep)) return false;
+            if ((!reclaim || free < allocation) &&
+                (keep || (!incoming->assigned && incoming->delivery != udp::Delivery::Legacy))) return false;
             if (reclaim) {
                 size_t out = 0;
                 for (size_t i = 0; i < count; ++i) {
@@ -70,7 +107,7 @@ namespace ams::mitm::lanywhere {
             }
             while (count == MaxCount || allocation > MaxBytes - bytes) {
                 ++dropped;
-                Remove(0);
+                Remove(Victim(incoming));
             }
             return true;
         }
@@ -90,7 +127,7 @@ namespace ams::mitm::lanywhere {
                         const size_t extra = selected.ExtraBytes();
                         if (extra) {
                             // Compaction can move this entry. Reacquire it by index.
-                            auto *expanded = MakeRoom(extra, true, &i)
+                            auto *expanded = MakeRoom(extra, nullptr, &i)
                                 ? static_cast<uint8_t *>(std::realloc(At(i).data, At(i).size + extra))
                                 : nullptr;
                             if (!expanded) {
@@ -129,7 +166,9 @@ namespace ams::mitm::lanywhere {
             udp::Selection selected;
             if (delivery != udp::Delivery::Legacy) udp::listeners.Select(ip, src, dst, delivery, selected);
             const size_t allocation = size + selected.ExtraBytes();
-            if (!MakeRoom(allocation, selected.count || delivery == udp::Delivery::Legacy)) {
+            udp::Datagram incoming{ip, src, dst, size, nullptr, 0, delivery};
+            incoming.assigned = static_cast<uint8_t>(selected.count);
+            if (!MakeRoom(allocation, &incoming)) {
                 ++dropped;
                 return false;
             }
@@ -137,7 +176,9 @@ namespace ams::mitm::lanywhere {
             if (!copy) { ++dropped; return false; }
             if (size) std::memcpy(copy, data, size);
             auto &p = At(count++);
-            p = {ip, src, dst, size, copy, udp::arrival_generation.load(std::memory_order_relaxed), delivery};
+            p = incoming;
+            p.data = copy;
+            p.generation = udp::arrival_generation.load(std::memory_order_relaxed);
             p.Assign(selected);
             bytes += allocation;
             return true;

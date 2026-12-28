@@ -8,8 +8,11 @@ const MAX_FRAGMENTS = 128;
 // Under slot pressure only, let a fresh datagram make progress after loss.
 // Ordinary reordering still has the full assembly deadline.
 const STALLED_MS = 150;
-function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
+const small = total => total > MAX_CHUNK && total <= 2048;
+function create({ maxTotal = 8 * 1024 * 1024, perMember, ttlMs = 2000,
                   maxRecentPerMember = 2048, maxRecentTotal = 65536, now = Date.now } = {}) {
+    const allowBurst = perMember === undefined;
+    if (allowBurst) perMember = 2;
     for (const [name, value] of Object.entries({ maxTotal, perMember, ttlMs, maxRecentPerMember, maxRecentTotal })) {
         if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${name} must be a positive integer`);
     }
@@ -72,7 +75,20 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
             // still-live replay marker to admit another message.
             if (state && state.recent.size + state.pending.size >= maxRecentPerMember) return null;
             let victim;
-            if (state && state.pending.size >= perMember) {
+            // Match native admission for ordinary two-piece game datagrams.
+            // An explicit perMember always keeps its configured limit.
+            const count = state?.pending.size ?? 0;
+            let regular = small(total) ? 0 : 1, ownBytes = total;
+            if (allowBurst && count >= perMember) {
+                for (const old of state.pending.values()) {
+                    ownBytes += old.total;
+                    if (!small(old.total)) regular++;
+                }
+            }
+            const limit = allowBurst && !regular ? 4 : perMember;
+            // If the byte cap prevents borrowing, preserve stalled recovery.
+            if (count >= perMember && count < limit && allocated + total > maxTotal) sweep(time);
+            if (count >= limit || (count >= perMember && allocated + total > maxTotal)) {
                 for (const [oldId, old] of state.pending) {
                     if (time - old.progress < STALLED_MS) {
                         // A reordered tail may start a new message only when
@@ -80,6 +96,10 @@ function create({ maxTotal = 8 * 1024 * 1024, perMember = 2, ttlMs = 2000,
                         if (offset !== 0) return null;
                         continue;
                     }
+                    // Restore both ordinary slots after a small burst without
+                    // increasing the member's previous maximum allocation.
+                    if (count > perMember && (regular - Number(!small(old.total)) > perMember ||
+                        ownBytes - old.total > perMember * MAX_PAYLOAD)) continue;
                     if (!victim || old.progress < victim.progress)
                         victim = { id: oldId, progress: old.progress, total: old.total };
                 }

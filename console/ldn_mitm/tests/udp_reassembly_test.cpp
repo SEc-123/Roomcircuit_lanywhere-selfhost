@@ -4,20 +4,22 @@
 #include <cassert>
 #include <vector>
 
-static void testInterleaved(ams::mitm::lanywhere::FragmentAssembly &assembly) {
-    // Up to seven other consoles, each with two messages in flight and the
+static void testInterleaved(ams::mitm::lanywhere::FragmentAssembly &assembly, unsigned messages) {
+    // Up to seven other consoles with messages in flight and the
     // same numeric IDs. Alternate unicast/broadcast and tail-first delivery.
     using namespace ams::mitm::lanywhere;
-    for (unsigned peers : {1u, 3u, 7u}) {
-        for (unsigned bytes : {1472u, 4096u, 8192u}) {
+    for (unsigned peers : {1u, 2u, 3u, 7u}) {
+        if (messages > 2 && peers > 3) continue;
+        for (unsigned bytes : {1101u, 1472u, 2048u, 4096u, 8192u}) {
+            if (messages > 2 && bytes > 2048) continue;
             assembly.Reset();
             unsigned delivered = 0;
             for (unsigned round = 0; round < 8; ++round) {
                 const unsigned chunks = (bytes + FragmentChunk - 1) / FragmentChunk;
                 for (unsigned part = 0; part < chunks; ++part) {
-                    for (unsigned message = 0; message != 2; ++message) {
+                    for (unsigned message = 0; message != messages; ++message) {
                         for (unsigned i = 1; i <= peers; ++i) {
-                            const uint32_t id = 2 * round + message;
+                            const uint32_t id = messages * round + message;
                             const uint32_t source = 0x0a0d0000u + i;
                             const unsigned offset = FragmentChunk * ((part + i + message) % chunks);
                             const auto length = std::min<std::size_t>(FragmentChunk, bytes - offset);
@@ -38,10 +40,75 @@ static void testInterleaved(ams::mitm::lanywhere::FragmentAssembly &assembly) {
                         }
                     }
                 }
-                assert(delivered == (round + 1) * peers * 2);
+                assert(delivered == (round + 1) * peers * messages);
             }
         }
     }
+}
+
+static void testBurstPressure(ams::mitm::lanywhere::FragmentAssembly &assembly) {
+    using namespace ams::mitm::lanywhere;
+    assembly.Reset();
+    unsigned delivered = 0;
+    const auto send = [&](unsigned id, unsigned offset, unsigned now, unsigned bytes = 1472) {
+        std::vector<uint8_t> data(bytes, uint8_t(id));
+        auto receive = [&](const uint8_t *p, std::size_t n, auto...) {
+            assert(n == data.size() && !std::memcmp(p, data.data(), n));
+            ++delivered;
+        };
+        return assembly.Push(1, 2, 3, id, bytes, offset, data.data() + offset,
+                             std::min(1100u, bytes - offset), now, receive);
+    };
+    // Lose two tails, then receive four complete datagrams within 70 ms.
+    for (unsigned id : {1u, 2u}) assert(send(id, 0, 0));
+    for (unsigned id = 3; id <= 6; ++id) {
+        assert(send(id, 1100, id * 10));
+        assert(send(id, 0, id * 10 + 1));
+    }
+    assert(delivered == 4);
+    assert(!send(7, 0, 70, 2049));
+    assert(send(8, 0, 70) && send(9, 0, 70));
+    assert(!send(10, 0, 149));
+    assert(!send(10, 1100, 150)); // unrelated tail while 8 and 9 are live
+    assert(send(10, 0, 150) && send(10, 1100, 151));
+    assert(!send(1, 1100, 152)); // retired ID
+    for (unsigned id : {2u, 8u, 9u}) assert(send(id, 1100, 153));
+    assert(delivered == 8);
+
+    // A full burst of small packets with lost tails must leave both ordinary
+    // reassembly slots usable when larger, interleaved game updates follow.
+    assembly.Reset();
+    for (unsigned id=1; id<=4; ++id) assert(send(id,0,0));
+    for (unsigned offset : {0u,1100u,2200u,3300u})
+        for (unsigned id : {5u,6u}) assert(send(id,offset,160,4096));
+    assert(delivered == 10);
+
+    // Every member retains its base quota even if other players borrowed
+    // the unused slots earlier. Their first two pending packets are intact.
+    assembly.Reset();
+    std::vector<uint8_t> payload(1472,7);
+    unsigned complete = 0;
+    auto accept = [&](const uint8_t *p, std::size_t bytes, auto...) {
+        assert(bytes == payload.size() && !std::memcmp(p,payload.data(),bytes));
+        ++complete;
+    };
+    for (unsigned peer = 1; peer <= 7; ++peer)
+        for (unsigned id = 1; id <= 4; ++id) {
+            const bool queued = assembly.Push(peer,2,3,id,1472,0,payload.data(),1100,peer * 5 + id,accept);
+            if (id <= 2) assert(queued);
+        }
+    for (unsigned peer = 1; peer <= 7; ++peer) for (unsigned id : {1u,2u})
+        assert(assembly.Push(peer,2,3,id,1472,1100,payload.data()+1100,372,50,accept));
+    assert(complete == 14);
+
+    // Replacing stalled small IDs cannot grow a burst of maximum allocations.
+    assembly.Reset();
+    for (unsigned id = 1; id <= 4; ++id) assert(send(id, 0, 0));
+    assert(send(5, 0, 150, MaxUdpPayload));
+    assert(!send(6, 0, 151, MaxUdpPayload));
+    for (unsigned id : {2u, 3u, 4u}) assert(send(id, 1100, 152));
+    assert(send(6, 0, 153, MaxUdpPayload));
+    assert(!send(7, 0, 154));
 }
 
 static void testBytePressure(ams::mitm::lanywhere::FragmentAssembly &assembly) {
@@ -101,9 +168,10 @@ int main() {
     assert(ChooseSendMode(1456,false) == SendMode::TooLarge);
     assert(ChooseSendMode(65507,true) == SendMode::Fragment);
     assert(ChooseSendMode(65508,true) == SendMode::TooLarge);
-    static_assert(sizeof(FragmentAssembly) <= 197680, "Keep within the previous two-slot memory budget");
+    static_assert(sizeof(FragmentAssembly) <= 196096, "Keep within the 14-slot memory budget");
     static FragmentAssembly assembly;
-    testInterleaved(assembly);
+    for (unsigned messages : {2u, 3u, 4u}) testInterleaved(assembly, messages);
+    testBurstPressure(assembly);
     testBytePressure(assembly);
     assembly.Reset();
     std::vector<uint8_t> original(65507), actual;
@@ -157,11 +225,10 @@ int main() {
     assert(!assembly.Push(1,2,3,99999,1,0,original.data(),1,1,discard));
     assert(assembly.Push(1,2,3,99999,1,0,original.data(),1,2001,discard));
 
-    // Two missing tails must not block later game datagrams until expiry.
-    // Both slots may also belong to a single stalled peer in a larger room.
+    // A full burst of missing tails must not block later datagrams until expiry.
     for (uint32_t stalled : {1u, 7u}) {
         assembly.Reset(); delivered = 0;
-        for (unsigned id : {1u, 2u})
+        for (unsigned id : {1u, 2u, 5u, 6u})
             assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,deliver));
         const bool independent = stalled != 1;
         assert(assembly.Push(1,2,3,3,1472,0,original.data(),1100,149,discard) == independent);
@@ -180,7 +247,7 @@ int main() {
     // against an unrelated tail while it is making progress.
     for (uint32_t stalled : {1u, 7u}) {
         assembly.Reset(); delivered = 0;
-        for (unsigned id : {1u, 2u})
+        for (unsigned id : {1u, 2u, 5u, 6u})
             assert(assembly.Push(stalled,2,3,id,1472,0,original.data(),1100,0,discard));
         assert(assembly.Push(1,2,3,3,2205,2200,original.data()+2200,5,150,deliver));
         assert(assembly.Push(stalled,2,3,4,1472,1100,original.data()+1100,372,151,discard) == (stalled != 1));
