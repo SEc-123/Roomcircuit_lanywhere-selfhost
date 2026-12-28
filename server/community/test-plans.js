@@ -110,7 +110,7 @@ test('durable attendance, per-user readiness and live Switch room selection use 
     const { id } = await plans.execute('a', 'plan.create', payload);
     assert.equal((await plans.execute('a', 'plan.create', payload)).id, id);
     assert.deepEqual(event(id), { id, ...payload, zh: '宝可梦 紫', en: 'Pokémon Violet', interested: 0,
-        going: true, remind: true, goingCount: 1, ready: false, roomIds: [] });
+        going: true, remind: true, goingCount: 1, ready: false, roomIds: [], myVersion: '', versions: [] });
     assert.equal(event(id, 'b').going, false);
     assert.deepEqual(await wire(peer, 1), [{ id, app: BigInt('0x' + APP), interested: 0, ready: false }]);
     const second = (await wire(peer, 2, null, now + 660)).find(row => row.id !== id).id;

@@ -6,19 +6,19 @@ To keep your guest profile across devices, open **Settings → Save account or s
 
 ## Plan a game
 
-1. Tap **Plans → New plan**. Pick the game and local start time, then tap **Create plan**. Switch players can see it under **Appointments**.
-2. To join an existing plan, open it and tap **Join**. Use **Chat** inside the plan to agree on a host.
+1. Tap **Plans → New plan**. Pick a game and local start time. Enter your game version if you know it, then tap **Create plan**. Switch players can see it under **Appointments**.
+2. To join an existing plan, open it and tap **Join**. Compare versions in the plan. Use **Chat** to agree on a host.
 3. From 30 minutes before the start, tap **I’m ready**. Your ready status lasts five minutes. Tap **Unready** to clear it early.
 4. Check **Available rooms** for a matching host and an open seat. Someone still needs to create the room in the game.
 
 ## Link a Switch and send a room
 
-Use the standard RoomCircuit build, version 0.9.26 or later. Linking is optional. Keep the QR code private.
+Use the standard RoomCircuit build, version 0.9.26 or later. On older versions, choose **Update** and restart Atmosphère. Keep the QR code private.
 
 1. In the RoomCircuit lobby on Switch, press the right stick (**RS**) or tap **Phone**. Scan the QR code with your phone camera.
 2. Check the profile shown on your phone and tap **Start pairing**. Compare the name and all six digits on both screens. If they match, choose **Link phone** on Switch. Otherwise, press **B** to cancel.
 3. On the phone, open a joinable room in **Rooms**, tap **Send to Switch** and choose your console.
-4. Press **RS** in the Switch lobby and choose **Review room**. Check the game, host and node. Choose **Select room** to confirm, or press **B** to go back.
+4. Press **RS** in the Switch lobby and choose **Review room**. Check the game, host and node. Choose **Select room** to confirm. If **Check room connection** appears, wait for the test and press **A**. If you go back, send the room again.
 5. Return to the game, choose **Local Wireless** and join the host. Enter the game's password if prompted.
 
 To stop receiving invitations, open **Settings → My consoles** on your phone and tap **Unlink**. You can also press **Y** on the Switch **Phone** screen and confirm.

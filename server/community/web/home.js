@@ -1,3 +1,4 @@
+import {incompatible,canonical} from './version.js';
 const usable=g=>g&&!/^(0{16}|f{16})$/.test(g);
 export function mount(ctx){
     const {el,state:s,esc:html,go,t,icon,gameName,art,date,api,refresh,toast,back}=ctx;
@@ -32,11 +33,15 @@ export function mount(ctx){
         const room=s.rooms.find(r=>r.id===path.slice(5));
         if(!room)return navTitle(t('房间','Room'))+empty(s.online?t('房间已关闭或不再公开','This room is no longer public'):t('无法查看房间','Room unavailable'),btn('hall',t('返回房间列表','Browse rooms'),'','accent'));
         const known=usable(room.game);
-        const event=s.events.find(e=>e.roomIds.includes(room.id));
+        const plans=s.events.filter(e=>e.roomIds.includes(room.id));
+        const event=plans.find(e=>e.going&&e.myVersion)||plans.find(e=>e.going)||plans[0];
+        const local=event?.myVersion;
+        const mismatch=incompatible(room.app==='0000000000000000'?event?.app:room.app,room.version,local);
         return `${navTitle(t('房间','Room'))}<div class="room-focus">
             <div class="room-focus-header">${art(room)}<div><h2>${title(room)}</h2><span class="micro">${html(node(room))} · ${html(loc(room))}</span></div></div>
             <div class="detail-stat"><div><span class="micro">${t('房间人数','Players')}</span>${seat(room)}</div>
                 <div><span class="micro">${t('游戏版本','Game version')}</span><strong>${html(room.version||'—')}</strong></div></div>
+            ${mismatch?`<p class="rc-alert-version">${t('与约局中填写的版本不兼容','Incompatible with your planned version')} · v${html(local)}</p>`:''}
             ${room.host?`<div class="rc-host">${icon('user-round',16)} ${t('房主','Host')} · ${html(room.host)}</div>`:''}
             <div class="rc-actions">${room.joinable?btn('send',icon('gamepad-2')+t('发送到 Switch','Send to Switch'),room.id,'accent'):btn('refresh',icon('refresh-cw',16)+(room.players>=room.max?t('已满员','Full'):t('暂不可加入','Not joinable')))}
             ${btn('chat',icon('message-circle',17)+t('房间聊天','Room chat'),'room:'+room.id)}</div>
@@ -45,7 +50,7 @@ export function mount(ctx){
         </div>
         ${known?`<div class="game-box">${gameActions(room)}</div>`:''}
         ${event?btn('event',icon('calendar-days',18)+html(date(event.starts)),event.id,'wide'):''}
-        <div class="rc-steps"><strong>${t('怎么加入','How to join')}</strong><p>${t('在 Switch 的 RoomCircuit 大厅按下右摇杆，确认收到的房间。然后回到游戏，用「本地无线」加入。','Press the right stick in the RoomCircuit lobby and confirm the room. Return to the game and join via Local Wireless.')}</p></div>`;
+        <div class="rc-steps"><strong>${t('怎么加入','How to join')}</strong><p>${t('在 Switch 的 RoomCircuit 0.9.26 或更高版本大厅按下右摇杆，确认房间。然后回到游戏，用「本地无线」加入。','In RoomCircuit 0.9.26 or later, press the right stick in the lobby and confirm the room. Return to the game and join via Local Wireless.')}</p></div>`;
     }
     function catalog(){
         const grouped=new Map();
@@ -70,8 +75,9 @@ export function mount(ctx){
     }
     function planCard(e){
         const active=e.starts<=s.now;
+        const version=canonical(e.myVersion)||(e.versions?.length===1?canonical(e.versions[0].version):'');
         return `<div class="rc-plan"><button class="plan-lead" data-act="event" data-id="${e.id}"><span class="rc-time">${html(active?t('进行中','Now'):date(e.starts))}</span><span class="micro">${e.goingCount} ${t('人想玩','interested')} · ${e.interested} ${t('已就绪','ready')}</span></button>
-            <button class="plan-game" data-act="event" data-id="${e.id}">${title(e)}${icon('chevron-right',18)}</button>
+            <button class="plan-game" data-act="event" data-id="${e.id}"><span>${title(e)}${version?' · v'+html(version):''}</span>${icon('chevron-right',18)}</button>
             <div class="rc-actions">${control(e.going?t('已约','Going'):t('我也来','Join plan'),'going',e.going,e.id)}${btn('remind',icon(e.remind?'bell-ring':'bell',16)+t(e.remind?'已开提醒':'开房提醒',e.remind?'Alerts on':'Remind me'),e.id,e.remind?'selected':'') }${btn('chat',icon('message-circle',16)+t('群聊','Chat'),'event:'+e.id)}</div></div>`;
     }
     function list(){

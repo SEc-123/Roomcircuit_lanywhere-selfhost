@@ -139,7 +139,6 @@ function account(ctx) {
             if (signal.aborted) return;
             await api('auth.' + action, payload);
             form.reset();
-            await refresh(ctx);
             toast({
                 register: t('账号已保存', 'Account saved'), login: t('已登录', 'Signed in'),
                 changePassword: t('密码已修改', 'Password changed'), logout: t('已退出', 'Signed out'),
@@ -165,11 +164,17 @@ function account(ctx) {
     }
 }
 
+function switchRequirement(t) {
+    return t('Switch 需安装 RoomCircuit 0.9.26 或更高版本。旧版可在应用内选择「更新」在线升级。',
+        'Your Switch needs RoomCircuit 0.9.26 or later. Select Update in the app to upgrade online.');
+}
+
 function devices(ctx) {
     const {body, find, state, t, icon, esc, date, signal} = ctx;
     body.innerHTML = `<div class="rcs-devices"></div>
         <div class="rcs-group rcs-guide">
             ${icon('qr-code', 26)}<h2>${t('绑定 Switch', 'Link a Switch')}</h2>
+            <p class="rcs-hint">${switchRequirement(t)}</p>
             <ol>
                 <li>${t('在 Switch 的 RoomCircuit 大厅按下右摇杆（RS），或点「手机」。', 'In the RoomCircuit lobby, press the right stick (RS) or tap Phone.')}</li>
                 <li>${t('用手机相机扫码，选择要绑定的身份。', 'Scan with your phone camera and check your profile.')}</li>
@@ -308,6 +313,7 @@ function pairing(ctx) {
         ${icon('qr-code', 40)}
         <h2>${t('确认绑定身份', 'Check your profile')}</h2>
         ${profile(ctx)}
+        <p>${switchRequirement(t)}</p>
         <p>${t('只扫描自己 Switch 上的二维码。绑定后可向这台主机发送房间邀请。', 'Scan only your own Switch. Once linked, it can receive your room invites.')}</p>
         <button type="button" class="rcs-primary">${t('开始配对', 'Start pairing')}</button>
         ${ctx.state.me.guest ? `<button type="button" class="rcs-text" data-go="account">${t('保存账号或登录', 'Save account or sign in')}</button>` : ''}
@@ -436,7 +442,7 @@ function settings(ctx) {
         `<span class="rcs-count"></span>${icon('chevron-down', 18)}`)}</summary>`;
     body.innerHTML = `<div class="rcs-group">
             ${profile(ctx, true)}
-            ${link('devices', 'gamepad-2', t('我的主机', 'My consoles'))}
+            ${link('devices', 'gamepad-2', t('我的主机', 'My consoles') + `<small>${switchRequirement(t)}</small>`)}
             ${link('alerts', 'bell', t('通知中心', 'Notifications'))}
         </div>
         <h2>${t('通用', 'General')}</h2>

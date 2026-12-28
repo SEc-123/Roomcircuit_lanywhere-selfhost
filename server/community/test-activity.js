@@ -39,7 +39,7 @@ function fixture(t) {
         const getUser = id => db.prepare('SELECT id, id AS name FROM users WHERE id = ?').get(id);
         f.social = createSocial({ db, now, getUser });
         f.push = createPush({ db, now, env: {}, send: assert.fail });
-        const plans = createPlans({ db, now, getUser });
+        const plans = f.plans = createPlans({ db, now, getUser });
         plans.snapshot = user => {
             assert.equal(user, null);
             return { now: Math.floor(now() / 1000), ...f.state };
@@ -406,4 +406,23 @@ test('a single feed refresh favors a plan match, then a last seat, with fallback
     f.state.rooms = [nextRoom, room];
     f.tick();
     assert.equal(f.inbox('b').items[0].url, '/#room/' + room.id);
+});
+
+test('plan alerts choose compatible rooms for each player and avoid duplicate incompatible follow alerts', t => {
+    const f = fixture(t);
+    f.plans.versionFor = id => ({ a: '1.0.0', b: '2.0.0', c: '3.0.0' })[id];
+    const starts = f.time / 1000 + 1200;
+    f.state.rooms = [{ ...room, version: 'v2.0.0' }, { ...nextRoom, version: '1.0.0' }];
+    f.state.events = [{ ...game, id: EVENT, starts, roomIds: [room.id, nextRoom.id] }];
+    for (const id of ['a', 'b', 'c', 'd']) { f.remind(id); f.follow(id); }
+    f.tick();
+    assert.equal(f.notices.length, 3);
+    assert.ok(f.notices.every(n => n.type === 'plan.room'));
+    assert.equal(f.notices.find(n => n.id === 'a').url, '/#room/' + nextRoom.id);
+    assert.match(f.notices.find(n => n.id === 'b').body, /v2\.0\.0/);
+    assert.equal(f.notices.find(n => n.id === 'd').url, '/#room/' + room.id);
+    f.state.rooms = [{ ...room, id: 'c'.repeat(32), version: '' }];
+    f.state.events[0].roomIds = [f.state.rooms[0].id];
+    f.tick();
+    assert.equal(f.notices.at(-1).id, 'c');
 });

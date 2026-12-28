@@ -101,3 +101,4 @@ h2{font-size:17px;line-height:1.4;letter-spacing:-.22px;font-weight:650}
 @media(max-width:360px){:root{--g:12px}.rc-game-art{width:37px;height:38px;border-radius:11px}.room-row{gap:9px;padding:12px 9px}.room-name strong{font-size:14px}.seatbar b{width:4px}.rc-actions{gap:6px}.rc-actions>.action{font-size:13px;padding-inline:8px}.brand{font-size:20px}.rc-plan,.game-box,.room-focus{padding:12px}.rc-search input::placeholder{font-size:13px}.rc-filter{max-width:34%}}
 @media(min-width:760px){#nav{bottom:14px;border:1px solid var(--line);border-radius:22px;box-shadow:0 4px 32px #000b}.frame{padding-bottom:116px}#mast{padding-top:21px}.rc-section{margin-top:19px}.room-row{padding:16px}.room-name strong{font-size:16px}.rc-filter select{max-width:130px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.rc-alert-version{margin:0;color:#ffd289;font-size:14px;overflow-wrap:anywhere}

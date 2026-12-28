@@ -1,5 +1,6 @@
 'use strict';
 
+const { incompatible, canonical } = require('./web/version.js');
 const MINUTE = 60000;
 const WANT_TTL = 30 * MINUTE;
 const ROOM_ID = /^[0-9a-f]{32}$/;
@@ -139,7 +140,9 @@ function createActivity({ db, plans, notify, emit = () => {}, now = Date.now }) 
         if (type === 'room.recruit') title = en ? 'A friend shared a room' : '好友推荐了一个房间';
         if (type === 'plan.room') title = en ? 'A room matches your plan' : '有符合预约的房间';
         const name = nameOf(room, en);
-        const body = en ? `${name} · ${room.players}/${room.max} players` : `${name} · ${room.players}/${room.max} 人`;
+        const version = canonical(room.version);
+        const label = version ? name + ' · v' + version : name;
+        const body = en ? `${label} · ${room.players}/${room.max} players` : `${label} · ${room.players}/${room.max} 人`;
         return deliver(id, {
             type: type || (last ? 'room.last' : 'room.open'), title, body, url: '/#room/' + room.id, gameId: room.game,
             tag: 'rooms:' + room.game, dedupeKey: 'activity:room:' + room.id, ttl: 60,
@@ -232,8 +235,9 @@ function createActivity({ db, plans, notify, emit = () => {}, now = Date.now }) 
         const state = plans.snapshot(null), time = now();
         let changed = expire(time), planChanged = false;
         if (state.online !== false) write(() => {
-            const links = new Map(), planned = new Map(), openings = new Map();
+            const editions = new Map(), links = new Map(), planned = new Map(), openings = new Map();
             if (state.plansAvailable !== false) for (const event of state.events) {
+                editions.set(event.id, event.app);
                 if (planAlerts(event, state.now ?? Math.floor(time / 1000), time)) planChanged = true;
                 // Only the plans projection knows edition compatibility and time windows.
                 for (const roomId of event.roomIds) {
@@ -270,8 +274,19 @@ function createActivity({ db, plans, notify, emit = () => {}, now = Date.now }) 
             }
             // A simultaneous generic opening should not consume the budget
             // before a better match. Query each event and game audience once.
+            const skipped = new Map();
             for (const [id, rooms] of planned) {
-                for (const person of reminders(id)) roomAlert(person, rooms, 'plan.room', time);
+                for (const person of reminders(id)) {
+                    const version = plans.versionFor?.(person.user_id, id);
+                    const matches = !version ? rooms : rooms.filter(room => {
+                        const app = room.app && room.app !== '0000000000000000' ? room.app : editions.get(id);
+                        if (!incompatible(app, version, room.version)) return true;
+                        if (!skipped.has(person.user_id)) skipped.set(person.user_id, new Set());
+                        skipped.get(person.user_id).add(room.id);
+                        return false;
+                    });
+                    if (matches.length) roomAlert(person, matches, 'plan.room', time);
+                }
             }
             for (const [game, rooms] of openings) {
                 rooms.sort((a, b) => (a.max - a.players) - (b.max - b.players));
@@ -279,7 +294,11 @@ function createActivity({ db, plans, notify, emit = () => {}, now = Date.now }) 
                     SELECT user_id FROM activity_follows WHERE game = ?
                     UNION SELECT user_id FROM activity_wants WHERE game = ? AND expires_at > ?
                 ) i LEFT JOIN community_prefs p ON p.user_id = i.user_id`).all(game, game, time);
-                for (const person of audience) roomAlert(person, rooms, null, time);
+                for (const person of audience) {
+                    const excluded = skipped.get(person.user_id);
+                    const options = excluded ? rooms.filter(r => !excluded.has(r.id)) : rooms;
+                    if (options.length) roomAlert(person, options, null, time);
+                }
             }
         });
         if (changed) emit({ type: 'lobby' });

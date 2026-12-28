@@ -4,6 +4,12 @@ RoomCircuit brings **Local Wireless multiplayer** for compatible Nintendo Switch
 
 [Download the latest release](https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/releases/latest) · [Open the phone lobby](https://49.233.147.207/) · [Install](#install) · [Play](#play) · [Update](#update)
 
+## [Phone lobby](https://49.233.147.207/)
+
+See who’s playing, chat as a guest and schedule games in your time zone. Add your game version to a plan to find compatible rooms. Save a username and password if you want to keep your chats and friends across devices.
+
+To [send a room to your Switch](#send-a-room-from-your-phone), use **Update** in RoomCircuit to install **0.9.26 or later**, restart Atmosphère and press **RS** in the lobby. Browsing, chat and plans work without a linked console.
+
 ## Supported clients
 
 | Platform | Client |
@@ -57,7 +63,8 @@ Open the [phone lobby](https://49.233.147.207/) to browse public rooms, chat and
 1. In the RoomCircuit lobby on Switch, press the right stick (**RS**) or tap **Phone**.
 2. Scan the QR code with your phone. Check your profile and tap **Start pairing**. If the name and all six digits match on both screens, choose **Link phone** on Switch.
 3. On your phone, open a room with a free seat, tap **Send to Switch** and choose your console.
-4. Press **RS** in the lobby. Choose **Review room**, check the game and host, then choose **Select room**. Return to the game and join through **Local Wireless**.
+4. Press **RS** in the lobby. Choose **Review room**, check the game and host, then choose **Select room**. If **Check room connection** appears, wait for the test and press **A** to continue.
+5. Return to the game and join through **Local Wireless**.
 
 See the [phone guide](docs/WEB-APPOINTMENTS.md) to save your guest profile, set up notifications or unlink a console.
 

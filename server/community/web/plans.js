@@ -1,3 +1,5 @@
+import { canonical, incompatible } from './version.js';
+
 const READY_BEFORE = 30 * 60;
 const GRACE = 2 * 60 * 60;
 const MAX_AHEAD = 7 * 86400;
@@ -13,6 +15,7 @@ function errorText(ctx, error) {
     const { t } = ctx;
     const messages = {
         INVALID_INPUT: t('请重新选择游戏和时间', 'Check your game and time'),
+        INVALID_VERSION: t('请填写游戏版本，如 4.0.1，或留空', 'Enter a game version like 4.0.1 or leave it blank'),
         INVALID_START: t('请选择未来 7 天内的时间', 'Choose a time in the next 7 days'),
         READY_TOO_EARLY: t('开局前 30 分钟可以就绪', 'You can mark ready 30 minutes before the start'),
         EVENT_NOT_FOUND: t('这场约局已结束', 'This plan has ended'),
@@ -42,6 +45,29 @@ function gameKey(game) {
     return game.game + '/' + game.app;
 }
 
+// A new plan can reuse a version from this account and edition. An existing
+// membership always uses its own server value, including an explicit blank.
+function localVersion(ctx, game, value) {
+    if (!ctx.state.me?.id) return '';
+    const key = 'rc.version.' + ctx.state.me.id + '.' + gameKey(game);
+    try {
+        if (value === undefined) return canonical(localStorage.getItem(key));
+        if (value) localStorage.setItem(key, value);
+        else localStorage.removeItem(key);
+    } catch { /* Storage may be unavailable in a private tab. */ }
+    return '';
+}
+
+function versionInput(ctx, value, busy = false) {
+    return `<input id="pl-version" name="version" type="text" maxlength="32" value="${ctx.esc(value)}"
+        autocomplete="off" autocapitalize="none" spellcheck="false" ${busy ? 'disabled' : ''}
+        placeholder="${ctx.t('选填，如 4.0.1', 'Optional, e.g. 4.0.1')}">`;
+}
+
+function parseVersion(value) {
+    return value.trim() ? canonical(value.trim()) || null : '';
+}
+
 function createForm(ctx, now) {
     const { el, state, t, esc, icon } = ctx;
     const requested = ctx.path.split('/')[2]?.toLowerCase();
@@ -64,6 +90,10 @@ function createForm(ctx, now) {
                         <div class="pl-games"></div>
                     </div>
                 </div>
+                <div class="pl-field pl-new-version">
+                    <label class="pl-label" for="pl-version">${t('游戏版本', 'Game version')}</label>
+                    ${versionInput(ctx, selected ? localVersion(ctx, selected) : '')}
+                </div>
                 <div class="pl-field">
                     <label class="pl-label" for="pl-starts">${t('开局时间', 'Start time')}
                         <span>${t('本地时间', 'Local time')}</span></label>
@@ -82,6 +112,7 @@ function createForm(ctx, now) {
     const query = picker.querySelector('input');
     const games = picker.querySelector('.pl-games');
     const starts = form.elements.starts;
+    const version = form.elements.version;
     const error = form.querySelector('.pl-error');
     const shortcuts = form.querySelector('.pl-shortcuts');
     const publish = form.querySelector('.pl-publish');
@@ -109,6 +140,7 @@ function createForm(ctx, now) {
         choose.hidden = !selected;
         choose.setAttribute('aria-expanded', String(choosing));
         picker.hidden = !choosing;
+        version.parentElement.hidden = choosing;
         publish.disabled = !selected || choosing;
         if (selected) choose.innerHTML = `${ctx.art(selected)}<span>${esc(ctx.gameName(selected))}</span>
             ${icon(choosing ? 'chevron-up' : 'chevron-down', 18)}`;
@@ -117,6 +149,7 @@ function createForm(ctx, now) {
 
     function select(game) {
         if (!game) return;
+        if (!selected || gameKey(selected) !== gameKey(game)) version.value = localVersion(ctx, game);
         selected = game;
         choosing = false;
         query.value = '';
@@ -166,6 +199,7 @@ function createForm(ctx, now) {
             select(selected);
         }
     });
+    version.addEventListener('input', () => { error.textContent = ''; });
     starts.addEventListener('input', () => {
         error.textContent = '';
         showTimes();
@@ -193,6 +227,12 @@ function createForm(ctx, now) {
     form.addEventListener('submit', async e => {
         e.preventDefault();
         if (saving || destroyed || choosing || !selected) return;
+        const report = parseVersion(version.value);
+        if (report === null) {
+            error.textContent = errorText(ctx, { code: 'INVALID_VERSION' });
+            version.focus();
+            return;
+        }
         const seconds = Date.parse(starts.value) / 1000;
         const current = now();
         // Round-trip the local value to reject nonexistent wall times on DST changes.
@@ -210,8 +250,9 @@ function createForm(ctx, now) {
         try {
             if (!createdId) {
                 const { game, app } = selected;
-                const result = await ctx.api('plan.create', { game, app, starts: seconds });
+                const result = await ctx.api('plan.create', { game, app, starts: seconds, version: report });
                 createdId = result.id;
+                localVersion(ctx, selected, report);
             }
             await ctx.refresh();
             if (!destroyed) ctx.go('event/' + createdId);
@@ -250,7 +291,49 @@ function actions(ctx, event, busy, detail) {
     </div>`;
 }
 
-function summary(ctx, event, current, detail) {
+function versionSummary(ctx, event, detail, mine) {
+    const { t, esc } = ctx;
+    const groups = event.versions || [];
+    const saved = !detail && !event.going && mine;
+    if (!groups.length && !saved) return '';
+    const reports = groups.map(({ version, count }) =>
+        `<span class="${event.myVersion === version ? 'pl-active' : ''}">v${esc(version)} × ${esc(count)}</span>`);
+    if (saved) reports.push(`<span class="pl-active">${t('我', 'Me')} · v${esc(mine)}</span>`);
+
+    // Some games only have a few confirmed incompatible pairs. Comparing
+    // every group to the first one would miss conflicts between other pairs.
+    let conflict = groups.find(row => incompatible(event.app, row.version, mine));
+    let other = mine;
+    for (let i = 1; !conflict && i < groups.length; i++) {
+        other = groups[i].version;
+        conflict = groups.find((row, j) => j < i && incompatible(event.app, row.version, other));
+    }
+    const warning = conflict ? t(`v${other} 与 v${conflict.version} 不兼容`,
+        `v${other} and v${conflict.version} can’t play together`) : '';
+    return `<span class="pl-versions">${groups.length ? t('游戏版本', 'Game versions') : ''}${reports.join('')}</span>
+        ${warning ? `<span class="pl-warning">${esc(warning)}</span>` : ''}`;
+}
+
+function versionControl(ctx, event, editing, busy) {
+    const { t, esc } = ctx;
+    const label = t('我的游戏版本', 'My game version');
+    const disabled = busy ? 'disabled' : '';
+    if (event.going && !editing) {
+        return `<button type="button" class="pl-edit-version" data-act="edit-version" ${disabled}>
+            <span>${label}${event.myVersion ? ' · v' + esc(event.myVersion) : ''}</span>
+            <span class="pl-active">${event.myVersion ? t('修改', 'Edit') : t('添加', 'Add')}</span>
+        </button>`;
+    }
+    return `<div class="pl-version-entry">
+        <label for="pl-version">${label}</label>
+        ${versionInput(ctx, event.going ? event.myVersion : localVersion(ctx, event), busy)}
+        ${event.going ? `
+            <button type="button" class="pl-text" data-act="cancel-version" ${disabled}>${t('取消', 'Cancel')}</button>
+            <button type="button" class="pl-button pl-primary" data-act="save-version" ${disabled}>${t('保存', 'Save')}</button>` : ''}
+    </div>`;
+}
+
+function summary(ctx, event, current, detail, mine) {
     const { t, esc } = ctx;
     return `<span class="pl-summary">
         <span class="pl-when">
@@ -262,6 +345,7 @@ function summary(ctx, event, current, detail) {
             <span class="${event.interested ? 'pl-active' : ''}">${t(event.interested + ' 人就绪', event.interested + ' ready')}</span>
         </span>
         <span class="pl-title">${detail ? ctx.art(event) : ''}<strong>${esc(ctx.gameName(event))}</strong></span>
+        ${versionSummary(ctx, event, detail, mine)}
     </span>`;
 }
 
@@ -280,7 +364,8 @@ function roomRow(ctx, event, room) {
     return `<div class="pl-room" data-room="${esc(room.id)}">
         <button type="button" class="pl-room-info" data-act="room">
             <span><strong>${esc(room.host || ctx.gameName(room))}</strong>
-                <small>${esc([status, node, room.players + '/' + room.max].filter(Boolean).join(' · '))}</small>
+                <small>${esc([room.version && 'v' + room.version.replace(/^v/i, ''), status, node,
+                    room.players + '/' + room.max].filter(Boolean).join(' · '))}</small>
             </span>${icon('chevron-right', 16)}
         </button>
         <button type="button" class="pl-button" data-act="send">${icon('send', 16)}${t('发到主机', 'Send to Switch')}</button>
@@ -291,7 +376,7 @@ function empty(ctx, label, action = '') {
     return `<div class="pl-empty">${ctx.icon('calendar-days', 30)}<p>${label}</p>${action}</div>`;
 }
 
-function eventDetail(ctx, event, current, busy) {
+function eventDetail(ctx, event, current, busy, editing, mine) {
     const { t, icon, esc } = ctx;
     const invite = event ? `<button type="button" class="pl-text" data-act="invite">${icon('user-plus', 18)}${t('邀请', 'Invite')}</button>` : '';
     const top = header(ctx, t('约局详情', 'Plan details'), invite);
@@ -302,14 +387,17 @@ function eventDetail(ctx, event, current, busy) {
             `<button type="button" class="pl-text" data-act="list">${t('查看其他约局', 'View other plans')}</button>`);
 
     const open = current >= event.starts - READY_BEFORE;
-    const rooms = open ? matchedRooms(ctx, event) : [];
+    const candidates = open ? matchedRooms(ctx, event) : [];
+    const rooms = candidates.filter(room => !incompatible(event.app, room.version, mine));
+    const hidden = candidates.length - rooms.length;
     const readyHint = open ? t('每次就绪有效 5 分钟', 'Ready status lasts 5 minutes') :
         t('开局前 30 分钟可就绪', 'Ready opens 30 minutes before the start');
     const roomHint = open ? t('暂无可加入的房间', 'No rooms open yet') :
         t('开局前 30 分钟开始匹配房间', 'Room matching starts 30 minutes before the plan');
     return `${top}
         <section class="pl-card pl-detail" data-id="${esc(event.id)}">
-            ${summary(ctx, event, current, true)}
+            ${summary(ctx, event, current, true, mine)}
+            ${versionControl(ctx, event, editing, busy)}
             ${actions(ctx, event, busy, true)}
             <div class="pl-ready">
                 <span class="pl-note">${readyHint}</span>
@@ -319,7 +407,9 @@ function eventDetail(ctx, event, current, busy) {
         </section>
         <section class="pl-rooms">
             <h2>${t('可加入的房间', 'Available rooms')}</h2>
-            ${rooms.length ? rooms.map(room => roomRow(ctx, event, room)).join('') : `<p class="pl-note">${roomHint}</p>`}
+            ${hidden ? `<p class="pl-warning">${t(`已隐藏 ${hidden} 个与你的版本不兼容的房间`,
+                `${hidden} ${hidden === 1 ? 'room' : 'rooms'} hidden due to incompatible versions`)}</p>` : ''}
+            ${candidates.length ? rooms.map(room => roomRow(ctx, event, room)).join('') : `<p class="pl-note">${roomHint}</p>`}
         </section>`;
 }
 
@@ -341,7 +431,7 @@ function plansList(ctx, current, query, mine, limit, pending) {
     return events.slice(0, limit).map(event => `
         <article class="pl-card" data-id="${esc(event.id)}">
             <button type="button" class="pl-open" data-act="open">
-                ${summary(ctx, event, current, false)}${icon('chevron-right', 17)}
+                ${summary(ctx, event, current, false, event.going ? event.myVersion : localVersion(ctx, event))}${icon('chevron-right', 17)}
             </button>
             ${actions(ctx, event, pending.has(event.id), false)}
         </article>`).join('') + (events.length > limit ?
@@ -365,6 +455,9 @@ export function mount(ctx) {
     if (ctx.path === 'plan/new' || ctx.path.startsWith('plan/new/')) return createForm(ctx, now);
 
     let mine = false;
+    let editing = false;
+    let draft = null;
+    let wasGoing;
     let limit = PAGE;
     let destroyed = false;
     let last = '';
@@ -384,11 +477,21 @@ export function mount(ctx) {
     const find = eventId => state.plansAvailable !== false &&
         state.events.find(event => event.id === eventId && event.starts + GRACE > now());
 
+    function myVersion(event) {
+        if (event.going) return event.myVersion;
+        return draft === null ? localVersion(ctx, event) : canonical(draft.trim());
+    }
+
     function render() {
         if (destroyed) return;
         const current = now();
         const event = detail && find(id);
-        const markup = detail ? eventDetail(ctx, event, current, pending.has(id)) :
+        if (event && wasGoing !== event.going) {
+            wasGoing = event.going;
+            editing = false;
+            draft = null;
+        }
+        const markup = detail ? eventDetail(ctx, event, current, pending.has(id), editing, event && myVersion(event)) :
             plansList(ctx, current, query.value, mine, limit, pending);
         if (last !== markup) {
             last = markup;
@@ -396,7 +499,12 @@ export function mount(ctx) {
             const row = focused?.closest('[data-id]')?.dataset.id;
             const room = focused?.closest('[data-room]')?.dataset.room;
             list.innerHTML = markup;
-            if (focused?.dataset.act) {
+            const input = detail && list.querySelector('#pl-version');
+            if (input && draft !== null) input.value = draft;
+            if (input && focused?.id === 'pl-version') {
+                input.focus({ preventScroll: true });
+                input.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+            } else if (focused?.dataset.act) {
                 [...list.querySelectorAll('button')].find(button => button.dataset.act === focused.dataset.act &&
                     button.closest('[data-id]')?.dataset.id === row && button.closest('[data-room]')?.dataset.room === room)
                     ?.focus({ preventScroll: true });
@@ -411,12 +519,30 @@ export function mount(ctx) {
         timer = setTimeout(render, (next - current) * 1000);
     }
 
-    async function toggle(event, field) {
+    async function toggle(event, field, saveVersion = false) {
         if (pending.has(event.id)) return;
+        const value = saveVersion || !event[field];
+        const payload = { id: event.id, [field]: value };
+        const joining = !event.going && value && (field === 'going' || field === 'ready');
+        if (saveVersion || joining) {
+            const input = detail && list.querySelector('#pl-version');
+            const version = input ? parseVersion(input.value) : localVersion(ctx, event);
+            if (version === null) {
+                ctx.toast(errorText(ctx, { code: 'INVALID_VERSION' }));
+                input.focus();
+                return;
+            }
+            if (saveVersion || version || draft !== null) payload.version = version;
+        }
         pending.add(event.id);
         render();
         try {
-            await ctx.api('plan.' + field, { id: event.id, [field]: !event[field] });
+            await ctx.api('plan.' + field, payload);
+            if (payload.version !== undefined) localVersion(ctx, event, payload.version);
+            if (saveVersion) {
+                editing = false;
+                draft = null;
+            }
             await ctx.refresh();
         } catch (err) {
             if (!destroyed) ctx.toast(errorText(ctx, err));
@@ -449,15 +575,37 @@ export function mount(ctx) {
         if (act === 'open') return ctx.go('event/' + event.id);
         if (act === 'invite') return ctx.invite({ kind: 'event', id: event.id });
         if (act === 'chat') return ctx.go('chat/event:' + event.id);
+        if (act === 'edit-version' || act === 'cancel-version') {
+            editing = act === 'edit-version';
+            draft = null;
+            render();
+            list.querySelector(editing ? '#pl-version' : '[data-act=edit-version]')?.focus();
+            return;
+        }
+        if (act === 'save-version' && editing && event.going) return toggle(event, 'going', true);
         if (['going', 'ready', 'remind'].includes(act)) return toggle(event, act);
         const roomId = button.closest('[data-room]')?.dataset.room;
         const room = matchedRooms(ctx, event).find(item => item.id === roomId);
-        if (!room) return render();
+        if (!room || incompatible(event.app, room.version, myVersion(event))) return render();
         if (act === 'room') return ctx.go('room/' + room.id);
         if (act === 'send') return ctx.sendRoom(room);
     }
 
     query?.addEventListener('input', () => { limit = PAGE; render(); });
+    if (detail) {
+        list.addEventListener('input', e => {
+            if (e.target.id !== 'pl-version') return;
+            draft = e.target.value;
+            if (!editing) render();
+        });
+        list.addEventListener('keydown', e => {
+            if (e.target.id !== 'pl-version' || e.isComposing) return;
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                list.querySelector(editing ? '[data-act=save-version]' : '[data-act=going]')?.click();
+            } else if (e.key === 'Escape' && editing) list.querySelector('[data-act=cancel-version]')?.click();
+        });
+    }
     el.addEventListener('click', click);
     document.addEventListener('visibilitychange', render);
     render();

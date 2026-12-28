@@ -81,7 +81,7 @@ async function fixture(t) {
 
 async function phone(site, locale, width, height) {
     const context = await site.browser.newContext({
-        locale, timezoneId: 'Asia/Shanghai', isMobile: true, hasTouch: true, viewport: { width, height },
+        locale, timezoneId: locale === 'en-US' ? 'America/New_York' : 'Asia/Shanghai', isMobile: true, hasTouch: true, viewport: { width, height },
     });
     await context.route('**/*', route => {
         const url = new URL(route.request().url());
@@ -134,12 +134,14 @@ const pressed = (page, act, value) =>
 async function message(from, to, text) {
     await from.locator('.cc-input').fill(text);
     await from.locator('.cc-send').click();
-    await Promise.all([from, to].map(page => page.locator('.cc-words').filter({ hasText: text }).waitFor()));
+    await Promise.all([from, to].map(page => page.getByRole('button', { name: new RegExp(text + '$') }).waitFor()));
 }
 
 async function friends(a, b) {
     await Promise.all([nav(a, 'chat'), nav(b, 'chat')]);
     await message(a, b, '有人一起玩吗？');
+    await b.locator('.cc-translated').first().waitFor();
+    await b.locator('.cc-words').filter({ hasText: 'Anyone want to play?' }).waitFor();
     await message(b, a, 'Yes, let’s play!');
     await Promise.all([fits(a), fits(b)]);
     await a.locator('.cc-item .cc-face').click();
@@ -167,6 +169,7 @@ async function pair(site, page, user) {
     const { nonce, secret } = await consoleRequest(site, 'pair/start');
     await page.goto(site.origin + '/#pair=' + nonce);
     assert.equal(await page.locator('.rcs-pair bdi').innerText(), user.name);
+    await page.locator('.rcs-pair').getByText(/0\.9\.26/).first().waitFor();
     await page.locator('.rcs-pair .rcs-primary').click();
     const digits = await page.locator('.rcs-digits').innerText();
     assert.match(digits, /^\d{6}$/);
@@ -200,6 +203,7 @@ async function plans(site, a, b, alice) {
     await fits(a);
     await a.locator('.pl-search input').fill('紫');
     await a.locator('[data-game="' + GAME + '/' + APP + '"]').click();
+    await a.locator('#pl-version').fill('v3.0.1');
     await a.locator('[data-shortcut="0"]').click();
     await fits(a);
     const starts = await a.locator('#pl-starts').evaluate(input => Date.parse(input.value));
@@ -211,8 +215,18 @@ async function plans(site, a, b, alice) {
     await fits(b);
     await press(b, 'open');
     await pressed(b, 'going', false);
+    assert.equal(Date.parse(await b.locator('.pl-when time').getAttribute('datetime')), starts);
+    await b.locator('.pl-versions').filter({ hasText:'3.0.1' }).first().waitFor();
+    await b.locator('#pl-version').fill('3.0.0');
     await press(b, 'going');
     await pressed(b, 'going', true);
+    await b.locator('.pl-warning').first().waitFor();
+    await a.locator('.pl-versions').filter({ hasText:'3.0.0' }).first().waitFor();
+    await Promise.all([fits(a), fits(b)]);
+    await press(b, 'edit-version');
+    await b.locator('#pl-version').fill('3.0.1');
+    await press(b, 'save-version');
+    await b.locator('.pl-warning').first().waitFor({ state: 'hidden' });
     await Promise.all([a, b].map(async page => {
         await press(page, 'ready');
         await pressed(page, 'ready', true);
@@ -265,11 +279,17 @@ async function room(site, a, b, id) {
     metadata.writeBigUInt64LE(BigInt('0x' + APP));
     metadata.writeBigUInt64LE(BigInt('0x' + APP), 8);
     peer.send(0x21, metadata);
-    await peer.publish(Buffer.concat([networkInfo([peer], 2, LCID), u64(BigInt(id))]));
+    const info = networkInfo([peer], 2, LCID);
+    await peer.publish(Buffer.concat([info, u64(BigInt(id))]));
+    const version = Buffer.alloc(16);
+    version.write('3.0.1');
+    peer.send(0x3b, u64(BigInt('0x' + APP)), info.subarray(0, 32), version);
+    await peer.barrier();
     await Promise.all([a, b].map(async page => {
         await page.locator('.pl-room').getByText(peer.name).waitFor({ timeout: 12000 });
         await fits(page);
         await press(page, 'room');
+        await page.locator('.detail-stat strong').filter({ hasText:'3.0.1' }).waitFor();
         await page.locator('.rc-host').filter({ hasText: peer.name }).waitFor();
         await fits(page);
     }));
@@ -345,7 +365,7 @@ async function checkShell(page) {
     assert.equal(manifest.display, 'standalone');
     assert.equal(manifest.start_url, '/');
     assert.deepEqual(icons, ['192x192', '512x512']);
-    assert.ok(paths.includes('/') && paths.includes('/app.js'));
+    assert.ok(paths.includes('/') && paths.includes('/app.js') && paths.includes('/version.js'));
     assert.equal(paths.some(path => path.startsWith('/api/')), false, 'No account or chat data in shell cache');
 }
 

@@ -7,10 +7,12 @@ const { isIP } = require('node:net');
 const path = require('node:path');
 const { familyPair } = require('../relay/game-family');
 const { games: picker, documented } = require('../relay/web-appointment-games');
+const { canonical } = require('./web/version.js');
 
 const ZERO = '0000000000000000', UNKNOWN = 'ffffffffffffffff';
 const AHEAD = 7 * 86400, GRACE = 7200, READY_BEFORE = 1800, LEASE = 300;
 const CACHE_MS = 2000, STALE_MS = 15000;
+const VERSION_LIMIT = 16;
 const games = Object.freeze(picker.map(row => Object.freeze({
     game: row.game.toLowerCase(), app: row.app.toLowerCase(), zh: row.zh, en: row.name,
     source: documented.includes(row) ? 'documented' : 'verified',
@@ -60,17 +62,25 @@ function hex(value) {
 
 function validate(action, data, choices) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) invalid();
+    const hasVersion = Object.hasOwn(data, 'version');
+    let version;
+    if (hasVersion) {
+        if (action !== 'plan.create' && !(action === 'plan.going' && data.going === true) &&
+            !(action === 'plan.ready' && data.ready === true)) invalid();
+        version = canonical(data.version);
+        if (data.version !== '' && !version) invalid();
+    }
     if (action === 'plan.create') {
-        if (Object.keys(data).length !== 3 || !hex(data.game) || !hex(data.app) ||
+        if (Object.keys(data).length !== (hasVersion ? 4 : 3) || !hex(data.game) || !hex(data.app) ||
             !choices.some(row => row.game === data.game && row.app === data.app) ||
             !Number.isSafeInteger(data.starts)) invalid();
-        return { game: data.game, app: data.app, starts: data.starts };
+        return { game: data.game, app: data.app, starts: data.starts, version };
     }
     if (!['plan.going', 'plan.remind', 'plan.ready'].includes(action))
         fail(404, 'UNKNOWN_ACTION', '未知预约操作。');
     const field = action.slice(5);
-    if (Object.keys(data).length !== 2 || !eventId(data.id) || typeof data[field] !== 'boolean') invalid();
-    return { id: data.id, [field]: data[field] };
+    if (Object.keys(data).length !== (hasVersion ? 3 : 2) || !eventId(data.id) || typeof data[field] !== 'boolean') invalid();
+    return { id: data.id, [field]: data[field], version };
 }
 
 function client(relayUrl, relayKey, relayOrigin) {
@@ -241,6 +251,13 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
         );
         CREATE INDEX IF NOT EXISTS community_going ON community_plans(event_id, going);
         CREATE INDEX IF NOT EXISTS community_reminders ON community_plans(remind, event_id);
+        CREATE TABLE IF NOT EXISTS community_plan_versions (
+            user_id TEXT NOT NULL, event_id TEXT NOT NULL,
+            version TEXT NOT NULL CHECK (length(version) BETWEEN 5 AND 14),
+            PRIMARY KEY (user_id, event_id),
+            FOREIGN KEY (user_id, event_id) REFERENCES community_plans(user_id, event_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS community_version_counts ON community_plan_versions(event_id, version);
         CREATE TABLE IF NOT EXISTS community_plan_identities (
             user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             identity TEXT NOT NULL UNIQUE,
@@ -254,7 +271,19 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
     const lease = db.prepare('UPDATE community_plan_identities SET ready_event = ?, ready_until = ?, generation = ? WHERE user_id = ?');
     const expire = db.prepare(`UPDATE community_plan_identities SET ready_event = NULL, ready_until = NULL, generation = NULL
         WHERE ready_event IS NOT NULL AND (ready_until <= ? OR generation <> ?)`);
-    const mine = db.prepare('SELECT event_id, going, remind FROM community_plans WHERE user_id = ?');
+    const mine = db.prepare(`SELECT event_id, going, remind, version FROM community_plans
+        LEFT JOIN community_plan_versions USING(user_id, event_id) WHERE user_id = ?`);
+    const ownVersion = db.prepare(`SELECT version FROM community_plan_versions
+        JOIN community_plans USING(user_id, event_id) WHERE user_id = ? AND event_id = ? AND going = 1`);
+    const versionCounts = db.prepare(`SELECT event_id, version, n FROM (
+        SELECT event_id, version, COUNT(*) AS n,
+            ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY COUNT(*) DESC, version) AS rank
+        FROM community_plan_versions JOIN community_plans USING(user_id, event_id)
+        WHERE going = 1 GROUP BY event_id, version
+    ) WHERE rank <= ? ORDER BY event_id, rank`);
+    const setVersion = db.prepare(`INSERT INTO community_plan_versions(user_id, event_id, version) VALUES (?, ?, ?)
+        ON CONFLICT(user_id, event_id) DO UPDATE SET version = excluded.version WHERE version <> excluded.version`);
+    const clearVersion = db.prepare('DELETE FROM community_plan_versions WHERE user_id = ? AND event_id = ?');
     const counts = db.prepare('SELECT event_id, COUNT(*) AS n FROM community_plans WHERE going = 1 GROUP BY event_id');
     const countOne = db.prepare('SELECT COUNT(*) AS n FROM community_plans WHERE event_id = ? AND going = 1');
     const setGoing = db.prepare(`INSERT INTO community_plans VALUES (?, ?, 1, 1)
@@ -326,6 +355,12 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
         return event && event.starts + GRACE > time ? publicEvent(event, time, countOne.get(id).n) : null;
     }
 
+    function versionFor(userId, eventId) {
+        const event = live() && feed.events.get(eventId);
+        if (!event || event.starts + GRACE <= seconds()) return '';
+        return ownVersion.get(userId ?? null, eventId)?.version || '';
+    }
+
     function snapshot(userId) {
         const time = seconds();
         const state = { now: time, games: picker.choices, rooms: [], events: [], online: false, plansAvailable: false,
@@ -337,12 +372,18 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
         if (!feed.events.size) return state;
         const prefs = new Map(mine.all(userId ?? null).map(row => [row.event_id, row]));
         const attending = new Map(counts.all().map(row => [row.event_id, row.n]));
+        const versions = new Map();
+        for (const { event_id, version, n } of versionCounts.all(VERSION_LIMIT)) {
+            if (!versions.has(event_id)) versions.set(event_id, []);
+            versions.get(event_id).push({ version, count: n });
+        }
         const own = identity.get(userId ?? null);
         for (const event of feed.events.values()) {
             if (event.starts + GRACE <= time) continue;
             const pref = prefs.get(event.id);
             state.events.push({ ...publicEvent(event, time, attending.get(event.id) || 0),
                 going: Boolean(pref?.going), remind: Boolean(pref?.remind),
+                myVersion: pref?.going ? pref.version || '' : '', versions: versions.get(event.id) || [],
                 ready: event.interested > 0 && own?.ready_event === event.id &&
                     own.generation === feed.generation && own.ready_until > time });
         }
@@ -357,17 +398,38 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
         return value;
     }
 
+    // Omitting a version preserves it on retries from older phones. Only an
+    // explicit empty string clears a declaration without leaving the plan.
+    function attend(userId, id, version, ready) {
+        if (version === undefined && !ready) return setGoing.run(userId, id);
+        db.exec('SAVEPOINT plan_attend');
+        try {
+            setGoing.run(userId, id);
+            if (version) setVersion.run(userId, id, version);
+            else if (version === '') clearVersion.run(userId, id);
+            if (ready) lease.run(id, ready.until, ready.generation, userId);
+            db.exec('RELEASE plan_attend');
+        } catch (error) {
+            db.exec('ROLLBACK TO plan_attend; RELEASE plan_attend');
+            throw error;
+        }
+    }
+
     async function mutate(userId, action, data, source) {
         if (!getUser(userId)) fail(401, 'AUTH_REQUIRED', '请刷新后重新进入。');
         if (!await refresh() || !feed?.plansAvailable) unavailable();
         const time = seconds();
         if (action === 'plan.create') {
             if (data.starts < time || data.starts > time + AHEAD) invalidStart();
-            const { created } = await request({ action: 'create', identity: getIdentity(userId), ...data }, source);
+            const { game, app, starts } = data;
+            const { created } = await request({ action: 'create', identity: getIdentity(userId), game, app, starts }, source);
             if (!eventId(created?.id) || created.game !== data.game || created.app !== data.app ||
                 created.starts !== data.starts) unavailable();
             await refresh(true);
-            setGoing.run(userId, created.id);
+            // A failed read can hide this entire event until it expires.
+            // Prune on recovery even if the pre-create ID list repeats.
+            if (!feed?.events.has(created.id)) activeIds = '';
+            attend(userId, created.id, data.version);
             changed();
             return { id: created.id };
         }
@@ -384,12 +446,14 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
             // that specific event first, even when it was on a later page.
             if (data.ready) {
                 if (result.rows?.[0]?.id !== id || result.rows[0].ready !== true) unavailable();
-                lease.run(id, Math.min(result.now + LEASE, event.starts + GRACE), generation, userId);
-                setGoing.run(userId, id);
+                attend(userId, id, data.version, { generation, until: Math.min(result.now + LEASE, event.starts + GRACE) });
             } else if (ownsLease) lease.run(null, null, null, userId);
             await refresh(true);
         }
-        if (action === 'plan.going') (data.going ? setGoing : leave).run(userId, id);
+        if (action === 'plan.going') {
+            if (data.going) attend(userId, id, data.version);
+            else leave.run(userId, id);
+        }
         if (action === 'plan.remind') setRemind.run(userId, id, Number(data.remind));
         changed();
         return { ok: true };
@@ -406,7 +470,7 @@ function createPlans({ db, getUser, relayUrl = 'http://127.0.0.1:11464', relayKe
         try { return await operation; }
         finally { if (pending.get(userId) === operation) pending.delete(userId); }
     }
-    return { refresh, snapshot, execute, getRoom, getEvent };
+    return { refresh, snapshot, execute, getRoom, getEvent, versionFor };
 }
 
 module.exports = { createPlans };

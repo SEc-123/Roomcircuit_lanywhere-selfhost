@@ -9,7 +9,7 @@ const read=(key,def)=>{try{return localStorage.getItem('rc.'+key)||def;}catch{re
 function save(key,value){try{localStorage.setItem('rc.'+key,value);}catch{}}
 const language=read('language','auto');
 const locale=mode=>mode==='auto'?(/^zh\b/i.test(navigator.language)?'zh':'en'):mode;
-const state={language,lang:locale(language),autoTranslate:read('translate','0')==='1',online:false,me:null,
+const state={language,lang:locale(language),autoTranslate:read('translate','1')==='1',online:false,me:null,
     rooms:[],events:[],games:[],waiting:[],wants:[],follows:[],devices:[],push:{},social:{conversations:[],incoming:[]}};
 const t=(zh,en)=>state.lang==='zh'?zh:en;
 const esc=value=>String(value??'').replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
@@ -59,7 +59,7 @@ function choose(title,items){
 const confirm=msg=>choose(msg,[{id:'ok',name:t('确认','Confirm'),strong:true}]).then(x=>x==='ok');
 const listeners=new Set();
 let page=null,path='',onlineWS=false,ws,wsTimer,retry=1000,sequence=0,ctx;
-let queued=null,activeRefresh=null,booted=false,mutation=false;
+let queued=null,activeRefresh=null,reconnectTimer,mutation=false;
 function signal(data){
     chromeUI();
     page?.update?.(data);
@@ -101,16 +101,12 @@ async function api(action,payload={}) {
         const sub=auth?await subscription():null;
         const data=await request({action,payload,endpoint:sub?.endpoint});
         if(auth){
-            if(data.user?.id!==owner||action==='auth.logoutAll'||action==='auth.changePassword'){
-                if(sub)await sub.unsubscribe().catch(()=>{});
-                state.me=data.user;
-                disconnect();
-                resetPrivateState();
-            }
+            resetPrivateState();
+            if(sub&&(data.user?.id!==owner||action==='auth.logoutAll'||action==='auth.changePassword'))
+                await sub.unsubscribe().catch(()=>{});
             mutation=false;
-            await refresh();
-            socket();
             bus?.postMessage('identity');
+            await boot();
         } else if(state.me?.id!==owner)throw new Error(t('账号已切换','Account changed'));
         return data;
     } catch(e){
@@ -119,8 +115,13 @@ async function api(action,payload={}) {
     } finally{if(auth)mutation=false;}
 }
 function resetPrivateState(){
+    // Invalidate any snapshot still in flight before another profile can render.
+    sequence++;
+    disconnect();
     page?.destroy?.();page=null;ctx=null;
-    $('view').replaceChildren();$('nav').hidden=$('mast').hidden=true;
+    state.me=null;
+    $('view').innerHTML=`<div class="splash"><progress aria-label="${t('正在连接','Connecting')}"></progress></div>`;
+    $('nav').hidden=$('mast').hidden=true;
     if($('sheet').open)$('sheet').close();
     state.social={friends:[],conversations:[],incoming:[]};state.push={};
     state.devices=[];state.events=[];state.wants=[];state.follows=[];
@@ -130,19 +131,20 @@ async function refresh(){
     const result=await request();
     if(mine!==sequence || mutation)return state;
     const switched=Boolean(state.me&&state.me.id!==result.me.id);
-    if(switched){resetPrivateState();disconnect();}
+    if(switched)resetPrivateState();
     Object.assign(state,result,{loadedAt:Date.now()});
     langUpdate();
     if(!page||switched)renderPage();else signal({type:'sync'});
-    booted=true;socket();
+    clearTimeout(reconnectTimer);
+    socket();
     return state;
 }
-async function refreshSocial(){
+async function refreshSocial(type='social'){
     if(activeRefresh)return activeRefresh;
     const me=state.me?.id;
     activeRefresh=(async()=>{
         const [social,push]=await Promise.all([api('social.list'),api('push.get')]);
-        if(me===state.me?.id){ Object.assign(state,{social,push});signal({type:'social'}); }
+        if(me&&me===state.me?.id){ Object.assign(state,{social,push});signal({type}); }
     })().finally(()=>{activeRefresh=null;});
     return activeRefresh;
 }
@@ -151,12 +153,16 @@ function queueSync(delay=200){
     queued=setTimeout(async()=>{
         queued=null;
         if(mutation)return;
+        if(!page)return boot();
         try{await refresh();}
         catch{state.online=false;state.rooms=[];signal({type:'lobby'});}
     },delay);
 }
-let socialDelay;
-function disconnect(){const old=ws;ws=null;clearTimeout(wsTimer);onlineWS=false;old?.close();}
+let socialDelay,pushPending=false;
+function disconnect(){
+    const old=ws;ws=null;clearTimeout(wsTimer);onlineWS=false;old?.close();
+    clearTimeout(socialDelay);socialDelay=null;pushPending=false;
+}
 function socket(){
     if(!state.me||ws||mutation)return;
     clearTimeout(wsTimer);
@@ -169,14 +175,22 @@ function socket(){
         }
         if(['chat','social','push'].includes(event.type)){
             if(event.type==='chat')signal(event);
-            if(!socialDelay)socialDelay=setTimeout(()=>{socialDelay=null;refreshSocial().catch(()=>queueSync());},120);
+            if(event.type==='push')pushPending=true;
+            if(!socialDelay)socialDelay=setTimeout(async()=>{
+                // A notice that arrived mid-request needs a newer snapshot.
+                if(activeRefresh)await activeRefresh.catch(()=>{});
+                if(client!==ws)return;
+                const type=pushPending?'push':'social';
+                socialDelay=null;pushPending=false;
+                refreshSocial(type).catch(()=>queueSync());
+            },120);
         }else queueSync();
     };
     client.onclose=e=>{
         if(client!==ws)return;
-        ws=null;onlineWS=false;chromeUI();
-        if(e.code===4001){resetPrivateState();queueSync(1);}
-        wsTimer=setTimeout(()=>{if(!mutation){if(!state.me||e.code===4001)queueSync(1);socket();}},retry);
+        disconnect();chromeUI();
+        if(e.code===4001){resetPrivateState();queueSync(1);return;}
+        wsTimer=setTimeout(socket,retry);
         retry=Math.min(30000,retry*1.8);
     };
 }
@@ -259,7 +273,7 @@ for(const element of [$('nav'),$('mast')])element.onclick=e=>{const n=e.target.c
 window.addEventListener('hashchange',()=>{if(route()!==path)navigate();});
 window.addEventListener('popstate',()=>{if(route()!==path)navigate();});
 const bus=globalThis.BroadcastChannel?new BroadcastChannel('rc-identity'):null;
-if(bus)bus.onmessage=()=>{disconnect();resetPrivateState();queueSync(10);};
+if(bus)bus.onmessage=()=>{resetPrivateState();queueSync(10);};
 window.addEventListener('online',()=>{socket();queueSync(10);});
 window.addEventListener('pageshow',e=>{if(e.persisted){resetPrivateState();queueSync(5);}});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){socket();queueSync(30);}});
@@ -274,14 +288,18 @@ if('serviceWorker' in navigator){
     });
 }
 async function boot(){
+    if(page||mutation)return;
+    clearTimeout(reconnectTimer);
     langUpdate();
     try{
-        if(navigator.locks)await navigator.locks.request('rc-guest-start',()=>refresh());
+        if(navigator.locks)await navigator.locks.request('rc-guest-start',()=>{if(!page&&!mutation)return refresh();});
         else await refresh();
     }catch{
+        if(page||mutation)return;
         $('view').innerHTML=`<div class="splash"><img src="/logo.svg" width="62" height="62" alt=""><strong>${t('暂时连不上大厅','Lobby unavailable')}</strong><button class="action" id="retry">${t('重新连接','Reconnect')}</button></div>`;
         $('retry').onclick=boot;
-        setTimeout(()=>{if(!booted)boot();},7000);
+        clearTimeout(reconnectTimer);
+        reconnectTimer=setTimeout(boot,7000);
     }
 }
 boot();

@@ -43,12 +43,13 @@ https://github.com/SEc-123/Roomcircuit_lanywhere-selfhost/blob/main/docs/LAN-PLA
 • 用「主服务器」开房可发出约局提醒。游戏内弹窗需要 Ultrahand 启用 API 通知。
 • 宝可梦连接交换无需在大厅建房。双方按 Y 选同一节点，在游戏里选本地通信和连接交换。如需连接码，填相同的码，一起搜索。确认对方名字再交换。
 
-手机大厅（标准版）
-1. 打开 https://49.233.147.207/ 即可用访客身份看房、聊天。点「约局 → 发起约局」，选游戏和本地开局时间，再点「发布约局」。
+手机大厅（主机配对需要标准版 0.9.26 或更高版本）
+1. 打开 https://49.233.147.207/ 即可用访客身份看房、聊天。点「约局 → 发起约局」，选游戏和本地开局时间，可填游戏版本，再点「发布约局」。
 2. 要在其他设备登录，可在「设置 → 保存账号或登录」填写用户名和密码，点「保存账号」。
 3. 要把房间发到主机，在 RoomCircuit 大厅按下右摇杆（RS）或点「手机」。用手机扫自己主机上的二维码，核对身份后点「开始配对」。
 4. 两边的名字和六位数字都一致时，在 Switch 上选「确认绑定」。请勿分享二维码。
-5. 在手机上打开可加入的房间，点「发送到 Switch」并选主机。在主机大厅按 RS，依次选「查看房间」「选择房间」。回到游戏，用「本地无线」加入。
+5. 在手机上打开可加入的房间，点「发送到 Switch」并选主机。在主机大厅按 RS，依次选「查看房间」「选择房间」。若出现「检查房间线路」，等测速完成后按 A 继续。
+6. 回到游戏，用「本地无线」加入。
 
 English
 
@@ -94,12 +95,13 @@ Appointments and pairing
 • Rooms on Main server can send appointment alerts. In-game alerts require Ultrahand with API notifications enabled.
 • For Pokémon Link Trade, press Y on both consoles to select the same node. Choose local communication and Link Trade in the game. Use the same code if prompted, search together and check your partner’s name.
 
-Phone lobby (standard build)
-1. Open https://49.233.147.207/ to browse rooms and chat as a guest. To schedule a game, tap Plans → New plan, choose a game and local start time, then tap Create plan.
+Phone lobby (pairing requires the standard build, version 0.9.26 or later)
+1. Open https://49.233.147.207/ to browse rooms and chat as a guest. To schedule a game, tap Plans → New plan, choose a game and local start time, add your game version if known and tap Create plan.
 2. Optional. To sign in on other devices, open Settings → Save account or sign in. Enter a username and password, then tap Save account.
 3. To send a room to your Switch, press the right stick (RS) or tap Phone in the RoomCircuit lobby. Scan your own console’s QR code, check your profile and tap Start pairing.
 4. Compare the name and all six digits on both screens. If they match, choose Link phone on Switch. Keep the QR code private.
-5. On your phone, open a joinable room, tap Send to Switch and choose your console. Press RS in the lobby, choose Review room, then Select room. Return to the game and join via Local Wireless.
+5. On your phone, open a joinable room, tap Send to Switch and choose your console. Press RS in the lobby, choose Review room, then Select room. If Check room connection appears, wait for the test and press A to continue.
+6. Return to the game and join via Local Wireless.
 
 游戏候选示例 / Candidate games
 Dying Light: Platinum Edition · Mario Kart 8 Deluxe · Monster Hunter Rise · Monster Hunter Generations Ultimate
