@@ -4,11 +4,24 @@ All integers little-endian. IPv4 addresses retain the existing protocol's numeri
 
 - TCP CAPS request type 0x0b, empty body; CAPABILITIES response 0x89, u32 bits. Bits: 1 reservations, 2 lobby pages, 4 UDP fragmentation v1, 8 UDP nonce heartbeat, 16 full ScanFilter discovery, 32 provider selection, and 64 game metadata. The 0.4.2 self-host server advertised 31; the 0.4.5 self-host server advertises 127. Effective capabilities depend on the selected provider: the old public LANywhere adapter exposes 64, and LAN Play realms expose 78. These are adapter capabilities, not a claim that old upstream servers implement the extensions. Older servers may return 3 or unsupported error; clients fall back to legacy registration for small packets.
 - UDP base: u32 magic 0x594e414c, u8 type, u32 member token (9 bytes). Downlink omits token.
-- REGISTER_V2 type 0x04: base + u32 requestedFeatures (nonzero subset of advertised UDP bits 4, 8 and 2097152). REGISTERED_V2 type 0x84: magic,u8 type,u32 acceptedFeatures (9 bytes). Server stores accepted bits per member. Request/ack have no extra bytes. Client should request available UDP bits from CAPS; match the expected type/feature reply.
+- REGISTER_V2 type 0x04: base + u32 requestedFeatures (nonzero subset of advertised UDP bits 4, 8 and 2097152, with optional 8388608 as specified below). REGISTERED_V2 type 0x84: magic,u8 type,u32 acceptedFeatures (9 bytes). Server stores accepted bits per member. Request/ack have no extra bytes. Client should request available UDP bits from CAPS; match the expected type/feature reply.
 - Legacy REGISTER 0x01 and REGISTERED 0x81 unchanged. Legacy registration sets member UDP features=0.
 - DATA_FRAGMENT type 0x05: base9 + u32 destinationIP + u16 sourcePort + u16 destinationPort + u32 messageId + u16 totalPayloadLength + u16 offset + chunk. Header25, nonempty chunk<=1100. Total1..65507; offset+chunkLength<=total. Whole logical message is exactly the original UDP payload; ports/IP repeated and must match across fragments. Each sending session increments a u32 messageId; do not reuse within the 2-second assembly/replay window.
 - DATA_FRAGMENT_IN type 0x85: magic4,type1 + u32 sourceIP + u16 sourcePort + u16 destinationPort + u32 messageId + u16 totalPayloadLength + u16 offset + chunk. Header21. Server chooses an outbound u32 ID for each forwarded logical datagram; each receiver reassembles by sender virtualIP+messageId within its current room/session. The destination is the receiving console, or broadcast already resolved by server. Chunk<=1100.
 - HEARTBEAT type0x06: base9+u32 nonce (13 bytes). HEARTBEAT_ACK type0x86: magic4,type1,u32 nonce (9 bytes). Both exact lengths. Server accepts only when heartbeat was negotiated and UDP was registered; replies to observed source endpoint. Client checks server endpoint, type, exact size and outstanding nonce. Three consecutive unanswered heartbeat probes trigger V2 re-registration on the existing TCP/room; if registration still fails, surface UDP offline/reconnecting and do not keep a healthy InRoom status. TCP disconnect/reconnect uses existing RESUME and new UDP negotiation.
+
+## Optional delivery receipts on Main
+
+RoomCircuit 0.9.29 can request capability `1 << 23` alongside fragmentation, heartbeat and delivery kind for Monster Hunter Rise (`0100559011740000`). The Main relay negotiates each console separately. Other games, legacy clients and direct LAN Play keep their existing formats.
+
+| Direction | Type | Body after the usual UDP header |
+| --- | --- | --- |
+| Console to relay | `0x07` | Nonzero u32 sequence, u8 inner type (0x02 or 0x05), original body |
+| Relay to console | `0x8a` | Received u32 sequence |
+| Relay to console | `0x89` | Nonzero u32 sequence, u8 inner type (0x82, 0x85, 0x87 or 0x88), original body |
+| Console to relay | `0x08` | Received u32 sequence |
+
+Each direction numbers packets independently per member. Each fragment has its own sequence. A receipt only confirms that hop. Receivers acknowledge duplicates and pass a packet to the game data path once. Pending packets can be retried at roughly 90 and 210 ms and expire after 350 ms. Normal packets are sent immediately. When the pending buffer fills, further traffic uses the ordinary UDP format. A Switch using this extension sends heartbeats every two seconds.
 
 ## Room broadcasts
 

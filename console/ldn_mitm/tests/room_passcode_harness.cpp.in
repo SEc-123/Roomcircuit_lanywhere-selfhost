@@ -42,14 +42,18 @@ bool QueryCapabilities(int fd, u32 *flags, int timeout_ms = MatchIoTimeoutMs, u3
 u32 SetRoomAccess(const RoomAccessChange &change);
 
 #include "room_game_version.h"
+#include "rise_delivery.hpp"
+static ams::mitm::lanywhere::rise::Delivery g_delivery;
 constexpr size_t NetworkInfoSize = 0x480;
 static u64 g_host_program_id = 0;
 static bool g_metadata_sent = false;
 constexpr u8 T_Publish = 7;
 static std::vector<std::vector<u8>> published;
+static bool accept_publish = true;
 static u64 ReadyAppointmentForRoom(u64) { assert(g_lock.try_lock()); g_lock.unlock(); return 77; }
 static void RefreshHostMetadata() {}
 static bool SendFrame(u8, const void *body, size_t size, const void *extra=nullptr, size_t extra_size=0) {
+    if (!accept_publish) return false;
     std::vector<u8> bytes(size+extra_size);
     if(size)std::memcpy(bytes.data(),body,size);
     if(extra_size)std::memcpy(bytes.data()+size,extra,extra_size);
@@ -387,21 +391,31 @@ int main() {
         put64(info.data(), 42);
         info[16] = 1;
         constexpr u64 program = 0x01006fe013472000ULL;
-        Publish(info.data(), info.size(), program);
+        u64 published_epoch = 123;
+        accept_publish = false;
+        Publish(info.data(), info.size(), program, &published_epoch);
+        assert(!published_epoch);
+        accept_publish = true;
+        Publish(info.data(), info.size(), program, &published_epoch);
+        assert(published_epoch && published_epoch == g_stream_epoch.load());
         assert(!GetHostGameVersionTarget().generation); // Legacy relay has no version field.
         g_capabilities |= ROOM_GAME_VERSION_CAPABILITY;
         RoomGameVersionUpdate version{GetHostGameVersionTarget(), "3.0.5"};
         assert(version.target.application_id == program && version.target.generation);
         assert(PublishHostGameVersion(version) == 0 && std::strcmp(g_main_game_version.text,"3.0.5") == 0);
         g_recovering = true;
+        Publish(info.data(), info.size(), program, &published_epoch);
+        assert(!published_epoch);
         assert(!GetHostGameVersionTarget().generation && PublishHostGameVersion(version) != 0);
         g_recovering = false;
         info[16]++;
-        Publish(info.data(), info.size(), program);
+        Publish(info.data(), info.size(), program, &published_epoch);
+        assert(published_epoch == g_stream_epoch.load());
         assert(!g_main_game_version.text[0] && PublishHostGameVersion(version) != 0);
         version.target = GetHostGameVersionTarget();
         assert(PublishHostGameVersion(version) == 0);
-        Publish(nullptr, 0, program);
+        Publish(nullptr, 0, program, &published_epoch);
+        assert(!published_epoch);
         assert(!GetHostGameVersionTarget().generation && PublishHostGameVersion(version) != 0);
         host(relay.port);
         std::strcpy(g_error, "unchanged");
@@ -700,10 +714,10 @@ int main() {
         g_recovering=true;assert(SetRelayRegion(RelayRegionDefault)!=0);g_recovering=false;
         std::array<u8,NetworkInfoSize> info{};put64(info.data(),42);
         g_capabilities|=APPOINTMENT_PUSH_CAPABILITY;
-        published.clear();Publish(info.data(),info.size(),100);
+        published.clear();Publish(info.data(),info.size(),100,nullptr);
         assert(published.size()==1&&published[0].size()==NetworkInfoSize); // Central Ready never leaves for Europe.
         g_server.sin_port=htons(central.port);
-        Publish(info.data(),info.size(),100);
+        Publish(info.data(),info.size(),100,nullptr);
         assert(published.size()==2&&published[1].size()==NetworkInfoSize+8&&le64(published[1].data()+NetworkInfoSize)==77);
         guest(central.port);assert(SetRelayRegion(RelayRegionDefault)==0);
         g_test_eu_port=0;

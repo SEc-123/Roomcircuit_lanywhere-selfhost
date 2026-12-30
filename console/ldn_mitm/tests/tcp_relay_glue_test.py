@@ -59,6 +59,10 @@ prelude = r'''
 #include <arpa/inet.h>
 #include <poll.h>
 #include "tcp_stream_proxy.hpp"
+#include "rise_delivery.hpp"
+namespace rise = ams::mitm::lanywhere::rise;
+static rise::Delivery g_delivery;
+
 #include "control_selector.hpp"
 using ams::mitm::ControlSelector;
 #include "list_status.h"

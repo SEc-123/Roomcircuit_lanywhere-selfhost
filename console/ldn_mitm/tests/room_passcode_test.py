@@ -104,7 +104,7 @@ bool IsApplicationId(const ProgramId &p) { return p.value >= 0x0100000000010000U
         source_path.write_text(template)
         compiler = shlex.split(os.environ.get('CXX', 'c++'))
         subprocess.run(compiler + ['-std=c++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
-                      '-Wno-unused-const-variable', '-pthread', '-I' + str(ROOT / 'common'), '-I' + str(ROOT / 'console/ldn_mitm/tests'),
+                      '-Wno-unused-const-variable', '-pthread', '-I' + str(ROOT / 'common'), '-I' + str(ROOT / 'console/ldn_mitm/tests'), '-I' + str(SOURCE.parent),
                       str(source_path), '-o', str(binary)], check=True, timeout=40)
         subprocess.run([str(binary)], check=True, timeout=20)
 

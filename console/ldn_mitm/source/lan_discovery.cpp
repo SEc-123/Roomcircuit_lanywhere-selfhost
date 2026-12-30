@@ -251,6 +251,18 @@ namespace ams::mitm::ldn {
 
         const bool changed = size != this->networkInfo.ldn.advertiseDataSize ||
             (size && std::memcmp(this->networkInfo.ldn.advertiseData, data, size));
+        // Only coalesce explicit advertisement refreshes. Admission, departure
+        // and policy changes call updateNodes directly and always send a roster.
+        // Keep periodic repeats since TCP write completion is not a guest ACK.
+        if (!changed && this->state == CommState::AccessPointCreated && this->autoRoom && this->onlineGame &&
+            this->publishedEpoch && !std::memcmp(&this->publishedNetwork, &this->networkInfo.networkId, sizeof(NetworkId))) {
+            constexpr u64 RefreshIntervalMs = 125;
+            const u64 now = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+            lanywhere::GameRoute current{};
+            if (now - this->publishedAtMs < RefreshIntervalMs && lanywhere::CaptureGameRoute(&current) &&
+                current.room_epoch == this->publishedEpoch && current.room_token == this->ownedGameRoute.room_token)
+                return 0;
+        }
         if (size > 0 && data != nullptr) {
             std::memcpy(this->networkInfo.ldn.advertiseData, data, size);
         }
@@ -683,13 +695,16 @@ namespace ams::mitm::ldn {
         }
         this->networkInfo.ldn.nodeCount = count + 1;
 
+        u64 epoch = 0;
         if (this->autoRoom && this->state == CommState::AccessPointCreated) {
-            lanywhere::Publish(&this->networkInfo, sizeof(this->networkInfo), this->hostProgramId);
+            lanywhere::Publish(&this->networkInfo, sizeof(this->networkInfo), this->hostProgramId, &epoch);
         }
         for (auto &i : stations) {
             if (i.getStatus() == NodeStatus::Connected && i.member >= 0) {
-                lanywhere::SendControl(i.member, lanywhere::LdnMsg::Sync, &this->networkInfo, sizeof(this->networkInfo));
+                if (!lanywhere::SendControl(i.member, lanywhere::LdnMsg::Sync, &this->networkInfo, sizeof(this->networkInfo)))
+                    epoch = 0;
             } else if (i.getStatus() == NodeStatus::Connected) {
+                epoch = 0;
                 int ret = i.sendPacket(LANPacketType::SyncNetwork, &this->networkInfo, sizeof(this->networkInfo));
                 if (ret < 0) {
                     LogFormat("Failed to sendTcp");
@@ -697,6 +712,12 @@ namespace ams::mitm::ldn {
             }
         }
 
+        // A failed PUBLISH or any failed SYNC must allow an immediate retry.
+        this->publishedEpoch = epoch;
+        if (epoch) {
+            this->publishedNetwork = this->networkInfo.networkId;
+            this->publishedAtMs = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+        }
         this->onNetworkInfoChanged(contentChanged);
     }
 

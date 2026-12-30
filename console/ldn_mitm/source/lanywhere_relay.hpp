@@ -236,7 +236,8 @@ namespace ams::mitm::lanywhere {
     // Grupos abiertos: el anfitrión publica su grupo de ldn (NetworkInfo; tamaño 0 lo retira) y quien busca recibe
     // los de su juego con sitio libre, con el código de su sala.
     bool PublicEnabled();  // Self-hosted game rooms are always listed.
-    void Publish(const void *network_info, size_t size, u64 host_program_id);
+    // Nonzero only for a complete write to a live relay stream, not a remote ACK.
+    void Publish(const void *network_info, size_t size, u64 host_program_id, u64 *published_epoch = nullptr);
     // Pregunta con una conexión aparte (no hace falta estar en una sala). Devuelve cuántos o -1.
     // from_app: la pide la lista de la app (no el juego al buscar grupo); el servidor lo cuenta aparte en el panel.
     int FindGroups(u64 local_communication_id, void (*found)(const char *code, const void *network_info, void *user), void *user,

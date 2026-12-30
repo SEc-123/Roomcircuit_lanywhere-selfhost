@@ -14,7 +14,7 @@ namespace ams::mitm::lanywhere {
         static constexpr size_t MaxPayloadBytes = 65507;
         udp::Datagram packets[MaxCount]{};
         size_t head{}, count{}, bytes{};
-        uint32_t consumed{}, dropped{};
+        uint32_t consumed{}, dropped{}, truncated{};
 
         udp::Datagram &At(size_t i) { return packets[(head + i) % MaxCount]; }
         void Remove(size_t i) {
@@ -81,7 +81,7 @@ namespace ams::mitm::lanywhere {
             for (size_t i = 0; i < count; ++i) {
                 const auto &p = At(i);
                 if ((keep && *keep == i) || p.assigned || p.delivery == udp::Delivery::Legacy ||
-                    udp::listeners.HasMatch(p.source, p.source_port, p.destination_port)) continue;
+                    udp::listeners.HasMatch(p.source, p.source_port, p.destination_port, p.delivery, p.local)) continue;
                 remove[i] = reclaim = true;
                 free += p.size;
                 if (free >= allocation) break;
@@ -123,7 +123,7 @@ namespace ams::mitm::lanywhere {
                     // together even on this less common deferred path.
                     if (!p.assigned) {
                         udp::Selection selected;
-                        udp::listeners.Select(p.source, p.source_port, port, p.delivery, selected);
+                        udp::listeners.Select(p.source, p.source_port, port, p.delivery, selected, p.local);
                         const size_t extra = selected.ExtraBytes();
                         if (extra) {
                             // Compaction can move this entry. Reacquire it by index.
@@ -154,19 +154,20 @@ namespace ams::mitm::lanywhere {
         ~BasicRelayQueue() { Clear(); }
         uint32_t Consumed() const { return consumed; }
         uint32_t Dropped() const { return dropped; }
+        uint32_t Truncated() const { return truncated; }
         void Clear() {
             while (count) Remove(0);
             head = bytes = 0;
-            consumed = dropped = 0;
+            consumed = dropped = truncated = 0;
         }
 
         bool Push(uint32_t ip, uint16_t src, uint16_t dst, const uint8_t *data, size_t size,
-                  udp::Delivery delivery = udp::Delivery::Legacy) {
+                  udp::Delivery delivery = udp::Delivery::Legacy, uint32_t local = 0) {
             if (size > MaxPayloadBytes || size > MaxBytes || (size && !data)) return false;
             udp::Selection selected;
-            if (delivery != udp::Delivery::Legacy) udp::listeners.Select(ip, src, dst, delivery, selected);
+            if (delivery != udp::Delivery::Legacy) udp::listeners.Select(ip, src, dst, delivery, selected, local);
             const size_t allocation = size + selected.ExtraBytes();
-            udp::Datagram incoming{ip, src, dst, size, nullptr, 0, delivery};
+            udp::Datagram incoming{ip, src, dst, size, nullptr, 0, delivery, local};
             incoming.assigned = static_cast<uint8_t>(selected.count);
             if (!MakeRoom(allocation, &incoming)) {
                 ++dropped;
@@ -209,6 +210,7 @@ namespace ams::mitm::lanywhere {
             if (n) std::memcpy(buffer, p.data, n);
             *ip = p.source; *src = p.source_port;
             if (!peek) {
+                if (n < p.size) ++truncated;
                 if (!p.consumed) { ++consumed; p.consumed = true; }
                 p.ConsumeRight(key);
                 if (!p.remaining) Remove(i);

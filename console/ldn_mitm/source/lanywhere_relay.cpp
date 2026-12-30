@@ -19,6 +19,7 @@
 #include "udp_reassembly.hpp"
 #include "udp_fragment_writer.hpp"
 #include "udp_heartbeat.hpp"
+#include "rise_delivery.hpp"
 #include "transport_recovery.hpp"
 #include "udp_send_policy.hpp"
 #include "relay_queue.hpp"
@@ -110,6 +111,9 @@ namespace ams::mitm::lanywhere {
         Member g_members[MaxMembers];
         u32 g_sent, g_received;
         u32 g_udp_features;
+        // Pending game frames use the same lock and lifetime as the room.
+        constinit rise::Delivery g_delivery{};
+        u64 g_last_game_send_ms{};
         u32 g_capabilities;
         std::atomic<u64> g_stream_epoch{1};
         // Set under g_lock on fresh admission only. RESUME keeps the lease.
@@ -695,7 +699,7 @@ namespace ams::mitm::lanywhere {
             return static_cast<ssize_t>(len);
         }
 
-        bool UdpSendTo(int fd, const sockaddr_in &server, u32 token, u8 type, const void *body, size_t size) {
+        bool UdpSendTo(int fd, const sockaddr_in &server, u32 token, u8 type, const void *body, size_t size, bool fast = false) {
             u8 buf[9 + 8 + MaxPayload];
             put32(buf, UdpMagic);
             buf[4] = type;
@@ -706,7 +710,7 @@ namespace ams::mitm::lanywhere {
             for (int tries = 0;; tries++) {
                 if (::sendto(fd, buf, 9 + size, MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(std::addressof(server)), sizeof(server)) >= 0) return true;
                 const int err = errno;
-                if ((err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) && tries < 40) {
+                if (!fast && type != rise::Ack && (err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) && tries < 40) {
                     ++g_send_retries;
                     svcSleepThread(500'000);
                     continue;
@@ -746,7 +750,7 @@ namespace ams::mitm::lanywhere {
         void EnqueueDatagram(u32 src_ip, u16 src_port, u16 dst_port, const u8 *data, size_t size, udp::Delivery delivery) {
             if (size > MaxUdpPayload) return;
             std::scoped_lock lk(g_queue_lock);
-            if (g_queue.Push(src_ip, src_port, dst_port, data, size, delivery))
+            if (g_queue.Push(src_ip, src_port, dst_port, data, size, delivery, g_net_ip.load()))
                 g_last_delivery_ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
         }
 
@@ -775,6 +779,7 @@ namespace ams::mitm::lanywhere {
                 case T_MemberLeft:
                     if (size >= 1 && body[0] < MaxMembers) {
                         tcpstream::Global().PeerLeft(g_members[body[0]].ip);
+                        g_delivery.DiscardPending();
                         g_members[body[0]].present = false;
                         EnqueueControl(body[0], LdnMsg::MemberLeft, nullptr, 0);
                     }
@@ -785,6 +790,9 @@ namespace ams::mitm::lanywhere {
                         // SD while this worker holds the same lock as game UDP.
                         if (body[1] != static_cast<u8>(LdnMsg::Sync))
                             Log("ldn <- miembro %u: mensaje %u (%zu bytes)", body[0], body[1], size - 2);
+                        if (body[0] == 0 && body[1] == static_cast<u8>(LdnMsg::Sync))
+                            g_delivery.ObserveRoom(body + 2, size - 2);
+                        if (body[1] == static_cast<u8>(LdnMsg::Disconnect)) g_delivery.DiscardPending();
                         EnqueueControl(body[0], static_cast<LdnMsg>(body[1]), body + 2, size - 2);
                     }
                     break;
@@ -1013,7 +1021,8 @@ namespace ams::mitm::lanywhere {
             const u32 token = le32(s->reply + 11);
             s->udp = ::socket(AF_INET, SOCK_DGRAM, 0);
             bool registered = false;
-            const u32 requested = capabilities & (CapabilityFragment | CapabilityHeartbeat | CapabilityDelivery);
+            const u32 requested = (capabilities & (CapabilityFragment | CapabilityHeartbeat | CapabilityDelivery)) |
+                rise::Request(capabilities, le64(s->reply + 15), !std::strcmp(provider, "self"));
             u8 feature_bytes[4]; put32(feature_bytes, requested);
             for (int i = 0; i < 20 && s->udp >= 0 && !registered; i++) {
                 available = RemainingIoMs(150, deadline_ms);
@@ -1026,7 +1035,8 @@ namespace ams::mitm::lanywhere {
                     const ssize_t rn = UdpReceiveFrom(s->udp, server, r, sizeof(r));
                     if (requested) {
                         registered = rn == 9 && le32(r) == UdpMagic && r[4] == U_RegisteredV2 &&
-                                     !(le32(r + 5) & ~requested);
+                                     !(le32(r + 5) & ~requested) &&
+                                     (!(le32(r + 5) & rise::Capability) || le32(r + 5) == requested);
                         if (registered) s->udp_features = le32(r + 5);
                     } else registered = rn == 5 && le32(r) == UdpMagic && r[4] == U_Registered;
                 }
@@ -1058,6 +1068,7 @@ namespace ams::mitm::lanywhere {
             g_net_ip = g_my_ip;
             g_token = le32(reply + 11);
             g_udp_features = s.udp_features;
+            g_delivery.DiscardPending();
             g_capabilities = s.capabilities;
             util::Strlcpy(g_room_provider, s.provider, sizeof(g_room_provider));
             g_metadata_sent = false;
@@ -1271,7 +1282,9 @@ namespace ams::mitm::lanywhere {
                     if (g_state != RelayState::InRoom) break;
                 }
                 bool lost = false;
-                int wait_ms = 1000;
+                // A lost last packet has no later traffic to wake the poll.
+                // Limit the poll interval only for an opted-in game session.
+                int wait_ms = (g_udp_features & rise::Capability) ? 25 : 1000;
                 if (registration_deadline) {
                     const u64 now = static_cast<u64>(os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
                     if (now >= registration_deadline || (now >= next_registration && !RegisterUdpAgain())) {
@@ -1300,7 +1313,14 @@ namespace ams::mitm::lanywhere {
                 } else {
                     if ((p[0].revents | p[1].revents) & (POLLHUP | POLLERR | POLLNVAL)) lost = true;
                     if (p[1].revents & POLLIN) {
-                        const ssize_t n = UdpReceiveFrom(g_udp, g_server, buf, sizeof(buf));
+                        ssize_t n = UdpReceiveFrom(g_udp, g_server, buf, sizeof(buf));
+                        if ((g_udp_features & rise::Capability) && n >= 5 &&
+                            (buf[4] == rise::TrackedIn || buf[4] == rise::AckIn)) {
+                            std::scoped_lock lock(g_lock);
+                            if (g_state != RelayState::InRoom) break;
+                            n = static_cast<ssize_t>(g_delivery.Inbound(buf, static_cast<size_t>(n),
+                                [](u8 kind, const u8 *p, size_t length) { return UdpSend(kind, p, length); }));
+                        }
                         const bool tagged = (g_udp_features & CapabilityDelivery) != 0;
                         const bool broadcast = tagged && n >= 5 && (buf[4] == U_BroadcastIn || buf[4] == U_BroadcastFragmentIn);
                         const auto delivery = !tagged ? udp::Delivery::Legacy :
@@ -1362,7 +1382,18 @@ namespace ams::mitm::lanywhere {
                     if (RecoverTransport(heartbeat, control)) continue;
                     break;
                 }
-                if (!registration_deadline && (os::GetSystemTick() - g_last_keepalive).ToTimeSpan() >= KeepAliveInterval) {
+                const bool tracked = (g_udp_features & rise::Capability) != 0;
+                if (tracked && !registration_deadline) {
+                    std::scoped_lock lock(g_lock);
+                    if (g_state != RelayState::InRoom) break;
+                    const auto tick = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+                    g_delivery.Retry(tick, [](u8 kind, const u8 *p, size_t length) {
+                        std::scoped_lock send_lock(g_send_lock);
+                        return UdpSendTo(g_udp, g_server, g_token, kind, p, length, true);
+                    });
+                }
+                if (!registration_deadline && (os::GetSystemTick() - g_last_keepalive).ToTimeSpan().GetMilliSeconds() >=
+                    (tracked ? 2000 : KeepAliveInterval.GetMilliSeconds())) {
                     g_last_keepalive = os::GetSystemTick();
                     if (!SendFrame(T_Ping, nullptr, 0)) {
                         Log("no se pudo enviar PING; reconectando");
@@ -1443,12 +1474,13 @@ namespace ams::mitm::lanywhere {
                 if (g_send_retries || g_send_failures)
                     Log("udp.io retries=%u failed=%u", g_send_retries, g_send_failures);
                 if (g_game_id == 0x0100559011740000ULL) {
-                    u32 consumed, dropped;
+                    u32 consumed, dropped, truncated;
                     u64 last_read, last_delivery;
                     {
                         std::scoped_lock queue_lock(g_queue_lock);
                         consumed = g_queue.Consumed();
                         dropped = g_queue.Dropped();
+                        truncated = g_queue.Truncated();
                         last_read = g_last_game_read_ms;
                         last_delivery = g_last_delivery_ms;
                     }
@@ -1457,9 +1489,13 @@ namespace ams::mitm::lanywhere {
                         GITDESCVER, static_cast<unsigned>(g_my_index), g_sent, g_received, consumed, dropped,
                         last_delivery ? static_cast<long long>(now - last_delivery) : -1LL,
                         last_read ? static_cast<long long>(now - last_read) : -1LL);
-                    Log("rise.io recvmsg=%u sendmsg=%u failed=%u fionread=%u local=%u",
+                    Log("rise.delivery enabled=%u tracked=%u acked=%u retries=%u expired=%u fallback=%u received=%u duplicate=%u txAgeMs=%lld",
+                        unsigned((g_udp_features & rise::Capability) != 0), g_delivery.tracked, g_delivery.acked,
+                        g_delivery.retried, g_delivery.expired, g_delivery.fallback, g_delivery.received, g_delivery.duplicates,
+                        g_last_game_send_ms ? static_cast<long long>(now - g_last_game_send_ms) : -1LL);
+                    Log("rise.io recvmsg=%u sendmsg=%u failed=%u fionread=%u local=%u truncated=%u",
                         udp::message_reads.load(), udp::message_writes.load(), udp::message_failures.load(),
-                        udp::size_queries.load(), udp::local_address_queries.load());
+                        udp::size_queries.load(), udp::local_address_queries.load(), truncated);
                 }
             }
             std::scoped_lock lk(g_lock);
@@ -1573,6 +1609,8 @@ namespace ams::mitm::lanywhere {
             if (R_FAILED(PrepareRelayWorker(s, lk))) return ResultRelayFailed();
             std::memset(g_members, 0, sizeof(g_members));
             g_sent = g_received = 0;
+            g_last_game_send_ms = 0;
+            g_delivery.Reset();
             g_send_retries = g_send_failures = 0;
             udp::message_reads = udp::message_writes = udp::message_failures = 0;
             udp::size_queries = udp::local_address_queries = 0;
@@ -1954,13 +1992,18 @@ namespace ams::mitm::lanywhere {
         put16(body + 6, dst_port);
         std::scoped_lock lk(g_lock);
         if (g_state == RelayState::InRoom) {
+            const u64 now = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+            const auto send = [now](u8 kind, const u8 *p, size_t n) {
+                if (g_udp_features & rise::Capability) return g_delivery.Send(kind, p, n, now, UdpSend);
+                return UdpSend(kind, p, n);
+            };
             const bool fragments = (g_udp_features & CapabilityFragment) != 0;
             const auto mode = !fragments && size <= MaxPayload &&
                 !std::strcmp(g_room_provider, REGION_PROVIDER_COMMUNITY) ?
                 SendMode::Legacy : ChooseSendMode(size, fragments);
             if (mode == SendMode::Legacy) {
                 if (size) std::memcpy(body + 8, data, size);
-                if (UdpSend(U_Data, body, 8 + size)) { g_sent++; return true; }
+                if (send(U_Data, body, 8 + size)) { g_last_game_send_ms = now; g_sent++; return true; }
                 errno = EHOSTUNREACH;
                 return false;
             }
@@ -1972,9 +2015,10 @@ namespace ams::mitm::lanywhere {
             }
             const u32 id = ++g_fragment_id;
             if (!WriteFragments(le32(body), src_port, dst_port, id, static_cast<const u8 *>(data), size,
-                [](const u8 *p, size_t n) { return UdpSend(U_DataFragment, p, n); })) {
+                [&](const u8 *p, size_t n) { return send(U_DataFragment, p, n); })) {
                 errno = EHOSTUNREACH; return false;
             }
+            g_last_game_send_ms = now;
             g_sent++;
             return true;
         }
@@ -2017,7 +2061,8 @@ namespace ams::mitm::lanywhere {
         return g_public;
     }
 
-    void Publish(const void *network_info, size_t size, u64 host_program_id) {
+    void Publish(const void *network_info, size_t size, u64 host_program_id, u64 *published_epoch) {
+        if (published_epoch) *published_epoch = 0;
         if (g_direct_session.load()) {
             lanplay::Publish(network_info, size);
             lanplay::HostedRoom host{};
@@ -2047,6 +2092,7 @@ namespace ams::mitm::lanywhere {
                 std::scoped_lock lock(g_lock);
                 if (g_state != RelayState::InRoom || g_my_index != 0 ||
                     (size && le64(static_cast<const u8 *>(network_info)) != g_game_id)) return;
+                g_delivery.ObserveRoom(network_info, size);
                 g_host_program_id = size ? host_program_id : 0;
                 if (!size || std::memcmp(g_main_game_network_id, network_info, sizeof(g_main_game_network_id))) {
                     g_main_game_version = {};
@@ -2085,6 +2131,7 @@ namespace ams::mitm::lanywhere {
             // for this same game session until withdraw/session replacement.
             pushed = SendFrame(T_Publish, network_info, size, push_capable ? association : nullptr, push_capable ? sizeof(association) : 0);
             if (pushed) {
+                if (published_epoch && !g_recovering && g_stream_ready.load()) *published_epoch = epoch;
                 g_public_group_sent = true;
                 std::memcpy(g_main_game_network_id, network_info, sizeof(g_main_game_network_id));
                 BindGameVersionTarget(g_main_game_version, host_program_id);

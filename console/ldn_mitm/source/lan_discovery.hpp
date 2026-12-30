@@ -156,6 +156,8 @@ namespace ams::mitm::ldn {
             bool roomScanActive = false;
             ScanFilter activeScanFilter{};
             NetworkInfo networkInfo;
+            NetworkId publishedNetwork{};
+            u64 publishedEpoch = 0, publishedAtMs = 0;
             StationFilter acceptFilter{};
             RoomAdmission pendingRoomAdmission{};
             u16 listenPort;

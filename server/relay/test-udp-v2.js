@@ -467,3 +467,200 @@ test('a retired guest UDP mapping can be rediscovered when the reorder window ex
     await one.gameData(host, 'rediscovered');
     fresh.assertNoGameData();
 });
+
+const RECOVERY = 1 << 23, TRACKED_FEATURES = RECOVERY | (1 << 21) | 12;
+function u32(n) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32LE(n);
+    return bytes;
+}
+function tracked(seq, destination, data) {
+    return Buffer.concat([u32(seq), Buffer.from([2]), u32(destination), u32(51000 + 51001 * 65536), Buffer.from(data)]);
+}
+async function receipt(peer, sequence) {
+    const ack = await peer.receive(peer.datagrams, b => b[4] === 0x8a, 'tracked receipt');
+    assert.deepEqual(ack, Buffer.concat([u32(0x594e414c), Buffer.from([0x8a]), u32(sequence)]));
+}
+async function trackedPacket(peer, source, data) {
+    const packet = await peer.receive(peer.datagrams, b => b[4] === 0x89, 'tracked downlink');
+    assert.equal(packet.readUInt32LE(), 0x594e414c);
+    assert.notEqual(packet.readUInt32LE(5), 0);
+    assert.equal(packet[9], 0x82);
+    assert.equal(packet.readUInt32LE(10), source.ip);
+    assert.equal(packet.toString('utf8', 18), data);
+    return packet;
+}
+
+test('tracked UDP requires an actual Rise room, full V2 features, valid data and host admission', async t => {
+    const { open, host, one, two, publish } = await threePlayers(t);
+    for (const game of [0n, 0x0100000000abc000n]) {
+        const other = await open('Other');
+        await other.create(game);
+        await other.registerV2();
+        await other.sendUdp(4, u32(TRACKED_FEATURES));
+        await heartbeat(other);
+        assert.deepEqual(other.datagrams, []);
+    }
+    for (const bit of [4, 8, 1 << 21]) await one.sendUdp(4, u32(TRACKED_FEATURES ^ bit));
+    await one.sendUdp(7, tracked(1, two.ip, 'unnegotiated'));
+    await heartbeat(one);
+    assert.deepEqual(one.datagrams, []);
+    await one.registerV2(TRACKED_FEATURES);
+    await publish([host, two]);
+    await one.sendUdp(7, tracked(1, two.ip, 'not admitted'));
+    await heartbeat(one);
+    await publish();
+    const badType = tracked(1, two.ip, 'invalid'); badType[4] = 6;
+    const badRange = tracked(1, two.ip, Buffer.alloc(9)); badRange[4] = 5;
+    for (const bytes of [u32(1), badType, badRange, tracked(0, two.ip, 'zero'),
+        tracked(1, two.ip, '').subarray(0, 12), tracked(1, two.ip, Buffer.alloc(1101))])
+        await one.sendUdp(7, bytes);
+    await heartbeat(one);
+    assert.deepEqual(one.datagrams, []);
+    await one.sendUdp(7, tracked(1, two.ip, 'first'));
+    await receipt(one, 1);
+    await two.gameData(one, 'first');
+    await one.sendGameData(two.ip, 'ordinary');
+    await two.gameData(one, 'ordinary');
+    await one.registerV2(TRACKED_FEATURES);
+    await one.sendUdp(7, tracked(1, two.ip, 'delayed copy'));
+    await receipt(one, 1);
+    await one.sendUdp(7, tracked(2, two.ip, 'next'));
+    await receipt(one, 2);
+    await two.gameData(one, 'next');
+    assert.deepEqual(two.datagrams, []);
+});
+
+test('a new tracked packet can rebind but a duplicate, late packet or stale ACK cannot steal a live route', async t => {
+    const { open, host, one } = await threePlayers(t);
+    await one.registerV2(TRACKED_FEATURES);
+    const nat = await open('NAT');
+    nat.token = one.token;
+    await nat.sendUdp(7, tracked(5, host.ip, 'rebound'));
+    await receipt(nat, 5);
+    await host.gameData(one, 'rebound');
+    await delay(270); // Beyond the live mapping protection for ordinary UDP.
+    await one.sendUdp(7, tracked(5, host.ip, 'duplicate'));
+    await receipt(one, 5);
+    await one.sendUdp(7, tracked(4, host.ip, 'late'));
+    await receipt(one, 4);
+    await host.gameData(one, 'late');
+    assert.deepEqual(host.datagrams, []);
+    await host.sendGameData(one.ip, 'retry');
+    const first = await trackedPacket(nat, host, 'retry');
+    await one.sendUdp(8, first.subarray(5, 9));
+    await nat.sendUdp(8, first.subarray(5, 10)); // Wrong size.
+    assert.deepEqual(await trackedPacket(nat, host, 'retry'), first);
+    await nat.sendUdp(8, first.subarray(5, 9));
+    await delay(300);
+    assert.deepEqual(nat.datagrams, []);
+    assert.deepEqual(one.datagrams, []);
+    one.send(3);
+    await one.barrier();
+    const line = await until(() => open.output().split('\n').find(l => l.includes('rise.flow ')), 'recovery totals');
+    const flows = JSON.parse(line.split('rise.flow ')[1]).peers;
+    assert.equal(flows[0].udpQueued, 2);
+    assert.equal(flows[1].udpIn, 2);
+    assert.equal(flows[1].trackedIn, 2);
+    assert.equal(flows[1].duplicateIn, 1);
+    assert.equal(flows[1].trackedOut, 1);
+    assert.equal(flows[1].ackedOut, 1);
+    assert.equal(flows[1].retriedOut, 1);
+    assert.equal(flows[1].expiredOut, 0);
+    assert.equal(flows[1].udpQueued, 1);
+    assert(!line.includes('rebound'));
+});
+
+test('unacknowledged packets expire after two retries and do not cross roster, session or RESUME boundaries', async t => {
+    const { open, game, host, one, two, publish } = await threePlayers(t);
+    await one.registerV2(TRACKED_FEATURES);
+    const start = performance.now();
+    await two.sendGameData(one.ip, 'lost');
+    const lost = await trackedPacket(one, two, 'lost');
+    assert.deepEqual(await trackedPacket(one, two, 'lost'), lost);
+    assert(performance.now() - start >= 85);
+    assert.deepEqual(await trackedPacket(one, two, 'lost'), lost);
+    assert(performance.now() - start >= 200);
+    await delay(220);
+    for (const change of [
+        async () => { await publish([host, one]); await publish(); },
+        async () => { await publish([host, two]); await publish(); },
+        async () => { await publish(undefined, 2); },
+    ]) {
+        await two.sendGameData(one.ip, 'previous');
+        await trackedPacket(one, two, 'previous');
+        await change();
+        await delay(250);
+        assert.deepEqual(one.datagrams, []);
+    }
+    await two.sendGameData(one.ip, 'before resume');
+    const previous = await trackedPacket(one, two, 'before resume');
+    one.tcp.destroy();
+    await until(() => open.output().includes('se cortó seat 2'), 'tracked guest detached');
+    const fresh = await open('Resumed');
+    fresh.send(6, u32(one.token), Buffer.from(host.code));
+    assert.equal(await fresh.room(game), 3);
+    await fresh.registerV2(TRACKED_FEATURES);
+    await one.sendUdp(7, tracked(1, two.ip, 'detached'));
+    await heartbeat(one);
+    await two.sendGameData(fresh.ip, 'now');
+    const current = await trackedPacket(fresh, two, 'now');
+    assert.equal(current.readUInt32LE(5), ((previous.readUInt32LE(5) + 1) >>> 0) || 1);
+    await fresh.sendUdp(8, current.subarray(5, 9));
+    await delay(300);
+    for (const peer of [one, two, fresh]) assert.deepEqual(peer.datagrams, []);
+});
+
+test('replay window handles wrap and downlink limits retain best-effort service', () => {
+    const recovery = require('./udp-recovery'), owner = {};
+    assert.deepEqual([0xfffffffe, 1, 0xffffffff, 1, 0xfffffffe, 1024, 0xffffffff].map(seq => recovery.receive(owner, seq)),
+        ['new', 'new', 'reordered', 'duplicate', 'duplicate', 'new', 'duplicate']);
+    const out = [], wire = recovery.create({
+        send: packet => { out.push(packet); return true; }, eligible: () => false, downlinkType: 0x89,
+    });
+    const data = Buffer.from([0x4c, 0x41, 0x4e, 0x59, 0x82]);
+    const room = { members: Array.from({length: 172}, () => ({ udp: {}, udpSequence: 0xffffffff })) };
+    for (const member of room.members) {
+        member.room = room;
+        for (let i = 0; i < 25; i++) wire.deliver(owner, member, data);
+    }
+    assert.equal(out[0].readUInt32LE(5), 1);
+    assert.equal(out[23].readUInt32LE(5), 24);
+    assert.equal(out[24], data);
+    assert.equal(out.filter(b => b[4] === 0x89).length, 4096);
+    assert.equal(out.at(-1), data);
+    wire.ack(room.members[0], 1);
+    wire.deliver(owner, room.members.at(-1), data);
+    assert.equal(out.at(-1)[4], 0x89);
+    wire.discard(room.members[0], true);
+});
+
+test('Rise refresh on the same socket retains both acknowledged pieces and pending retries', async t => {
+    const { one, two, publish } = await threePlayers(t);
+    await publish();
+    await one.registerV2(TRACKED_FEATURES);
+    const bytes = Buffer.alloc(1472, 0x35);
+    const part = async (seq, off) => {
+        const metadata = Buffer.alloc(16);
+        metadata.writeUInt32LE(two.ip);
+        metadata.writeUInt16LE(1234, 4);
+        metadata.writeUInt16LE(2345, 6);
+        metadata.writeUInt32LE(17, 8);
+        metadata.writeUInt16LE(bytes.length, 12);
+        metadata.writeUInt16LE(off, 14);
+        await one.sendUdp(7, Buffer.concat([u32(seq), Buffer.from([5]), metadata, bytes.subarray(off, off + 1100)]));
+        await receipt(one, seq);
+    };
+    await part(11,0);
+    await two.sendGameData(one.ip,'awaiting ACK');
+    const pending = await trackedPacket(one,two,'awaiting ACK');
+    await one.registerV2(TRACKED_FEATURES);
+    await part(12,1100);
+    await two.payload(one,bytes);
+    assert.deepEqual(await trackedPacket(one,two,'awaiting ACK'),pending);
+    await one.sendUdp(8,pending.subarray(5,9));
+    await heartbeat(one);
+    await delay(365);
+    assert.equal(one.datagrams.length,0);
+    assert.equal(two.datagrams.length,0);
+});

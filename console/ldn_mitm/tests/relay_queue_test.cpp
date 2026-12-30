@@ -200,7 +200,39 @@ static void testBoundFlowPressure() {
     }
 }
 
+static void testCurrentRoomAndBroadcastBinds() {
+    using namespace ams::mitm;
+    const uint32_t host=0x0a0d4321, mine=0x0a0d0102;
+    constexpr auto stale=udp::ListenerKey(1,0), current=udp::ListenerKey(2,1);
+    uint8_t payload[4]{5,6,7,8}, out[4]{};
+    uint32_t source{}; uint16_t sport{};
+    for (const auto previous : {0x0a0d0101u, 0x0a0dffffu, 0x0a0d01ffu, 0xffffffffu}) {
+        lanywhere::RelayQueue q;
+        udp::listeners.Set(stale,4600,0,0,true,previous);
+        // A pending arrival may be read only by a listener for this room.
+        assert(q.Push(host,4100,4600,payload,4,udp::Delivery::Unicast,mine));
+        assert(!q.Has(4600,0,0,stale));
+        udp::listeners.Set(current,4600,0,0,previous == 0x0a0d0101u,previous == 0x0a0d0101u ? mine : 0);
+        for (int i=0;i<571;i++) {
+            if (i) assert(q.Push(host,4100,4600,payload,4,udp::Delivery::Unicast,mine));
+            assert(!q.Has(4600,0,0,stale) && q.Has(4600,0,0,current));
+            assert(q.Take(4600,out,1,&source,&sport,true,0,0,current)==1);
+            assert(q.Take(4600,out,4,&source,&sport,false,0,0,current)==4);
+            assert(source==host && sport==4100 && !std::memcmp(payload,out,4));
+        }
+        assert(q.Consumed()==571 && !q.Dropped() && !q.Truncated());
+        assert(q.Push(host,4100,4600,payload,4,udp::Delivery::Broadcast,mine));
+        assert(q.Has(4600,0,0,stale)==(previous!=0x0a0d0101u));
+        assert(q.Take(4600,out,2,&source,&sport,false,0,0,current)==2);
+        assert(q.Truncated()==1);
+        q.Clear();
+        assert(!q.Truncated());
+        for (const auto key:{current,stale}) udp::listeners.Set(key,0,0,0,false);
+    }
+}
+
 int main() {
+    testCurrentRoomAndBroadcastBinds();
     testBoundFlowPressure();
     testQuestTransitionPressure();
     testRecipients();

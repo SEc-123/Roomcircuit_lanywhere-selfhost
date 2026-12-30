@@ -38,8 +38,16 @@ namespace ams::mitm::udp {
             uint32_t peer_ip{};
             uint16_t port{}, peer_port{};
             bool local_bind{};
-            bool Matches(uint32_t ip, uint16_t src, uint16_t dst) const {
-                return key && port == dst && (!peer_ip || (peer_ip == ip && peer_port == src));
+            uint32_t bound_ip{};
+            bool Matches(uint32_t ip, uint16_t src, uint16_t dst, Delivery kind, uint32_t local) const {
+                if (!key || port != dst || (peer_ip && (peer_ip != ip || peer_port != src))) return false;
+                // A virtual bind uses a kernel wildcard. Only the current local
+                // address can own unicast after changing rooms. Keep subnet
+                // broadcast listeners eligible for broadcasts alone.
+                if (!local_bind || !bound_ip || !local || bound_ip == local) return true;
+                if (kind != Delivery::Broadcast) return false;
+                return bound_ip == UINT32_MAX || bound_ip == (local | 255u) ||
+                       ((local >> 16) == 0x0a0d && bound_ip == (local | 65535u));
             }
         };
         Listener slots[ListenerSlots]{};
@@ -47,12 +55,12 @@ namespace ams::mitm::udp {
     public:
         // This lock never calls into a descriptor or transport. The receive
         // worker can take a snapshot while holding its queue lock.
-        bool Set(uint64_t key, uint16_t port, uint32_t peer_ip, uint16_t peer_port, bool local_bind) {
+        bool Set(uint64_t key, uint16_t port, uint32_t peer_ip, uint16_t peer_port, bool local_bind, uint32_t bound_ip = 0) {
             if (!key) return false;
             std::scoped_lock lock(mutex);
             auto &slot = slots[key % ListenerSlots];
             if (port) {
-                slot = {key, peer_ip, port, peer_port, local_bind};
+                slot = {key, peer_ip, port, peer_port, local_bind, bound_ip};
             } else if (slot.key == key) {
                 slot = {};
                 return true; // No longer eligible: retire outstanding receive rights.
@@ -60,19 +68,19 @@ namespace ams::mitm::udp {
             return false;
         }
 
-        bool HasMatch(uint32_t ip, uint16_t src, uint16_t dst) {
+        bool HasMatch(uint32_t ip, uint16_t src, uint16_t dst, Delivery kind, uint32_t local) {
             std::scoped_lock lock(mutex);
-            for (const auto &slot : slots) if (slot.Matches(ip, src, dst)) return true;
+            for (const auto &slot : slots) if (slot.Matches(ip, src, dst, kind, local)) return true;
             return false;
         }
 
-        void Select(uint32_t ip, uint16_t source_port, uint16_t destination_port, Delivery kind, Selection &selected) {
+        void Select(uint32_t ip, uint16_t source_port, uint16_t destination_port, Delivery kind, Selection &selected, uint32_t local = 0) {
             std::scoped_lock lock(mutex);
             selected.count = 0;
             unsigned best_score = 0;
             uint64_t best_key = 0;
             for (const auto &slot : slots) {
-                if (!slot.Matches(ip, source_port, destination_port)) continue;
+                if (!slot.Matches(ip, source_port, destination_port, kind, local)) continue;
                 if (kind == Delivery::Broadcast) {
                     selected.keys[selected.count++] = slot.key;
                     continue;
@@ -96,6 +104,7 @@ namespace ams::mitm::udp {
         uint8_t *data;
         uint64_t generation;
         Delivery delivery{};
+        uint32_t local{};
         // Store one exact logical socket ID inline. Additional IDs share the
         // payload allocation and are charged to the queue's byte budget.
         uint64_t first{};

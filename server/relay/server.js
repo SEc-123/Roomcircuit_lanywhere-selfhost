@@ -47,6 +47,7 @@ const upstreamGateway = require('./upstream-gateway');
 const roomMetadata = require('./room-metadata').create();
 const streamProtocol = require('./tcp-stream-protocol');
 const { create: createFragments, DELIVERY_KIND: UDP_DELIVERY_KIND } = require('./udp-fragments');
+const udpRecovery = require('./udp-recovery');
 const fragments = createFragments();
 setInterval(() => fragments.sweep(), 250).unref();
 
@@ -106,7 +107,7 @@ const UDP_FEATURES = 4 | 8 | UDP_DELIVERY_KIND;
 // Metadata extensions may add their independent capability bit here.
 const SELF_CAPABILITIES = (process.env.LANYWHERE_LANPLAY_REALM ? 65536 : 0) | 3 | UDP_FEATURES | 16 | 32 | 64 | streamProtocol.CAPABILITY |
     ((LANPLAY_PORT || process.env.LANYWHERE_LANPLAY_REALM) ? streamProtocol.LEGACY_CAPABILITY : 0) |
-    (process.env.LANYWHERE_LANPLAY_REALM ? 0 : upstreamGateway.ROOM_PASSCODE_CAPABILITY |
+    (process.env.LANYWHERE_LANPLAY_REALM ? 0 : udpRecovery.CAPABILITY | upstreamGateway.ROOM_PASSCODE_CAPABILITY |
         upstreamGateway.ROOM_ACCESS_CAPABILITY | upstreamGateway.UNIFIED_LOBBY_CAPABILITY |
         pushProtocol.CAPABILITY | nodeDirectory.CAPABILITY | directRoomMetadata.CAPABILITY | customNodeRegistry.CAPABILITY |
         customNodeRegistry.REGION_CAPABILITY | roomGameVersion.CAPABILITY | nodeDirectory.FAMILY_CAPABILITY |
@@ -176,6 +177,7 @@ const T = { CREATE: 0x01, JOIN: 0x02, LEAVE: 0x03, RELAY: 0x04, PING: 0x05, RESU
             RESERVATION: 0x88, CAPABILITIES: 0x89, PAGE: 0x8a };
 const inboundDeadline = require('./inbound-deadline');
 const U = { REGISTER: 0x01, DATA: 0x02, KEEPALIVE: 0x03, REGISTER_V2: 0x04, FRAGMENT: 0x05, HEARTBEAT: 0x06,
+    TRACKED: 0x07, ACK: 0x08, TRACKED_IN: 0x89, ACK_IN: 0x8a,
     REGISTERED: 0x81, DATA_IN: 0x82, REGISTERED_V2: 0x84, FRAGMENT_IN: 0x85, HEARTBEAT_ACK: 0x86,
     BROADCAST_IN: 0x87, BROADCAST_FRAGMENT_IN: 0x88 };
 const E = { NO_ROOM: 1, FULL: 2, OTHER_GAME: 3, BAD_REQUEST: 4, NO_SEAT: 5, PAUSED: 6, BUSY: 7, UPDATE: 8, VERSION: 9, DATA_UNSUPPORTED: 10 };
@@ -410,6 +412,7 @@ function setPublication(room, next) {
         [...next.connected].every(retained)) return;
     for (const sender of room.members) {
         if (!sender) continue;
+        if (room.gameId === RISE_LCID && !retained(sender)) recovery.discard(sender);
         fragments.discardPending(sender, meta => {
             if (!retained(sender)) return true;
             // The fragment key is the little-endian destination IP and ports.
@@ -743,6 +746,7 @@ function join(socket, room, nickname, onJoined, features = 0) {
                      publicIp: plainIp(socket.remoteAddress), features };
     if (room.gameId === RISE_LCID) member.flow = {
         udpIn: 0, udpQueued: 0, fragments: 0, assembled: 0, directed: 0, unmatched: 0,
+        trackedIn: 0, duplicateIn: 0, trackedOut: 0, retriedOut: 0, ackedOut: 0, expiredOut: 0, fallbackOut: 0,
         blocked: 0, unavailable: 0, limited: 0, unsupported: 0, queueDrops: 0, sendErrors: 0,
         tcpIn: 0, tcpQueued: 0, tcpRejected: 0, sourceMismatch: 0,
         lastIn: null, lastOut: null, lastHeartbeat: null, lastTcpIn: null, lastTcpOut: null,
@@ -775,6 +779,7 @@ function retireUdp(member, detached, now) {
 }
 
 function detachUdp(member) {
+    if (member.room.gameId === RISE_LCID) recovery.discard(member, member.index === 0);
     if (member.udp) {
         const now = performance.now();
         retireUdp(member, true, now);
@@ -854,6 +859,7 @@ function leave(member, why) {
     if (!room || room.members[member.index] !== member) return;
     streams.closeMember(member);
     logRiseFlow(member);
+    if (room.gameId === RISE_LCID) recovery.discard(member, member.index === 0);
     room.members[member.index] = null;
     matches.memberLeft(member);
     byToken.delete(member.token);
@@ -1399,10 +1405,34 @@ function allowDatagram(member, bytes, overhead = UDP_OVERHEAD) {
     return allowed;
 }
 
+// Receipts are fixed-size, have no response, and never consume the
+// game's send budget. Bound their processing separately per recipient.
+function allowReceipt(member) {
+    const second = Math.floor(Date.now() / 1000);
+    if (member.ackSecond !== second) { member.ackSecond = second; member.acks = 0; }
+    return ++member.acks <= LIMITS.dataPackets;
+}
+
+function admittedRiseMember(m) {
+    const { room } = m, host = room.members[0];
+    return room.gameId === RISE_LCID && room.members[m.index] === m && active(m) &&
+        active(host) && room.published?.member === host && room.published.connected.has(m);
+}
+
+const recovery = udpRecovery.create({
+    send: udpSend, downlinkType: U.TRACKED_IN,
+    eligible: (from, to) => !paused && to.udp && (to.udpFeatures & udpRecovery.CAPABILITY) &&
+        from.room === to.room && admittedRiseMember(from) && admittedRiseMember(to),
+});
+function sendGamePacket(from, to, packet) {
+    if (to.udpFeatures & udpRecovery.CAPABILITY) return recovery.deliver(from, to, packet);
+    return udpSend(packet, to.udp.port, to.udp.address, to.flow);
+}
+
 udp.on('message', (msg, rinfo) => {
     if (upstreams.handleDatagram(msg, rinfo)) return;
     if (msg.length < 9 || msg.readUInt32LE(0) !== UDP_MAGIC) return;
-    const type = msg.readUInt8(4);
+    let type = msg.readUInt8(4), sequence = 0, body = 9;
     const member = byToken.get(msg.readUInt32LE(5));
     // Solo se acepta UDP desde la misma IP pública que la conexión de control: así nadie puede, con un token
     // adivinado o capturado, hacer que el servidor envíe tráfico a la dirección de otro (ataque de reflexión).
@@ -1411,10 +1441,33 @@ udp.on('message', (msg, rinfo) => {
         if (member.flow) member.flow.sourceMismatch++;
         return;
     }
-    if (type === U.REGISTER || type === U.KEEPALIVE) {
+    if (type === U.TRACKED || type === U.ACK) {
+        if (!(member.udpFeatures & udpRecovery.CAPABILITY) || !member.udp || msg.length < 13 ||
+            !admittedRiseMember(member)) return;
+        sequence = msg.readUInt32LE(9);
+        if (!sequence) return;
+        if (type === U.ACK) {
+            if (msg.length === 13 && member.udp.port === rinfo.port && member.udp.address === rinfo.address &&
+                allowReceipt(member)) recovery.ack(member, sequence);
+            return;
+        }
+        type = msg[13];
+        body = 14;
+        if (type === U.DATA) {
+            if (msg.length < body + 8 || msg.length > body + 8 + FRAGMENT_CHUNK) return;
+        } else if (type === U.FRAGMENT) {
+            if (msg.length <= body + 16 || msg.length > body + 16 + FRAGMENT_CHUNK) return;
+            const total = msg.readUInt16LE(body + 12), offset = msg.readUInt16LE(body + 14);
+            if (total > MAX_GAME_PAYLOAD || offset + msg.length - body - 16 > total) return;
+        } else return;
+    } else if (type === U.REGISTER || type === U.KEEPALIVE) {
         if (msg.length !== 9 || (type === U.KEEPALIVE && !member.udp)) return;
     } else if (type === U.REGISTER_V2) {
-        if (msg.length !== 13 || !msg.readUInt32LE(9) || (msg.readUInt32LE(9) & ~UDP_FEATURES)) return;
+        if (msg.length !== 13) return;
+        const bits = msg.readUInt32LE(9);
+        if (bits & udpRecovery.CAPABILITY) {
+            if (realmId || member.room.gameId !== RISE_LCID || bits !== (UDP_FEATURES | udpRecovery.CAPABILITY)) return;
+        } else if (!bits || (bits & ~UDP_FEATURES)) return;
     } else if (type === U.HEARTBEAT) {
         if (msg.length !== 13 || !member.udp || !(member.udpFeatures & 8)) return;
     } else if (type === U.FRAGMENT) {
@@ -1428,28 +1481,48 @@ udp.on('message', (msg, rinfo) => {
     const registering = type === U.REGISTER || type === U.REGISTER_V2;
     const current = member.udp;
     const now = performance.now();
+    const moved = !current || current.port !== rinfo.port || current.address !== rinfo.address;
+    const history = member.retiredUdp;
+    const index = moved ? history?.findIndex(p => p.port === rinfo.port && p.address === rinfo.address) ?? -1 : -1;
+    const old = index < 0 ? null : history[index];
     let delayed = false;
-    if (!current || current.port !== rinfo.port || current.address !== rinfo.address) {
-        const history = member.retiredUdp;
-        const index = history?.findIndex(p => p.port === rinfo.port && p.address === rinfo.address) ?? -1;
-        const old = index < 0 ? null : history[index];
+    if (moved) {
         // Retired sockets may still receive probe ACKs. A live NAT change
         // only protects the downlink, preserving reordered game packets.
         // Explicit registration and new mappings always take effect at once.
         delayed = !registering && old && now < old.until &&
             (old.detached || now - member.lastUdpAt < 250);
-        if (delayed) {
-            if (old.detached && type !== U.HEARTBEAT) return;
-        } else {
+        if (delayed && old.detached && type !== U.HEARTBEAT) return;
+    }
+    if (sequence) {
+        // The ACK confirms receipt on this hop only. Charge every wire packet
+        // but do not renew the route or occupy fragment slots for a replay.
+        const result = udpRecovery.receive(member, sequence);
+        const reply = Buffer.alloc(9);
+        reply.writeUInt32LE(UDP_MAGIC); reply[4] = U.ACK_IN;
+        reply.writeUInt32LE(sequence, 5);
+        udpSend(reply, rinfo.port, rinfo.address);
+        if (result === 'duplicate') { member.flow.duplicateIn++; return; }
+        if (paused) return;
+        member.flow.trackedIn++;
+        if (result === 'reordered') delayed = true;
+    }
+    // A retry of the same negotiated registration is not a new route.
+    // Keep any already acknowledged pieces and pending downlink retries.
+    const refresh = !moved && type === U.REGISTER_V2 && (member.udpFeatures & udpRecovery.CAPABILITY) &&
+        member.udpFeatures === msg.readUInt32LE(9);
+    if (!delayed) {
+        if (member.room.gameId === RISE_LCID && (moved || (registering && !refresh))) recovery.discard(member);
+        if (moved) {
             if (old) history.splice(index, 1);
             if (current) retireUdp(member, false, now);
             member.udp = { address: rinfo.address, port: rinfo.port };
         }
+        member.lastUdpAt = now;
     }
-    if (!delayed) member.lastUdpAt = now;
 
     if (registering) {
-        fragments.clear(member);
+        if (!refresh) fragments.clear(member);
         member.udpFeatures = type === U.REGISTER_V2 ? msg.readUInt32LE(9) : 0;
         const reply = Buffer.alloc(type === U.REGISTER ? 5 : 9);
         reply.writeUInt32LE(UDP_MAGIC, 0);
@@ -1463,15 +1536,15 @@ udp.on('message', (msg, rinfo) => {
         msg.copy(reply, 5, 9, 13);
         udpSend(reply, rinfo.port, rinfo.address);
     } else if (type === U.FRAGMENT) {
-        const payload = fragments.push(member, msg.readUInt32LE(17), msg.subarray(9, 17).toString('hex'),
-            msg.readUInt16LE(21), msg.readUInt16LE(23), msg.subarray(25));
+        const payload = fragments.push(member, msg.readUInt32LE(body + 8), msg.subarray(body, body + 8).toString('hex'),
+            msg.readUInt16LE(body + 12), msg.readUInt16LE(body + 14), msg.subarray(body + 16));
         if (member.flow) {
             member.flow.fragments++;
             if (payload) member.flow.assembled++;
         }
-        if (payload) forwardData(member, msg.readUInt32LE(9), Buffer.concat([msg.subarray(13, 17), payload]), true);
+        if (payload) forwardData(member, msg.readUInt32LE(body), Buffer.concat([msg.subarray(body + 4, body + 8), payload]), true);
     } else if (type === U.DATA) {
-        forwardData(member, msg.readUInt32LE(9), msg.subarray(13), true);
+        forwardData(member, msg.readUInt32LE(body), msg.subarray(body + 4), true);
     }
 });
 
@@ -1535,7 +1608,7 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
                     packet.writeUInt32LE(member.ip, 5); portsPayload.copy(packet, 9, 0, 4);
                     packet.writeUInt32LE(id, 13); packet.writeUInt16LE(payload.length, 17); packet.writeUInt16LE(offset, 19);
                     chunk.copy(packet, 21);
-                    if (!udpSend(packet, m.udp.port, m.udp.address, m.flow)) { queued = false; break; }
+                    if (!sendGamePacket(member, m, packet)) { queued = false; break; }
                 }
             } else if (payload.length <= LEGACY_DOWNLINK_PAYLOAD) {
                 if (markBroadcast && !markedBroadcast) {
@@ -1544,7 +1617,7 @@ function forwardData(member, dst, portsPayload, rateChecked = false, routeLanPee
                     markedBroadcast = Buffer.from(out);
                     markedBroadcast[4] = U.BROADCAST_IN;
                 }
-                queued = udpSend(markBroadcast ? markedBroadcast : out, m.udp.port, m.udp.address, m.flow);
+                queued = sendGamePacket(member, m, markBroadcast ? markedBroadcast : out);
             } else {
                 if (flow) flow.unsupported++;
                 unsupportedDatagram(member);

@@ -211,7 +211,7 @@ namespace ams::mitm::bsd {
         void SyncListener(const SocketStats &socket) {
             if (socket.domain != AF_INET || socket.type != SOCK_DGRAM) return;
             const u16 port = socket.watchesRoomPort() && !socket.read_shutdown ? socket.bound_port : 0;
-            if (udp::listeners.Set(socket.identity, port, socket.peer_ip, socket.peer_port, socket.virtual_bound))
+            if (udp::listeners.Set(socket.identity, port, socket.peer_ip, socket.peer_port, socket.virtual_bound, socket.bound_ip))
                 lanywhere::DiscardSocket(socket.identity);
         }
 

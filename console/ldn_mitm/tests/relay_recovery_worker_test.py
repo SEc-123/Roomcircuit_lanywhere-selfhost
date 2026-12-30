@@ -25,6 +25,9 @@ preamble=r'''
 #include "transport_recovery.hpp"
 #include "room_control_frame.hpp"
 #include "udp_inbox.hpp"
+#include "rise_delivery.hpp"
+static ams::mitm::lanywhere::rise::Delivery g_delivery;
+
 namespace udp = ams::mitm::udp;
 using namespace ams::mitm::lanywhere;
 using u8=uint8_t;using u16=uint16_t;using u32=uint32_t;using u64=uint64_t;using s64=int64_t;
@@ -42,6 +45,8 @@ static void Log(const char*,...){}static void Enqueue(const u8*,size_t,udp::Deli
 struct Fragments {template<class F>void Push(u32,u16,u16,u32,u16,u16,const u8*,size_t,u64,F,bool){}void Reset(){}};static Fragments g_fragments;
 struct HeartbeatTracker{bool needs=(scenario==1||scenario==4);void Acknowledge(u32){} bool NeedsRegistration(){return needs;}void Reset(){needs=false;} void Sent(u32){}};
 namespace util {void Strlcpy(char*dst,const char*src,size_t n){std::snprintf(dst,n,"%s",src);}}
+[[maybe_unused]] static u32 g_token = 0;
+static bool UdpSendTo(int,int,u32,u8,const u8*,size_t,bool){return true;}
 static bool UdpSend(int type,const u8*,size_t){if(type==U_RegisterV2)registration_count++;return true;}
 static ssize_t UdpReceiveFrom(int,int,u8*b,size_t){if(scenario!=4)return -1;put32(b,UdpMagic);b[4]=U_RegisteredV2;put32(b+5,g_udp_features);return 9;}
 constexpr int MSG_DONTWAIT = 128;

@@ -14,9 +14,14 @@
 #include <unistd.h>
 #include "udp_heartbeat.hpp"
 #include "udp_reassembly.hpp"
+#include "udp_fragment_writer.hpp"
+#include "udp_send_policy.hpp"
 #include "transport_recovery.hpp"
 #include "room_control_frame.hpp"
 #include "udp_inbox.hpp"
+#include "rise_delivery.hpp"
+static ams::mitm::lanywhere::rise::Delivery g_delivery;
+
 #include "relay_queue.hpp"
 namespace udp = ams::mitm::udp;
 using namespace ams::mitm::lanywhere;
@@ -27,7 +32,7 @@ using u64 = uint64_t;
 using s64 = int64_t;
 constexpr size_t MaxPayload = 1472;
 constexpr u32 UdpMagic = 0x594e414c, CapabilityFragment = 4, CapabilityHeartbeat = 8, CapabilityDelivery = 1u << 21;
-enum { U_Register=1, U_KeepAlive=3, U_RegisterV2=4, U_Heartbeat=6, U_Registered=0x81,
+enum { U_Register=1, U_Data=2, U_KeepAlive=3, U_RegisterV2=4, U_DataFragment=5, U_Heartbeat=6, U_Registered=0x81,
        U_DataIn=0x82, U_RegisteredV2=0x84, U_DataFragmentIn=0x85, U_HeartbeatAck=0x86, U_BroadcastIn=0x87, U_BroadcastFragmentIn=0x88,
        T_Ping=5, T_Pong=0x86 };
 static const auto began = std::chrono::steady_clock::now();
@@ -53,6 +58,16 @@ static std::mutex g_lock, g_send_lock;
 static std::atomic<u64> g_stream_epoch{1};
 static std::atomic<bool> g_stream_ready{true};
 static int g_tcp = -1, g_udp = -1, g_received = 0;
+// Exercise SendData on the main room path, with no direct LAN session.
+static std::atomic<bool> g_direct_session{false};
+static std::atomic<u32> g_net_ip{0x0a0d0002};
+static u32 g_sent = 0, g_fragment_id = 0;
+static u64 g_last_game_send_ms = 0;
+static constexpr char g_room_provider[] = "self", REGION_PROVIDER_COMMUNITY[] = "community";
+static u32 Netmask() { return 0xffffff00; }
+namespace lanplay {
+    bool SendData(u32, u16, u16, const void *, size_t) { std::abort(); }
+}
 static sockaddr_in g_server{};
 static u32 g_udp_features = 0, g_token = 0x12345678, g_heartbeat_sequence = 0;
 static unsigned g_send_retries = 0, g_send_failures = 0;
@@ -74,13 +89,20 @@ static void checkDelivery(udp::Delivery delivery) {
         else { assert(delivery == udp::Delivery::Broadcast); ++tagged_broadcast; }
     } else assert(delivery == udp::Delivery::Legacy);
 }
-static void Enqueue(const u8 *data, size_t size, udp::Delivery delivery) {
-    assert(size==14 && data[13]==0x5a); checkDelivery(delivery); ++enqueued;
-}
 static unsigned reassembled = 0;
 static RelayQueue peer_queue;
 static constexpr u64 wildcard = udp::ListenerKey(1,0), connected = udp::ListenerKey(2,1);
 static void EnqueueDatagram(u32 ip, u16 src, u16 dst, const u8 *data, size_t size, udp::Delivery delivery) {
+    if (mode == 12) {
+        assert(delivery == udp::Delivery::Unicast);
+        assert(peer_queue.Push(ip, src, dst, data, size, delivery));
+        ++enqueued;
+        return;
+    }
+    if (size == 1) {
+        assert(data[0] == 0x5a); checkDelivery(delivery); ++enqueued;
+        return;
+    }
     if (mode == 11) {
         assert(size == 1472 && ip >= 0x0a0d0001 && ip <= 0x0a0d0007 && src == 2 && dst == 3);
         assert(delivery == (data[0] % 2 ? udp::Delivery::Unicast : udp::Delivery::Broadcast));
@@ -252,6 +274,88 @@ static void partialControlPeer() {
     emit(small,sizeof(small)); // Wake an idle poll for shutdown.
 }
 
+static constexpr u32 rise_peer_ip = 0x0a0d0001;
+static constexpr u8 rise_payload[] = {0x5a, 0x00, 0xff};
+
+static void risePeer() {
+    sockaddr_in sender{};
+    u8 packet[1600];
+    auto expect = [&](u8 type, size_t size, int timeout) {
+        pollfd fd{peer_udp, POLLIN, 0};
+        assert(::poll(&fd, 1, timeout) == 1);
+        socklen_t len = sizeof(sender);
+        assert(::recvfrom(peer_udp, packet, sizeof(packet), 0,
+            reinterpret_cast<sockaddr *>(&sender), &len) == static_cast<ssize_t>(size));
+        assert(sender.sin_port == initial_port && le32(packet) == UdpMagic);
+        assert(packet[4] == type && le32(packet + 5) == g_token);
+    };
+    auto emit = [&](const u8 *data, size_t size) {
+        assert(::sendto(peer_udp, data, size, 0, reinterpret_cast<sockaddr *>(&sender),
+                        sizeof(sender)) == static_cast<ssize_t>(size));
+    };
+
+    // Drop the sole game send at the relay. No UDP or control traffic wakes
+    // the worker before its timer retransmits the same sequence and payload.
+    u8 first[22 + sizeof(rise_payload)];
+    expect(rise::Tracked, sizeof(first), 1000);
+    assert(le32(packet + 9) && packet[13] == U_Data && le32(packet + 14) == rise_peer_ip);
+    assert(le16(packet + 18) == 3 && le16(packet + 20) == 2);
+    assert(!std::memcmp(packet + 22, rise_payload, sizeof(rise_payload)));
+    std::memcpy(first, packet, sizeof(first));
+    expect(rise::Tracked, sizeof(first), 750);
+    const auto retry_ms = os::GetSystemTick().ms - static_cast<s64>(g_last_game_send_ms);
+    assert(retry_ms >= 90 && retry_ms < 350);
+    assert(!std::memcmp(packet, first, sizeof(first)));
+    u8 receipt[9];
+    put32(receipt, UdpMagic); receipt[4] = rise::AckIn;
+    put32(receipt + 5, le32(first + 9));
+    emit(receipt, sizeof(receipt));
+
+    // Lose the first downlink ACK and resend the same datagram. Both copies
+    // need receipts, but only the original should reach the connected socket.
+    u8 reply[18 + sizeof(rise_payload)]{};
+    put32(reply, UdpMagic); reply[4] = rise::TrackedIn;
+    put32(reply + 5, 37); reply[9] = U_DataIn;
+    put32(reply + 10, rise_peer_ip); reply[14] = 2; reply[16] = 3;
+    std::memcpy(reply + 18, rise_payload, sizeof(rise_payload));
+    for (int i = 0; i < 2; ++i) {
+        emit(reply, sizeof(reply));
+        expect(rise::Ack, 13, 1000);
+        assert(le32(packet + 9) == 37);
+    }
+
+    // Any further retry after the receipt fails this check. The first
+    // heartbeat should precede the default five-second room interval.
+    expect(U_Heartbeat, 13, 3500);
+    const auto elapsed = os::GetSystemTick().ms - static_cast<s64>(g_last_game_send_ms);
+    assert(elapsed >= 2000 && elapsed < 4000);
+    receipt[4] = U_HeartbeatAck;
+    put32(receipt + 5, le32(packet + 9));
+    emit(receipt, sizeof(receipt));
+    u8 ping[3];
+    assert(::recv(peer_tcp, ping, sizeof(ping), MSG_WAITALL) == 3);
+    assert(ping[0] == 1 && ping[1] == 0 && ping[2] == T_Ping);
+    ++control_pings;
+    ping[2] = T_Pong;
+    assert(::send(peer_tcp, ping, sizeof(ping), 0) == 3);
+    std::scoped_lock lock(g_lock);
+    g_state = RelayState::Idle;
+}
+
+static void checkRise() {
+    assert(g_sent == 1 && g_received == 1 && enqueued == 1 && !peer_queue.Dropped());
+    assert(g_delivery.tracked == 1 && g_delivery.retried == 1 && g_delivery.acked == 1);
+    assert(!g_delivery.expired && !g_delivery.fallback);
+    assert(g_delivery.received == 1 && g_delivery.duplicates == 1);
+    u32 ip; u16 port;
+    u8 data[64];
+    assert(peer_queue.Take(3, data, sizeof(data), &ip, &port, false, 0, 0, connected) ==
+           static_cast<long>(sizeof(rise_payload)));
+    assert(ip == rise_peer_ip && port == 2 && !std::memcmp(data, rise_payload, sizeof(rise_payload)));
+    assert(!peer_queue.Has(3, 0, 0, connected) && peer_queue.Consumed() == 1);
+    std::puts("PASS Rise idle retry, uplink receipt, duplicate downlink acknowledged twice, single game read");
+}
+
 static void peerLoop() {
     while(!stop_peer) {
         pollfd fds[]={{peer_tcp,POLLIN,0},{peer_udp,POLLIN,0}};
@@ -336,7 +440,7 @@ int main(int argc,char **argv) {
     assert(argc==2); mode=std::atoi(argv[1]);
     if(mode==4) g_udp_features=CapabilityFragment;
     if(mode==8 || mode==9 || mode==10) g_udp_features=CapabilityHeartbeat | CapabilityFragment;
-    if(mode==9 || mode==11) ClockScale=1;
+    if(mode==9 || mode==11 || mode==12) ClockScale=1;
     if(mode==11) {
         g_udp_features=CapabilityFragment | CapabilityDelivery;
         udp::listeners.Set(wildcard, 3, 0, 0, false);
@@ -359,16 +463,24 @@ int main(int argc,char **argv) {
     sockaddr_in local{}; size=sizeof(local);
     assert(::getsockname(g_udp,reinterpret_cast<sockaddr *>(&local),&size)==0);
     initial_port=local.sin_port;
-    u8 stale[5]; put32(stale,UdpMagic); stale[4]=U_Registered;
-    ::sendto(peer_udp,stale,sizeof(stale),0,reinterpret_cast<sockaddr *>(&local),sizeof(local));
-    std::thread peer(mode==11 ? interleavedPeer : mode==9 ? partialControlPeer : peerLoop);
+    if (mode == 12) {
+        g_udp_features = rise::Required | rise::Request(rise::Required | rise::Capability, rise::Game, true);
+        udp::listeners.Set(connected, 3, rise_peer_ip, 2, false);
+        assert(SendData(rise_peer_ip, 3, 2, rise_payload, sizeof(rise_payload)));
+        g_last_keepalive = os::GetSystemTick();
+    } else {
+        u8 stale[5]; put32(stale,UdpMagic); stale[4]=U_Registered;
+        ::sendto(peer_udp,stale,sizeof(stale),0,reinterpret_cast<sockaddr *>(&local),sizeof(local));
+    }
+    std::thread peer(mode==12 ? risePeer : mode==11 ? interleavedPeer : mode==9 ? partialControlPeer : peerLoop);
     Worker(nullptr);
     stop_peer=true; peer.join();
     close(peer_tcp); close(peer_udp); close(spoof_udp);
     const bool should_recover=mode==2 || mode==3 || mode==5;
     assert(reconnect_calls==static_cast<unsigned>(should_recover));
     if (mode==11) checkInterleaved();
-    if (mode!=9 && mode!=11) assert(control_pings>= (mode==6 ? 2u : 8u));
+    if (mode==12) checkRise();
+    if (mode!=9 && mode!=11 && mode!=12) assert(control_pings>= (mode==6 ? 2u : 8u));
     if (mode==9) assert(enqueued>=1 && reassembled==1 && completed_control==1);
     if(should_recover) assert(enqueued>=4 && restored_port && restored_port!=initial_port);
     if(mode==1 || mode==7) assert(registrations>=8 && enqueued>=8);
