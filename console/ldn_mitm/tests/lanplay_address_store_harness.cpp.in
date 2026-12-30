@@ -79,13 +79,13 @@ int main(int argc, char **argv) {
     // An address in another storage generation must never be read or replaced.
     const char *other = gen == 1 ? RC_CURRENT_PATH("lanplay-ip.bin") : RC_V1_PATH("lanplay-ip.bin");
     fs::files[other] = Record(0x0a0daaaa);
-    random_values={0,0xffff,0x2501,0xfefe,0x1234};
+    random_values={0,0xffff,0x2501,0xfefe,0x10ff,0x00ff,0x1234};
     assert(VirtualAddress(false)==0x0a0d1234 && random_values.empty());
     assert(fs::files[Path]==Record(0x0a0d1234) && !fs::files.count(TemporaryPath));
     assert(fs::files[other]==Record(0x0a0daaaa));fs::files.erase(other);
     const auto writes=fs::writes;
     assert(VirtualAddress(false)==0x0a0d1234 && fs::writes==writes);
-    random_values={0x1234,0x5678};
+    random_values={0x1234,0x11ff,0x5678};
     assert(VirtualAddress(true)==0x0a0d5678 && random_values.empty());
     assert(fs::files[PreviousPath]==Record(0x0a0d1234));
     assert(fs::files[Path]==Record(0x0a0d5678));
@@ -107,5 +107,24 @@ int main(int argc, char **argv) {
     random_values={0x7777};assert(VirtualAddress(false)==0x0a0d7777 && fs::files.empty());
     fs::read_only=false;fs::files[Path]=std::vector<uint8_t>(8,0);random_values={0x8888};
     assert(VirtualAddress(false)==0x0a0d8888); // corrupt magic is replaced
+    // A saved /24 broadcast alias must be replaced even when not renewing.
+    // Other clients on the LAN Play /16 may still use that IP for unicast.
+    constexpr uint32_t alias = 0x0a0d10ff;
+    assert(Virtual(alias));
+    fs::files.clear();
+    fs::files[Path]=Record(alias);
+    fs::rename_failure=true;random_values={0x10ff,0x102a};
+    assert(VirtualAddress(false)==0x0a0d102a && fs::files[Path]==Record(alias));
+    fs::rename_failure=false;random_values={0x11ff,0x102b};
+    assert(VirtualAddress(false)==0x0a0d102b && fs::files[Path]==Record(0x0a0d102b));
+    assert(fs::files[PreviousPath]==Record(alias) && random_values.empty());
+    const auto after_migration=fs::writes;
+    assert(VirtualAddress(false)==0x0a0d102b && fs::writes==after_migration);
+    fs::files.erase(Path);
+    fs::read_only=true;random_values={0x12ff,0x102c};
+    assert(VirtualAddress(false)==0x0a0d102c && fs::files[PreviousPath]==Record(alias));
+    fs::read_only=false;random_values={0x13ff,0x102d};
+    assert(VirtualAddress(false)==0x0a0d102d && fs::files[Path]==Record(0x0a0d102d));
+    assert(random_values.empty() && fs::files[PreviousPath]==Record(alias));
     assert(fs::opened==fs::closed);
 }

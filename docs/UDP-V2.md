@@ -12,7 +12,7 @@ All integers little-endian. IPv4 addresses retain the existing protocol's numeri
 
 ## Optional delivery receipts on Main
 
-RoomCircuit 0.9.29 can request capability `1 << 23` alongside fragmentation, heartbeat and delivery kind for Monster Hunter Rise (`0100559011740000`). The Main relay negotiates each console separately. Other games, legacy clients and direct LAN Play keep their existing formats.
+RoomCircuit 0.9.30 can request capability `1 << 23` alongside fragmentation, heartbeat and delivery kind for Monster Hunter Rise (`0100559011740000`). The Main relay negotiates each console separately. Other games, legacy clients and direct LAN Play keep their existing formats.
 
 | Direction | Type | Body after the usual UDP header |
 | --- | --- | --- |

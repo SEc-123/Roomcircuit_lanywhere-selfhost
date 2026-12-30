@@ -24,9 +24,12 @@ async function check(driver, flavor) {
             const id = kind==='all'?710:kind==='self'?711:712;
             for (const sender of group) {
                 const destination=kind==='all'?0xffffffff:kind==='self'?sender.ip|255:host.ip|255;
+                const route = `${flavor} ${kind} from ${sender.ip} to ${destination}`;
                 sender.cmd(`UDP ${destination} ${id} ${size}`);
+                await sender.wait(()=>sender.last('sentudp')?.id===id,route);
+                assert(sender.last('sentudp').ok,route);
                 for (const receiver of group.filter(p=>p!==sender)) {
-                    await receiver.wait(()=>receiver.events.filter(e=>e.event==='udp'&&e.peer===sender.ip&&e.id===id).length>=2,'both broadcast listeners');
+                    await receiver.wait(()=>receiver.events.filter(e=>e.event==='udp'&&e.peer===sender.ip&&e.id===id).length>=2,`both broadcast listeners on ${receiver.ip}, ${route}`);
                     const got=receiver.events.filter(e=>e.event==='udp'&&e.peer===sender.ip&&e.id===id);
                     assert.equal(got.length,2);assert(got.every(e=>e.size===size&&e.hash===hash(payload(sender.ip,id,size))));
                 }

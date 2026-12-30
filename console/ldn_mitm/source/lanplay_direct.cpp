@@ -1717,12 +1717,16 @@ uint32_t VirtualAddress(bool renew) {
     if (!primary_valid)
         read(PreviousPath, &address);
 #endif
-    if (Virtual(address) && !renew)
+    // Games use self | 255 as a broadcast alias. A local address ending
+    // in .255 would shadow that alias. Keep Virtual() permissive for peers
+    // on the /16, and migrate only the affected local records at startup.
+    const auto usable = [](uint32_t ip) { return Virtual(ip) && (ip & 255u) != 255u; };
+    if (usable(address) && !renew)
         return address;
     const uint32_t previous_address = address;
     do {
         address = Network | (lanplay_random() & 0xffff);
-    } while (!Virtual(address) || (renew && address == previous_address));
+    } while (!usable(address) || (renew && address == previous_address));
 #if defined(__SWITCH__)
     // Stage and verify before replacing the last valid identity. Any storage
     // failure keeps this session usable and leaves the old file recoverable.
