@@ -98,7 +98,8 @@ struct MatchTicket{u64 id=0;};
 struct MatchData{bool in_flight=false;MatchTicket ticket;};
 static MatchData g_match;static MatchTicket g_release_next;
 static bool ArmedLocked(){return false;}
-static bool MatchArmed(){return false;}
+static bool waitingForMatch=false;
+static bool MatchArmed(){return waitingForMatch;}
 static void ReleaseTicket(MatchTicket){}
 static NodeDynamicEntry g_selected_node{};
 static std::atomic<u64> g_host_preference_generation{1};
@@ -169,6 +170,10 @@ int main(){
  assert(!memcmp(&lanplay::seen_locator,&request.locator,sizeof(request.locator))&&lanplay::state.node==3);
  const int attempts=lanplay::joins;
  ldn::NetworkInfo selectedRoom{};
+ waitingForMatch=true;
+ assert(JoinRoom("ABC234",43,&captured.discovery,&joined,&selectedRoom)!=0);
+ assert(waitingForMatch && lanplay::joins==attempts);
+ waitingForMatch=false;
  g_state=RelayState::InRoom;
  assert(JoinRoom("ABC234",43,&captured.discovery,&joined,&selectedRoom)!=0);
  assert(g_state==RelayState::InRoom && lanplay::joins==attempts);

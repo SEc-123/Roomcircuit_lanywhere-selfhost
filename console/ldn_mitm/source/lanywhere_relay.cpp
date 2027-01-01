@@ -6,6 +6,7 @@
  * the GNU General Public License, version 2, as published by the Free Software Foundation.
  */
 #include "selection_trace.hpp"
+#include "debug.hpp"
 #include "lanywhere_relay.hpp"
 #include "storage_migration.hpp"
 #include "node_config_sync.hpp"
@@ -1554,6 +1555,9 @@ namespace ams::mitm::lanywhere {
                 util::Strlcpy(g_error, "Network changed; search again.", sizeof(g_error));
                 return ResultRelayFailed();
             }
+            // Starting a quick match also takes the lifecycle lock, but need
+            // not change the endpoint. It supersedes an in-flight public lookup.
+            if (type == T_Join && discovery_route && !owner && MatchArmed()) return ResultRelayFailed();
             if (owner) {
                 std::scoped_lock match_lock(g_match_lock);
                 if (!MatchJoinPendingLocked(owner) || InRoom()) return ResultRelayFailed();
@@ -1584,6 +1588,9 @@ namespace ams::mitm::lanywhere {
                 s.error_code = 0xff;
                 ok = false;
             }
+            if (type == T_Join && !ok)
+                LogFormat("ldn station.join.failed reserved=%u response=%u",
+                          static_cast<unsigned>(owner != nullptr), static_cast<unsigned>(s.error_code));
             std::unique_lock match_lock(g_match_lock, std::defer_lock);
             if (owner) {
                 match_lock.lock();
@@ -1769,7 +1776,8 @@ namespace ams::mitm::lanywhere {
                                GameRoute *joined, const ldn::NetworkInfo *target = nullptr) {
             if (!DirectNodeRoute(route) || !game_id) return ResultRelayFailed();
             std::scoped_lock lifecycle(g_room_lifecycle_lock);
-            if (g_direct_session.load() || InRoom() || !DiscoveryRouteStillSelected(route)) return ResultRelayFailed();
+            if (g_direct_session.load() || InRoom() || !DiscoveryRouteStillSelected(route) ||
+                (!hosting && target && MatchArmed())) return ResultRelayFailed();
             const lanplay::Endpoint endpoint{route.ipv4, route.port};
             if (hosting && !lanplay::Probe(endpoint)) return ResultCommunityUnreachable();
             LeaveCurrentRoom();
@@ -1856,7 +1864,10 @@ namespace ams::mitm::lanywhere {
             return ResultRelayFailed();
         }
         if (route && DirectNodeRoute(*route)) return EnterDirectNode(false, code, game_id, *route, joined, target);
-        if (MatchArmed()) CancelMatch();
+        if (MatchArmed()) {
+            if (target) return ResultRelayFailed();
+            CancelMatch();
+        }
         u8 body[CodeLength + NickLength + 8 + 1] = {};
         std::memcpy(body, code, std::min(std::strlen(code), CodeLength));
         Nickname(reinterpret_cast<char *>(body + CodeLength), NickLength);
@@ -2797,7 +2808,7 @@ namespace ams::mitm::lanywhere {
         if (stale) ReleaseTicket(ticket);
     }
 
-    Result JoinMatch(const ldn::NetworkInfo &info, u16 actual_version, MatchJoinAttempt *attempt) {
+    Result JoinMatch(ldn::NetworkInfo &info, u16 actual_version, MatchJoinAttempt *attempt) {
         MatchTicket ticket{};
         char room[CodeLength + 1];
         bool wrong_version;
@@ -2810,6 +2821,7 @@ namespace ams::mitm::lanywhere {
                 info.networkId.intentId.sceneId != selected.networkId.intentId.sceneId ||
                 !(info.networkId.sessionId == selected.networkId.sessionId) ||
                 !(info.common.bssid == selected.common.bssid) ||
+                info.ldn.nodes[0].localCommunicationVersion != selected.ldn.nodes[0].localCommunicationVersion ||
                 info.ldn.nodes[0].ipv4Address != selected.ldn.nodes[0].ipv4Address) return ResultRelayFailed();
 
             ticket = g_match.ticket;
@@ -2817,6 +2829,9 @@ namespace ams::mitm::lanywhere {
             if (wrong_version) {
                 LearnVersionLocked(actual_version);
             } else {
+                // The station must compare incoming SYNC against the host's
+                // original wire ID, including bytes reserved by the SDK.
+                info.networkId = selected.networkId;
                 util::Strlcpy(room, g_match.status.room, sizeof(room));
                 SetMatchState(MatchState::Joining);
             }

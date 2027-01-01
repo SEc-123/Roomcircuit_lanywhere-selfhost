@@ -38,7 +38,12 @@ Result ReadFile(size_t*actual,int,s64 at,void*out,size_t n){if(at<0||size_t(at)>
 void CloseFile(int){}
 }
 namespace util {void Strlcpy(char*out,const char*in,size_t n){std::snprintf(out,n,"%s",in);}}
-namespace ams::os {void GenerateRandomBytes(void*out,size_t n){std::memset(out,0x45,n);}}
+namespace ams::os {
+static u64 now_ms=1000;
+struct Tick { Tick ToTimeSpan()const{return *this;}u64 GetMilliSeconds()const{return now_ms;} };
+Tick GetSystemTick(){return {};}
+void GenerateRandomBytes(void*out,size_t n){std::memset(out,0x45,n);}
+}
 static std::function<void()> physical_step;
 void svcSleepThread(long){if(physical_step)physical_step();}
 extern "C" int connect(int,const sockaddr*,socklen_t){++effects;++physical_connects;return 0;}
@@ -81,6 +86,7 @@ bool SendControl(u8,LdnMsg,const void*,size_t){++effects;return true;}
 static const char *offer_code = "ABCDEF";
 static int page_error = 0;
 static bool change_during_lookup = false;
+static bool quick_during_lookup = false;
 static u32 last_filter = 0;
 static char joined_code[8]{};
 int FindGroupsFilteredPage(const ldn::ScanFilter &f, u32 offset, u32 *next,
@@ -94,6 +100,7 @@ int FindGroupsFilteredPage(const ldn::ScanFilter &f, u32 offset, u32 *next,
     if (page_error) return page_error;
     if (have_offer) found(offer_code, &offered, user);
     if (change_during_lookup) ++current.discovery.selection_epoch;
+    if (quick_during_lookup) quick = true;
     return have_offer ? 1 : 0;
 }
 Result CreateRoom(u64 id,const DiscoveryRoute*r,GameRoute*joined){++effects;assert(!std::strcmp(r->provider,"self"));seen_create=id;current.discovery=*r;current.discovery.selection_epoch=0;current.room_epoch=1;current.room_token=42;*joined=current;if(create_race){current.room_epoch++;if(create_race==2)current.room_token++;}return 0;}
@@ -134,6 +141,7 @@ struct FakeTcp {
 };
 class LANDiscovery {public:
  RoomAdmission stationAdmission{};
+ u64 callerProcessId=1;
  u64 hostProgramId=0,loggedWireLcid=0,loggedCanonicalLcid=0;bool loggedLcid=false;
  ScanFilter activeScanFilter{};
  std::recursive_mutex lifecycleMutex,pollMutex;bool initialized=true,roomScanActive=false,onlineGame=false;

@@ -584,6 +584,7 @@ namespace ams::mitm::ldn {
             return 0;
         }
         if (match != lanywhere::MatchScanResult::Manual) {
+            publicScanHandoff<lanywhere::DiscoveryRoute>.clear(this->callerProcessId, this->hostProgramId);
             if (*count && match == lanywhere::MatchScanResult::Assigned) {
                 pOutNetwork[0] = selected;
                 *count = 1;
@@ -666,6 +667,9 @@ namespace ams::mitm::ldn {
                     const auto &group = this->publicGroups[n];
                     if (group.bssid == info.common.bssid) {
                         this->udp->recentRooms.remember(info, group.code);
+                        publicScanHandoff<lanywhere::DiscoveryRoute>.remember(
+                            this->callerProcessId, this->hostProgramId, group.route, info, group.code,
+                            os::GetSystemTick().ToTimeSpan().GetMilliSeconds());
                         break;
                     }
                 }
@@ -1206,6 +1210,7 @@ namespace ams::mitm::ldn {
         }
 
         this->onlineGame = gameRoute.room_epoch != 0;
+        publicScanHandoff<lanywhere::DiscoveryRoute>.clear(this->callerProcessId, this->hostProgramId);
         this->setState(CommState::AccessPointCreated);
 
         this->initNodeStateChange();
@@ -1360,7 +1365,8 @@ namespace ams::mitm::ldn {
             if (search.code[0] || (!search.transientCode && std::strcmp(candidate, search.target.code))) return;
             NetworkInfo info;
             std::memcpy(&info, data, sizeof(info));
-            if (!search.target.matches(info) || info.ldn.nodes[0].isConnected != 1 || info.ldn.nodes[0].nodeId != 0 ||
+            if (!search.target.matches(info) || std::memcmp(&search.target.network, &info.networkId, sizeof(NetworkId)) ||
+                info.ldn.nodes[0].isConnected != 1 || info.ldn.nodes[0].nodeId != 0 ||
                 !info.ldn.nodeCount || info.ldn.nodeCount >= info.ldn.nodeCountMax ||
                 info.ldn.nodeCountMax > NodeCountMax || info.ldn.stationAcceptPolicy == LdnAcceptPolicy_AlwaysReject)
                 return;
@@ -1391,40 +1397,62 @@ namespace ams::mitm::ldn {
             return lanywhere::ResultRelayFailed();
         }
         char code[lanywhere::CodeLength + 1] = {};
-        bool lastMatch = false;
-        {
-            std::scoped_lock lock(this->scanResultsMutex);
-            lastMatch = this->lastScanWasMatch;
-            if (!gameRoute.room_epoch) {
-                if (this->haveScanRoute) gameRoute = this->lastScanRoute;
-                for (size_t i = 0; i < this->publicGroupCount; i++) {
-                    if (this->publicGroups[i].bssid == networkInfo->common.bssid) {
-                        // A pairing game can rescan while the previous result is
-                        // still visible. The same host may now advertise a new session.
-                        const auto found = this->udp->scanResults.find(networkInfo->common.bssid);
-                        if (found == this->udp->scanResults.end() ||
-                            std::memcmp(&found->second.networkId, &networkInfo->networkId, sizeof(NetworkId)) ||
-                            found->second.ldn.nodes[0].localCommunicationVersion != networkInfo->ldn.nodes[0].localCommunicationVersion ||
-                            found->second.ldn.nodes[0].ipv4Address != networkInfo->ldn.nodes[0].ipv4Address) {
-                            return MAKERESULT(ModuleID, 31);
-                        }
-                        util::Strlcpy(code, this->publicGroups[i].code, sizeof(code));
-                        gameRoute.discovery = this->publicGroups[i].route;
-                        break;
-                    }
-                }
-            }
+        // The lifecycle mutex serializes Scan and Connect. Resolve the
+        // default LCID on the route that returned the row before comparing it.
+        const bool previousScan = !gameRoute.room_epoch && this->haveScanRoute;
+        const bool localScan = previousScan && lanywhere::GameRouteStillCurrent(this->lastScanRoute);
+        if (localScan) gameRoute = this->lastScanRoute;
+        if (previousScan && !localScan && !gameRoute.discovery.public_enabled) {
+            // A change of route must never turn an online selection into a physical LAN request.
+            lanywhere::ReportGameRouteChanged();
+            return lanywhere::ResultRelayFailed();
         }
         NetworkInfo normalized = *networkInfo;
         R_TRY(this->resolveGameLcid(&normalized.networkId.intentId.localCommunicationId, gameRoute));
         networkInfo = &normalized;
-        if (!gameRoute.room_epoch) {
-            if (gameRoute.discovery.public_enabled && !std::strcmp(gameRoute.discovery.provider, "self") &&
-                (lastMatch || lanywhere::MatchArmed())) {
-                lanywhere::MatchJoinAttempt attempt;
-                if (R_FAILED(lanywhere::JoinMatch(*networkInfo, localCommunicationVersion, &attempt))) {
+        auto &history = publicScanHandoff<lanywhere::DiscoveryRoute>;
+        const bool publicSearch = !gameRoute.room_epoch && gameRoute.discovery.public_enabled;
+        const bool reserved = publicSearch && !std::strcmp(gameRoute.discovery.provider, "self") &&
+                              lanywhere::MatchArmed();
+        PublicRoomIdentity previous{};
+        const bool shared = !reserved && publicSearch && history.latest(
+            this->callerProcessId, this->hostProgramId, gameRoute.discovery, networkInfo->common.bssid,
+            os::GetSystemTick().ToTimeSpan().GetMilliSeconds(), previous);
+        if (shared && !previous.matches(*networkInfo)) {
+            LogFormat("ldn station.recheck source=handoff changed=1");
+            return MAKERESULT(ModuleID, 31);
+        }
+        if (localScan && publicSearch && !reserved) {
+            std::scoped_lock lock(this->scanResultsMutex);
+            for (size_t i = 0; i < this->publicGroupCount; ++i) {
+                if (!(this->publicGroups[i].bssid == networkInfo->common.bssid)) continue;
+                const auto found = this->udp->scanResults.find(networkInfo->common.bssid);
+                if (found == this->udp->scanResults.end() ||
+                    !SameRoomNetwork(found->second.networkId, networkInfo->networkId) ||
+                    found->second.ldn.nodes[0].localCommunicationVersion != networkInfo->ldn.nodes[0].localCommunicationVersion ||
+                    found->second.ldn.nodes[0].ipv4Address != networkInfo->ldn.nodes[0].ipv4Address) {
+                    // Another service may have seen a newer session on this host.
+                    // Require a fresh lookup before using that session.
+                    if (shared) break;
+                    LogFormat("ldn station.recheck source=current changed=1");
                     return MAKERESULT(ModuleID, 31);
                 }
+                if (shared && (std::strcmp(previous.code, this->publicGroups[i].code) ||
+                    std::memcmp(&previous.network, &found->second.networkId, sizeof(NetworkId)))) break;
+                normalized.networkId = found->second.networkId;
+                util::Strlcpy(code, this->publicGroups[i].code, sizeof(code));
+                gameRoute.discovery = this->publicGroups[i].route;
+                break;
+            }
+        }
+        if (!gameRoute.room_epoch) {
+            if (reserved) {
+                lanywhere::MatchJoinAttempt attempt;
+                if (R_FAILED(lanywhere::JoinMatch(normalized, localCommunicationVersion, &attempt))) {
+                    LogFormat("ldn station.join.failed path=reservation");
+                    return MAKERESULT(ModuleID, 31);
+                }
+                history.clear(this->callerProcessId, this->hostProgramId);
                 this->autoRoom = true;
                 this->ownsMatchRoom = true;
                 this->matchRoom = attempt;
@@ -1439,10 +1467,11 @@ namespace ams::mitm::ldn {
                 }
                 return rc;
             }
-            if (!code[0] && gameRoute.discovery.public_enabled && this->haveScanRoute && this->udp) {
+            if (!code[0] && gameRoute.discovery.public_enabled && this->udp) {
                 // A rescan may have replaced the list while the game still
                 // displays the old row. Only retry a row returned on this route.
-                const auto *target = this->udp->recentRooms.find(*networkInfo);
+                const auto *local = localScan ? this->udp->recentRooms.find(*networkInfo) : nullptr;
+                const auto *target = shared ? &previous : local;
                 if (target) {
                     if (static_cast<u16>(target->version) != localCommunicationVersion)
                         return MAKERESULT(ModuleID, 31);
@@ -1451,17 +1480,22 @@ namespace ams::mitm::ldn {
                     if (gameRoute.discovery.node_id >= 2) this->publicGroupCount = 0;
                     state_lock.unlock();
                     const bool found = RefreshPublicRoomCode(gameRoute, *target, code);
+                    LogFormat("ldn station.recheck source=%s found=%u",
+                              local ? "rescan" : "handoff", static_cast<unsigned>(found));
                     state_lock.lock();
-                    if (!found || !this->initialized || this->state != CommState::Station)
+                    if (!found || !this->initialized || this->state != CommState::Station ||
+                        lanywhere::MatchArmed())
                         return MAKERESULT(ModuleID, 31);
+                    normalized.networkId = target->network;
                 }
             }
             if (code[0]) {
                 if (R_FAILED(lanywhere::JoinRoom(code, networkInfo->networkId.intentId.localCommunicationId,
                                                 &gameRoute.discovery, &this->ownedGameRoute, networkInfo))) {
-                    lanywhere::Log("ldn: no se pudo entrar en la sala %s", code);
+                    LogFormat("ldn station.join.failed path=public");
                     return MAKERESULT(ModuleID, 31);
                 }
+                history.clear(this->callerProcessId, this->hostProgramId);
                 this->autoRoom = true;
                 state_lock.unlock();
                 Result rc = this->connectRoom(networkInfo, userConfig, localCommunicationVersion, nullptr, &this->ownedGameRoute);
@@ -1479,8 +1513,19 @@ namespace ams::mitm::ldn {
         if (gameRoute.discovery.public_enabled) {
             // An online scan must resolve to its captured relay room. Never
             // fall back to a physical host address from an unbound result.
+            LogFormat("ldn station.recheck source=missing found=0");
             lanywhere::ReportGameRouteChanged();
             return lanywhere::ResultRelayFailed();
+        }
+        if (history.wasPublic(this->callerProcessId, this->hostProgramId, *networkInfo)) {
+            // Switching off the relay must not dial a virtual address on the
+            // physical LAN. An actual physical scan can establish a new route.
+            std::scoped_lock lock(this->scanResultsMutex);
+            if (!localScan || !this->udp) return lanywhere::ResultRelayFailed();
+            const auto row = this->udp->scanResults.find(networkInfo->common.bssid);
+            if (row == this->udp->scanResults.end() || !SameRoomNetwork(row->second.networkId, networkInfo->networkId) ||
+                row->second.ldn.nodes[0].ipv4Address != networkInfo->ldn.nodes[0].ipv4Address)
+                return lanywhere::ResultRelayFailed();
         }
         u32 hostIp = networkInfo->ldn.nodes[0].ipv4Address;
         struct sockaddr_in addr{};

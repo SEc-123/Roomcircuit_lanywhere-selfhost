@@ -261,7 +261,7 @@ namespace ams::mitm::lanywhere {
     MatchScanResult ScanMatch(const ldn::ScanFilter &filter, ldn::NetworkInfo *out, const DiscoveryRoute *route = nullptr);
     void PollMatch();
     struct MatchJoinAttempt { u8 ticket[16]; };
-    Result JoinMatch(const ldn::NetworkInfo &info, u16 actual_version, MatchJoinAttempt *attempt);
+    Result JoinMatch(ldn::NetworkInfo &info, u16 actual_version, MatchJoinAttempt *attempt);
     bool MatchJoinPending(const MatchJoinAttempt &attempt);
     bool FinishMatch(const MatchJoinAttempt &attempt, bool joined);
     void LeaveMatchRoom(const MatchJoinAttempt &attempt);

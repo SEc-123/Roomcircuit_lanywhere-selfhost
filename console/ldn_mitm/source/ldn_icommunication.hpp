@@ -29,6 +29,9 @@ namespace ams::mitm::ldn {
         private:
             LANDiscovery lanDiscovery;
             std::atomic<bool> tracedScan{false};
+            // Local diagnostic sequence only. Never log a room code or an address.
+            inline static std::atomic<u32> nextTraceId{};
+            const u32 traceId = ++nextTraceId;
             os::SystemEvent *state_event;
             os::Mutex lifecycle_mutex{false};
             os::Mutex event_mutex{false};

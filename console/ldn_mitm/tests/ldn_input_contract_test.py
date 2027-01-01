@@ -60,12 +60,6 @@ namespace ams::mitm::lanywhere {''')
 template = template.replace('class LANDiscovery {public:', 'enum class DisconnectReason {None};\nclass LANDiscovery {public:')
 template = template.replace('#include "node_lobby.h"', '#include "node_lobby.h"\n#include "lanplay_codec.hpp"\n#include "lanplay_direct.hpp"\n#include <functional>')
 template = template.replace('std::memset(out,0x45,n);', 'static unsigned seed=1;std::memset(out,seed++,n);')
-template = template.replace('namespace ams::os {void GenerateRandomBytes', '''
-namespace ams::os {
-static u64 now_ms=1000;
-struct Tick { Tick ToTimeSpan()const{return *this;}u64 GetMilliSeconds()const{return now_ms;} };
-Tick GetSystemTick(){return {};}
-void GenerateRandomBytes''')
 template = template.replace('enum class LANPacketType {Scan,Connect};', '''
 enum class LANPacketType {Scan,Connect,SyncNetwork};
 enum class NodeStatus {Disconnected,Connected};''')
@@ -112,7 +106,7 @@ template = template.replace('Result initNetworkInfo(){networkInfo={};return 0;}'
 template = template.replace(' Result resolveGameLcid(', '''
  StationFilter acceptFilter{};
  std::mutex tcpBindingLock;u8 tcpNetworkId[32]{};
- u64 callerProcessId=1,tcpBindingId=1,tcpSessionNonce=0,tcpTransportEpoch=0;
+ u64 tcpBindingId=1,tcpSessionNonce=0,tcpTransportEpoch=0;
  u32 tcpSelfIp=0;
  Result getFakeMac(MacAddress*mac){*mac={};mac->raw[0]=2;return 0;}
  struct Station {
@@ -539,6 +533,112 @@ int main(int argc,char**argv){
    }
   }
   puts("PASS late rosters cannot evict the local station before or after connect; legitimate slot moves and policy updates work");
+ }else if(!std::strcmp(argv[1],"handoff")){
+  constexpr u64 splatoon=0x0100c2500fc20000ULL;
+  enum Scenario { Fresh, Reinitialized, SecondScan, DefaultId, ReservedBytes, FreshAfterCancel, FreshAfterReopen,
+                  NewPid, NewTitle, StaleAfterReopen, PhysicalFallback,
+                  NewScene, NewSession, ChangedHost, ChangedBssid, ChangedVersion, NewRoute,
+                  NewSelection, Expired, Gone, DifferentRoom, NowFull, Denied, QuickStarted, NoOwner, NotReturned };
+  unsigned cases=0;
+  for (int capacity : {4,8}) for (const char *provider : {"self","lanywhere-public","lanplay-cn-jax"}) {
+   for (auto variant : {Fresh, Reinitialized, SecondScan, DefaultId, ReservedBytes, FreshAfterCancel, FreshAfterReopen,
+       NewPid, NewTitle, StaleAfterReopen, PhysicalFallback,
+       NewScene, NewSession, ChangedHost, ChangedBssid, ChangedVersion, NewRoute, NewSelection,
+       Expired, Gone, DifferentRoom, NowFull, Denied, QuickStarted, NoOwner, NotReturned}) {
+    const bool direct=!std::strcmp(provider,"lanplay-cn-jax");
+    if ((variant==DefaultId || variant==FreshAfterCancel || variant==QuickStarted) &&
+        std::strcmp(provider,"self")) continue;
+    reset(provider);
+    encode({make_record(splatoon,splatoon)});
+    auto &route=lanywhere::current.discovery;
+    route.node_id=direct ? 2 : 0;
+    route.gameplay_generation=7;
+    lanywhere::offer_code="ABCDEF";
+    ams::os::now_ms=5000;
+    auto scanner=std::make_unique<LANDiscovery>();
+    scanner->hostProgramId=splatoon;
+    scanner->callerProcessId=variant==NoOwner ? 0 : ++cases+100;
+    ScanFilter filter{};
+    filter.flag=ScanFilterFlag_IntentId;
+    filter.networkId.intentId.localCommunicationId=splatoon;
+    filter.networkId.intentId.sceneId=5;
+    offered.networkId=filter.networkId;
+    offered.networkId.sessionId.low=900;
+    offered.common.bssid.raw[5]=9;
+    offered.ldn.nodeCount=1;
+    offered.ldn.nodeCountMax=capacity;
+    offered.ldn.nodes[0].isConnected=1;
+    offered.ldn.nodes[0].ipv4Address=0x0a0d0001;
+    offered.ldn.nodes[0].localCommunicationVersion=3;
+    have_offer=true;
+    NetworkInfo picked=offered;
+    u16 count=variant==NotReturned ? 0 : 1;
+    assert(!scanner->scan(&picked,&count,filter) && count==(variant==NotReturned ? 0 : 1));
+    LANDiscovery station;
+    station.hostProgramId=splatoon;
+    station.callerProcessId=scanner->callerProcessId;
+    station.state=CommState::Station;
+    if (variant==FreshAfterCancel) {
+     quick=true;
+     NetworkInfo unused{};
+     assert(!station.scan(&unused,&count,filter) && !count);
+     quick=false;
+     UserConfig cancelledUser{};
+     assert(station.connect(&picked,&cancelledUser,3)!=0 && !seen_join);
+     count=1;
+     assert(!scanner->scan(&picked,&count,filter) && count==1);
+    }
+    if (variant==FreshAfterReopen || variant==StaleAfterReopen) {
+     NetworkInfo old{};
+     assert(!station.scan(&old,&count,filter) && count==1);
+     ++offered.networkId.sessionId.low;
+     lanywhere::offer_code="JKL234";
+     assert(!scanner->scan(&picked,&count,filter) && count==1);
+     if (variant==StaleAfterReopen) picked=old;
+    }
+    if (variant==Reinitialized) scanner.reset();
+    if (variant==SecondScan) {
+     NetworkInfo unused{};
+     ++filter.networkId.intentId.sceneId;
+     assert(!station.scan(&unused,&count,filter) && !count);
+    }
+    if (variant==DefaultId) picked.networkId.intentId.localCommunicationId=UINT64_MAX;
+    if (variant==ReservedBytes) picked.networkId.intentId._unk2[1]=1;
+    if (variant==NewPid) ++station.callerProcessId;
+    if (variant==NewTitle) ++station.hostProgramId;
+    if (variant==NewScene) ++picked.networkId.intentId.sceneId;
+    if (variant==NewSession) ++picked.networkId.sessionId.low;
+    if (variant==ChangedHost) ++picked.ldn.nodes[0].ipv4Address;
+    if (variant==ChangedBssid) ++picked.common.bssid.raw[1];
+    if (variant==ChangedVersion) ++picked.ldn.nodes[0].localCommunicationVersion;
+    if (variant==NewRoute) ++route.gameplay_generation;
+    if (variant==PhysicalFallback) route.public_enabled=false;
+    if (variant==NewSelection) ++route.selection_epoch;
+    if (variant==Expired) ams::os::now_ms+=180001;
+    if (variant==Gone) have_offer=false;
+    if (variant==DifferentRoom) ++offered.networkId.sessionId.low;
+    if (variant==NowFull) offered.ldn.nodeCount=capacity;
+    if (variant==Denied) offered.ldn.stationAcceptPolicy=1;
+    const int before=page_calls;
+    UserConfig user{};
+    lanywhere::quick_during_lookup=variant==QuickStarted;
+    physical_step=[&]{auto roster=admit(offered);station.onSyncNetwork(&roster);};
+    auto rc=station.connect(&picked,&user,3);
+    physical_step={};
+    const bool expected=variant<=FreshAfterReopen;
+    if (variant==QuickStarted) assert(quick);
+    lanywhere::quick_during_lookup=false;
+    assert(!physical_connects);
+    assert((!rc)==expected && (seen_join!=0)==expected);
+    if (expected) {
+     assert(page_calls==before+1 && lanywhere::last_filter==ScanFilterFlag_NetworkId);
+     assert(station.state==CommState::StationConnected && station.networkInfo.ldn.nodeCount==2);
+    } else if (variant<Gone || variant==NoOwner || variant==NotReturned) {
+     assert(page_calls==before);
+    }
+   }
+  }
+  puts("PASS scan to new LDN service: same caller and fresh public room only, four and eight slots");
  }else if(!std::strcmp(argv[1],"selection")){
   constexpr u64 splatoon = 0x0100c2500fc20000ULL;
   enum Scenario { Empty, DifferentScene, Timeout, Gone, Reopened, OtherHost, VersionChanged,
@@ -687,7 +787,7 @@ with tempfile.TemporaryDirectory(prefix='ldn-input-contract-') as temp:
         str(cpp),str(native/'ldn_types.cpp'),'-o',str(binary)
     ],check=True,timeout=40)
     results=[]
-    for case in ('scan','advertise','network','turns','rescan','selection','publish-order','late-join','late-roster','sync','refresh','ssid','station','timeout','retry','admission'):
+    for case in ('scan','advertise','network','turns','rescan','selection','handoff','publish-order','late-join','late-roster','sync','refresh','ssid','station','timeout','retry','admission'):
         completed=subprocess.run([str(binary),case],capture_output=True,text=True,timeout=10)
         print(completed.stdout,end='');print(completed.stderr,end='')
         results.append({'case':case,'passed':completed.returncode==0,'exit_code':completed.returncode,'output':completed.stdout+completed.stderr})

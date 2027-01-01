@@ -195,19 +195,21 @@ namespace ams::mitm::ldn {
         rc = lanDiscovery.scan(buffer.GetPointer(), &count, filter);
         outCount.SetValue(count);
 
-        LogFormat("ldn station.scan.done count=%u rc=%#x", static_cast<unsigned>(count), rc.GetValue());
+        LogFormat("ldn station.scan.done count=%u rc=%#x service=%u",
+                  static_cast<unsigned>(count), rc.GetValue(), traceId);
 
         return rc;
     }
 
     Result ICommunicationService::Connect(ConnectNetworkData param, const NetworkInfo &data) {
-        LogFormat("ldn station.connect.begin");
+        LogFormat("ldn station.connect.begin service=%u", traceId);
 
         // Validate the full IPC word before narrowing to the version in NodeInfo.
         const Result rc = (param.localCommunicationVersion > INT16_MAX || param.option > 1)
             ? Result(MAKERESULT(0xCB, 32))
             : lanDiscovery.connect(&data, &param.userConfig, static_cast<u16>(param.localCommunicationVersion));
-        LogFormat("ldn station.connect.done rc=%#x", rc.GetValue());
+        LogFormat("ldn station.connect.done rc=%#x service=%u state=%u", rc.GetValue(), traceId,
+                  static_cast<unsigned>(lanDiscovery.getState()));
         return rc;
     }
 
