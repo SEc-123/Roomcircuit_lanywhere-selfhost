@@ -38,11 +38,12 @@ inline int Scan(const void *, size_t, const NodeRoomLocator *, void (*)(const ch
 inline void Publish(const void *, size_t) { assert(false); }
 inline void Leave() { assert(false); }
 }
-[[maybe_unused]] static Result EnterDirectNode(bool, const char *, uint64_t, const DiscoveryRoute &, GameRoute *, const void *) {
+namespace ldn { struct NetworkInfo; struct ScanFilter; }
+[[maybe_unused]] static Result EnterDirectNode(bool, const char *, uint64_t, const DiscoveryRoute &, GameRoute *,
+                                             const ldn::NetworkInfo * = nullptr) {
     assert(false); return 1;
 }
 
-namespace ldn { struct ScanFilter; }
 [[maybe_unused]] static int FindDirectNodeGroups(const DiscoveryRoute &, const ldn::ScanFilter *,
                                                void (*)(const char *, const void *, void *), void *) {
     assert(false); return -1;

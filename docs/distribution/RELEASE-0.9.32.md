@@ -1,4 +1,4 @@
-# RoomCircuit 0.9.31
+# RoomCircuit 0.9.32
 
 - Fixed cases where a visible room could no longer be joined after a refresh.
 - Improved delivery of the first messages when players join a room.

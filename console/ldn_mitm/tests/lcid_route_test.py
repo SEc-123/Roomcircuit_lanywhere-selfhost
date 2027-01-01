@@ -95,6 +95,7 @@ static void Nickname(char *out,size_t size){std::snprintf(out,size,"test");if(ch
 ''' + route + '\n' + game_route + '\n#include \"legacy_node_stubs.hpp\"\n' + extract.selection_state(source) + r'''
 static void CancelMatch(){ClearSelectionLocked();}
 static bool MatchArmed(){return false;}
+Result JoinRoom(const char *, u64, const DiscoveryRoute *, GameRoute *, const ldn::NetworkInfo * = nullptr);
 ''' + '\n'.join(bodies[:5]) + r'''
 static int attempted=0;static u64 sent_id=0;static std::string sent_provider;
 static Result Enter(u8 type,const u8 *body,size_t,const sockaddr_in *,u8 *,const u8 *,const DiscoveryRoute *route,GameRoute *joined){
