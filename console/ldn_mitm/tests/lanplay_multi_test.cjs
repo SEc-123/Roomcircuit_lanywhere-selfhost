@@ -4,11 +4,62 @@ const {setTimeout:delay}=require('node:timers/promises');
 async function until(fn,label,ms=10000){const end=Date.now()+ms;while(Date.now()<end){if(fn())return;await delay(5);}throw Error('Timeout '+label);}
 function hash(buf){let h=2166136261;for(const b of buf)h=Math.imul(h^b,16777619)>>>0;return h;}
 function payload(ip,id,size){return Buffer.from(Array.from({length:size},(_,i)=>(ip+i*17+id*31)%251));}
+// Each simulated console chooses a random address. Resolve duplicates before
+// the first host or join command. In-session collisions have their own test.
+const activeAddresses = new Set();
 class Native {
- constructor(port,index,driver){this.index=index;this.events=[];this.stderr='';this.stdout='';this.partial='';this.p=spawn(driver,[String(port)],{stdio:['pipe','pipe','pipe']});this.p.stdout.on('data',b=>{this.stdout+=b;this.partial+=b;for(;;){const i=this.partial.indexOf('\n');if(i<0)break;const line=this.partial.slice(0,i);this.partial=this.partial.slice(i+1);try{this.events.push(JSON.parse(line));}catch{this.stderr+='Unparsed '+line+'\n';}}});this.p.stderr.on('data',b=>this.stderr+=b);this.p.on('close',(code,signal)=>this.result={code,signal});}
+ constructor(port, index, driver) {
+    this.port = port;
+    this.index = index;
+    this.driver = driver;
+    this.start();
+ }
+ start() {
+    this.events = [];
+    this.stderr = this.stdout = this.partial = '';
+    this.result = this.ip = undefined;
+    this.p = spawn(this.driver, [String(this.port)], {stdio:['pipe','pipe','pipe']});
+    this.p.stdout.on('data', bytes => {
+        this.stdout += bytes;
+        this.partial += bytes;
+        for (;;) {
+            const i = this.partial.indexOf('\n');
+            if (i < 0) break;
+            const line = this.partial.slice(0, i);
+            this.partial = this.partial.slice(i + 1);
+            try { this.events.push(JSON.parse(line)); }
+            catch { this.stderr += 'Unparsed ' + line + '\n'; }
+        }
+    });
+    this.p.stderr.on('data', bytes => this.stderr += bytes);
+    this.p.on('close', (code, signal) => {
+        if (this.ip !== undefined) activeAddresses.delete(this.port + '/' + this.ip);
+        this.result = {code, signal};
+    });
+ }
  cmd(s){assert(!this.result,JSON.stringify(this.report()));this.p.stdin.write(s+'\n');}
  last(event){return this.events.filter(e=>e.event===event).at(-1);}
- async ready(){await until(()=>this.last('ready')||this.result,'native ready');assert(!this.result,JSON.stringify(this.report()));this.ip=this.last('ready').ip;}
+ async ready() {
+    if (this.ip !== undefined) {
+        assert(!this.result, JSON.stringify(this.report()));
+        return;
+    }
+    for (let attempt = 0; attempt < 3; ++attempt) {
+        if (attempt) this.start();
+        await until(() => this.last('ready') || this.result, 'native ready');
+        assert(!this.result, JSON.stringify(this.report()));
+        const ip = this.last('ready').ip;
+        assert(Number.isInteger(ip) && ip > 0, 'invalid native address');
+        const key = this.port + '/' + ip;
+        if (!activeAddresses.has(key)) {
+            activeAddresses.add(key);
+            this.ip = ip;
+            return;
+        }
+        await this.stop();
+    }
+    assert.fail('native address collision on three consecutive launches');
+ }
  async wait(fn,label,ms){await until(()=>fn()||this.result,label,ms);assert(!this.result,JSON.stringify(this.report()));assert(fn(),label);}
  async stop(){if(this.result)return;this.cmd('QUIT');await until(()=>this.result,'shutdown',3000);assert.equal(this.result.code,0,JSON.stringify(this.report()));}
  report(){return {index:this.index,ip:this.ip,pid:this.p.pid,result:this.result,events:this.events,stderr:this.stderr};}
