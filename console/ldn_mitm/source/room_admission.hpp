@@ -3,7 +3,7 @@
 #include <cstring>
 
 namespace ams::mitm::ldn {
-    // Used only while a station awaits admission, under LANDiscovery::pollMutex.
+    // Retained until the station disconnects, under LANDiscovery::pollMutex.
     // A room membership / a connection to the host is not an LDN guest slot.
     struct RoomAdmission {
         NetworkId network{};
@@ -16,7 +16,7 @@ namespace ams::mitm::ldn {
             const auto &ldn = info.ldn;
             if (!guestIp || guestIp == hostIp || !hostIp ||
                 std::memcmp(&network, &info.networkId, sizeof(network)) ||
-                !(bssid == info.common.bssid) || !ldn.nodes[0].isConnected ||
+                !(bssid == info.common.bssid) || ldn.nodes[0].isConnected != 1 || ldn.nodes[0].nodeId != 0 ||
                 ldn.nodes[0].ipv4Address != hostIp ||
                 static_cast<u16>(ldn.nodes[0].localCommunicationVersion) != version ||
                 ldn.nodeCount < 2 || ldn.nodeCount > ldn.nodeCountMax || ldn.nodeCountMax > NodeCountMax)

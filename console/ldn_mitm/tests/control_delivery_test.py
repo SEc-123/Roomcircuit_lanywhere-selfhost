@@ -63,8 +63,9 @@ fixture=fixture.replace('bool SendControl(u8,LdnMsg,const void*,size_t){return t
  if(kind==LdnMsg::Disconnect)last_rejected=to;
  ++sent;if(refill)Queue(1,LdnMsg::Scan,nullptr,0);return true;
 }''').replace('int MemberOfIp(u32){return 0;}', 'int MemberOfIp(u32 ip){return static_cast<int>(ip);}')
-fixture=fixture.replace('int stationCount(){return 0;}void updateNodes(){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}', '''int stationCount(){int result=0;for(const auto& s:stations)result+=s.status==NodeStatus::Connected;return result;}
- void updateNodes(bool=false){notifications++;}void onSyncNetwork(NetworkInfo*);void onDisconnectFromHost();
+fixture=fixture.replace('int stationCount(){return 0;}void updateNodes(bool=false,bool=false){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}', '''int stationCount(){int result=0;for(const auto& s:stations)result+=s.status==NodeStatus::Connected;return result;}
+ unsigned admissions=0;
+ void updateNodes(bool=false,bool added=false){notifications++;admissions+=added;}void onSyncNetwork(NetworkInfo*);void onDisconnectFromHost();
  std::mutex lifecycleMutex;
  Result rejectStation(u32);Result setStationAcceptPolicy(u8);
  Result addAcceptFilterEntry(MacAddress);Result clearAcceptFilter();''')
@@ -102,6 +103,22 @@ static void Scanner(LANDiscovery& s,u64 game){
 int main(){
  unsigned cases=0;
  for(bool direct:{false,true}){
+  lanywhere::Reset(direct);
+  {
+   LANDiscovery batch;
+   batch.networkInfo=Info(42,8);
+   batch.networkInfo.ldn.nodeCountMax=8;
+   for(unsigned i=0;i<7;i++) {
+    batch.stations[i].nodeInfo=&batch.networkInfo.ldn.nodes[i+1];
+    NodeInfo station{};
+    station.ipv4Address=i+1;
+    station.localCommunicationVersion=7;
+    lanywhere::Queue(i+1,lanywhere::LdnMsg::Connect,&station,sizeof(station));
+   }
+   batch.pollRoom();
+   assert(batch.stationCount()==7 && batch.admissions==1 && !lanywhere::Pending());
+   cases++;
+  }
   for(bool idle_first:{true,false}){
    lanywhere::Reset(direct);const auto info=Info(42,8);
    LANDiscovery idle,visitor;Scanner(idle,99);idle.roomScanActive=false;Visitor(visitor,info);
@@ -188,12 +205,12 @@ int main(){
    old.ldn.nodes[5].isConnected=next.ldn.nodes[5].isConnected=1;
    old.ldn.nodes[5].ipv4Address=2;next.ldn.nodes[5].ipv4Address=3;
    LANDiscovery retry;Visitor(retry,old);
-   retry.onlineGame=false;retry.hostMember=-1;retry.pendingRoomAdmission={};
+   retry.onlineGame=false;retry.hostMember=-1;retry.stationAdmission={};
    for(int i=0;i<2;i++)lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&old,sizeof(old));
    retry.pollRoom();
    assert(retry.state==CommState::Station&&!retry.notifications&&lanywhere::Pending()==2);
    Visitor(retry,next);retry.hostMember=4;
-   retry.pendingRoomAdmission={next.networkId,next.common.bssid,4,3,7};
+   retry.stationAdmission={next.networkId,next.common.bssid,4,3,7};
    lanywhere::Queue(4,lanywhere::LdnMsg::Sync,&old,sizeof(old)); // prior session, new sender
    lanywhere::Queue(0,lanywhere::LdnMsg::Sync,&next,sizeof(next)); // prior sender, new session
    auto waiting=next;waiting.ldn.nodes[5].ipv4Address=2;

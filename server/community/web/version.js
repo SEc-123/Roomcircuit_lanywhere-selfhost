@@ -12,6 +12,15 @@ export function packed(value) {
     return version ? version.split('.').reduce((bits, n) => (bits << 10) | Number(n), 0) : 0;
 }
 
+// Each listed Splatoon 3 update requires matching versions for Local Wireless.
+const splatoon3Updates = new Set([
+    '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.2.1', '2.0.0', '2.0.1', '2.1.0',
+    '2.1.1', '3.0.0', '3.0.1', '3.1.0', '3.1.1', '4.0.0', '4.0.1', '4.0.2', '4.1.0',
+    '5.0.0', '5.0.1', '5.1.0', '5.2.0', '6.0.0', '6.0.1', '6.0.2', '6.1.0', '7.0.0',
+    '7.1.0', '7.2.0', '8.0.0', '8.1.0', '9.0.0', '9.1.0', '9.2.0', '9.3.0', '10.0.0',
+    '10.0.1', '10.1.0', '11.0.0', '11.0.1', '11.1.0', '11.2.0', '11.3.0', '12.0.0', '12.0.1',
+].map(packed));
+
 export function incompatible(app, host, local) {
     const a = packed(host), b = packed(local);
     if (!a || !b || a === b) return false;
@@ -28,7 +37,7 @@ export function incompatible(app, host, local) {
     case '01008f6008c5e000':
         return true;
     case '0100c2500fc20000':
-        return newer === packed('3.1.0') || newer === packed('6.0.0');
+        return splatoon3Updates.has(a) && splatoon3Updates.has(b);
     case '010028600ebda000':
         return newer === packed('1.2.2') && older === packed('1.0.0');
     case '01007960049a0000':

@@ -8,6 +8,8 @@
 #include <sys/types.h>
 
 namespace ams::mitm::lanplay {
+inline constexpr unsigned JoinAttempts = 8;
+inline constexpr unsigned JoinIntervalMs = 500;
 struct Endpoint {
     uint32_t ipv4;
     uint16_t port;
@@ -33,6 +35,7 @@ bool Configure(uint32_t node, const Endpoint &endpoint);
 int Scan(const void *filter, size_t filter_size, const NodeRoomLocator *selected, Found found, void *user);
 bool Host(uint64_t game);
 bool Join(const char *code, uint64_t game);
+bool ResolveJoinCode(const void *network_info, size_t size, const NodeRoomLocator *pin, char (&code)[7]);
 void Leave();
 Snapshot State();
 bool GetHostedRoom(HostedRoom *out);

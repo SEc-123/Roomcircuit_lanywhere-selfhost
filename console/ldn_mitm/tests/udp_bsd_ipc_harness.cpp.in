@@ -206,7 +206,7 @@ static void testExplicitUdpBind(BsdSpyService &service, GameNamespace &kernel) {
     for (bool room_only : {false, true}) {
         assert(!service.Socket({&result}, {&error}, AF_INET, SOCK_DGRAM, 0) && result >= 0);
         const int fd = result;
-        const auto local = tcpstream::MakeAddress({room_only ? 0x0a0d1111u : 0x7f000001u, 0});
+        const auto local = tcpstream::MakeAddress({room_only ? lanywhere::MyIp() : 0x7f000001u, 0});
         assert(!service.Bind({&result}, {&error}, fd, Input(&local, sizeof(local))) && !result);
         assert(!service.GetSockName({&result}, {&error}, {&length}, fd, Output(address, sizeof(address))) && !result);
         tcpstream::Endpoint bound{};
@@ -450,6 +450,7 @@ int main(){
  testSocketRecipients(*service,kernel);
  testVirtualSocketQueries(*service);
  testImplicitPortAndWait();
+ testUdpRoomReentry();
  testUdpLateReplies();
  testUdpHandoffs();
  testRoomEntryDuringWait(*service, kernel);

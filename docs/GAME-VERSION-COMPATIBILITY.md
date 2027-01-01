@@ -12,7 +12,7 @@ RoomCircuit asks you to match updates when it can verify a documented conflict. 
 | Pokémon Brilliant Diamond and Shining Pearl | Local Wireless requires matching updates. [Nintendo update notes](https://www.nintendo.com/au/support/articles/how-to-update-pokemon-brilliant-diamond-and-pokemon-shining-pearl/) |
 | Pokémon Legends: Arceus | Both players need the same update. [Nintendo update notes](https://www.nintendo.com/au/support/articles/how-to-update-pokemon-legends-arceus/) |
 | Pokémon Legends: Z-A | All players need the same update for local play. [Nintendo multiplayer guide](https://en-americas-support.nintendo.com/app/answers/detail/a_id/68627/p/1076/c/871) |
-| Splatoon 3 | The Shoal's 3.1.0 and 6.0.0 updates each break compatibility with their earlier versions. [Nintendo update history](https://www.nintendo.com/en-gb/Support/Nintendo-Switch/Game-Updates/Splatoon-3-Update-History-2358763.html) |
+| Splatoon 3 | Match the full version number at the Shoal. Even 12.0.0 and 12.0.1 cannot play together. [Nintendo update history](https://support.nintendo.com/jp/switch/software_support/av5ja/1201.html) |
 | Super Mario 3D World + Bowser’s Fury | Version 1.2.2 supports local play with 1.2.1, 1.2.0 and 1.1.0. It is incompatible with 1.0.0. [Nintendo update notes](https://www.nintendo.com/en-gb/Support/Nintendo-Switch/Game-Updates/How-to-Update-Super-Mario-3D-World-Bowser-s-Fury-1920668.html) |
 | Bayonetta 2 | Version 1.2.0 supports local play with 1.1.0. It is incompatible with 1.0.0. [Nintendo update notes](https://support.nintendo.com/jp/switch/software_support/ae98a/120.html) |
 

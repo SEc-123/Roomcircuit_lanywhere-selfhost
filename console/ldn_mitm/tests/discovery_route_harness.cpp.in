@@ -127,6 +127,7 @@ bool TrustedCommunityEndpoint(u32, u16);
 bool QueryCapabilities(int fd, u32 *flags, int timeout_ms, u32 *status = nullptr);
 /* ACTUAL_CAPS */
 namespace ldn {
+ struct NetworkInfo;
  constexpr u32 ScanFilterFlag_LocalCommunicationId=1;
  struct ScanFilter{u32 flag=1;struct {struct {u64 localCommunicationId=42;}intentId;}networkId;bool valid=true;};
 }
@@ -141,7 +142,7 @@ static bool MakeMatchFilter(const ldn::ScanFilter &f,u8 (&out)[MatchFilterSize])
 static int enter_calls=0;static sockaddr_in entered_server{};static std::string entered_provider,entered_name;static bool matched=false;
 static bool MatchArmed(){return matched;}static void CancelMatch(){matched=false;}
 static Result Enter(u8,const u8*,size_t,const sockaddr_in *pinned=nullptr,u8 *error=nullptr,const u8 *owner=nullptr,const DiscoveryRoute *route=nullptr,GameRoute *joined=nullptr);
-Result JoinRoom(const char*,u64,const DiscoveryRoute*,GameRoute *joined=nullptr);
+Result JoinRoom(const char*,u64,const DiscoveryRoute*,GameRoute *joined=nullptr,const ldn::NetworkInfo *target=nullptr);
 /* ACTUAL_JOIN */
 static Result Enter(u8 type,const u8 *body,size_t size,const sockaddr_in *pinned,u8*,const u8*,const DiscoveryRoute *route,GameRoute *joined){
  if(type==T_Join && size>=CodeLength+NickLength) {

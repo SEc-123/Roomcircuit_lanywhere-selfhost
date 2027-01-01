@@ -66,7 +66,7 @@ struct LDUdpSocket final : Pollable {
  /* UDP_CLOSE */
 };
 class LANDiscovery {public:
- StationFilter acceptFilter{};RoomAdmission pendingRoomAdmission{};
+ StationFilter acceptFilter{};RoomAdmission stationAdmission{};
  static constexpr size_t MaxScanResults=8;
  std::recursive_mutex pollMutex,scanResultsMutex,tcpBindingLock;
  bool initialized=true,onlineGame=true,autoRoom=true,roomScanActive=false;
@@ -79,13 +79,13 @@ class LANDiscovery {public:
  bool stop=false;
  int loopPoll();
  unsigned notifications=0,leaves=0,bindings=0;
- void pollRoom();void onRoomMessage(u8,u8,const void*,size_t);
+ void pollRoom();void onRoomMessage(u8,u8,const void*,size_t,bool&);
  Result getNetworkInfo(NetworkInfo*);Result getNetworkInfo(NetworkInfo*,NodeLatestUpdate*,int);
  void resetStations(){for(auto&s:stations)s.reset();}
  void leaveAutoRoom(){onlineGame=false;autoRoom=false;leaves++;}
  void onNetworkInfoChanged(bool=false){notifications++;}void setState(CommState s){state=s;notifications++;}
  void refreshTcpBinding(){bindings++;}
- int stationCount(){return 0;}void updateNodes(){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}
+ int stationCount(){return 0;}void updateNodes(bool=false,bool=false){}void onSyncNetwork(NetworkInfo*){}void onDisconnectFromHost(){}
 };
 /* FUNCTIONS */
 }
@@ -112,11 +112,12 @@ int main(){
  scanner.roomScanActive=true;scanner.activeScanFilter.flag=ScanFilterFlag_LocalCommunicationId;
  scanner.activeScanFilter.networkId.intentId.localCommunicationId=42;
  response.networkId.intentId.localCommunicationId=99;
- for(int id=0;id<64;id++){response.common.bssid.raw[0]=id;scanner.onRoomMessage(0,static_cast<u8>(lanywhere::LdnMsg::ScanResp),&response,sizeof(response));}
+ bool newGuests=false;
+ for(int id=0;id<64;id++){response.common.bssid.raw[0]=id;scanner.onRoomMessage(0,static_cast<u8>(lanywhere::LdnMsg::ScanResp),&response,sizeof(response),newGuests);}
  assert(scanner.udp->scanResults.empty());response.networkId.intentId.localCommunicationId=42;
  for(int active:{0,1}){
   scanner.roomScanActive=active;
-  for(int id=0;id<64;id++){response.common.bssid.raw[0]=id;scanner.onRoomMessage(0,static_cast<u8>(lanywhere::LdnMsg::ScanResp),&response,sizeof(response));}
+  for(int id=0;id<64;id++){response.common.bssid.raw[0]=id;scanner.onRoomMessage(0,static_cast<u8>(lanywhere::LdnMsg::ScanResp),&response,sizeof(response),newGuests);}
   assert(scanner.udp->scanResults.size()==(active?8:0));
  }
  scanner.state=CommState::StationConnected;scanner.nodeChanges[0].stateChange=NodeStateChange_Connect;

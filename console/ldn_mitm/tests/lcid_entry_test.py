@@ -9,7 +9,7 @@ source=(ROOT/'console/ldn_mitm/source/lan_discovery.cpp').read_text()
 cache=(ROOT/'console/ldn_mitm/source/game_identity_cache.cpp').read_text()
 relay=(ROOT/'console/ldn_mitm/source/lanywhere_relay.cpp').read_text()
 functions='\n'.join(slices.function(source,name) for name in [
- 'static bool MatchesScanFilter(', 'Result LANDiscovery::resolveGameLcid(',
+ 'static bool MatchesScanFilter(', 'static bool RefreshPublicRoomCode(', 'Result LANDiscovery::resolveGameLcid(',
  'Result LANDiscovery::scan(', 'void LANDiscovery::onPublicGroup(', 'void LANDiscovery::leaveAutoRoom(',
  'Result LANDiscovery::createNetwork(', 'Result LANDiscovery::connect('])
 exact='\n'.join(slices.function(cache,name) for name in ['bool ReadAt(', 'GameCacheResult GameIdentityCacheExactRecord('])

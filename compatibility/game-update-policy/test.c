@@ -41,7 +41,14 @@ int main(void)
     assert(room_game_updates_incompatible(violet, "3.0.1", "4.0.0"));
     assert(room_game_updates_incompatible(splatoon, "3.0.1", "3.1.0"));
     assert(room_game_updates_incompatible(splatoon, "6.0.0", "5.2.0"));
-    assert(!room_game_updates_incompatible(splatoon, "6.0.1", "6.0.2"));
+    assert(room_game_updates_incompatible(splatoon, "6.0.1", "6.0.2"));
+    assert(room_game_updates_incompatible(splatoon, "11.3.0", "12.0.0"));
+    assert(room_game_updates_incompatible(splatoon, "12.0.1", "12.0.0"));
+    assert(room_game_updates_incompatible(splatoon, "12.0.0", "12.0.1"));
+    assert(!room_game_updates_incompatible(splatoon, "12.0.0", "v12.0.0"));
+    assert(!room_game_updates_incompatible(splatoon, "11.3.1", "12.0.0"));
+    assert(!room_game_updates_incompatible(splatoon, "12.0.1", "12.0.2"));
+    assert(!room_game_updates_incompatible(splatoon, "12.0.0", NULL));
     assert(room_game_updates_incompatible(mario3d, "1.2.2", "1.0.0"));
     assert(!room_game_updates_incompatible(mario3d, "1.2.2", "1.2.1"));
     assert(!room_game_updates_incompatible(mario3d, "1.1.0", "1.2.2"));

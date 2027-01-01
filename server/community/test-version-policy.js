@@ -40,6 +40,24 @@ int main(void) {
     execFileSync('cc', ['-std=c11', '-I'+path.dirname(header), file, '-o', exe]);
     const inputs = [];
     for (const app of apps) for (const a of versions) for (const b of versions) inputs.push([app, a, b]);
+    const splatoon = '0100C2500FC20000';
+    const releases = [
+        '1.0.0', '1.1.0', '1.1.1', '1.1.2', '1.2.0', '1.2.1', '2.0.0', '2.0.1', '2.1.0',
+        '2.1.1', '3.0.0', '3.0.1', '3.1.0', '3.1.1', '4.0.0', '4.0.1', '4.0.2', '4.1.0',
+        '5.0.0', '5.0.1', '5.1.0', '5.2.0', '6.0.0', '6.0.1', '6.0.2', '6.1.0', '7.0.0',
+        '7.1.0', '7.2.0', '8.0.0', '8.1.0', '9.0.0', '9.1.0', '9.2.0', '9.3.0', '10.0.0',
+        '10.0.1', '10.1.0', '11.0.0', '11.0.1', '11.1.0', '11.2.0', '11.3.0', '12.0.0', '12.0.1',
+    ];
+    for (const a of releases) {
+        for (const b of releases) {
+            assert.equal(incompatible(splatoon, a, b), a !== b, `Splatoon 3 ${a} vs ${b}`);
+            inputs.push([splatoon, a, b]);
+        }
+        for (const b of ['11.3.1', '12.0.2', 'unknown', 'v' + a]) {
+            assert.equal(incompatible(splatoon, a, b), false, `Splatoon 3 ${a} vs ${b}`);
+            inputs.push([splatoon, a, b], [splatoon, b, a]);
+        }
+    }
     const native = execFileSync(exe, [], {input: inputs.map(pair=>pair.join(' ')).join('\n'), encoding:'utf8'});
     assert.equal(native.length, inputs.length);
     inputs.forEach(([app, a, b], i) => assert.equal(incompatible(app, a, b), native[i] === '1', [app,a,b].join(' ')));

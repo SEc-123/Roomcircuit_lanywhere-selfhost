@@ -195,7 +195,8 @@ namespace ams::mitm::lanywhere {
     // Compatibility name for game/relay fields. Member identity uses the index, IP and token.
     void Nickname(char *out, size_t size);
     Result CreateRoom(u64 game_id, const DiscoveryRoute *route = nullptr, GameRoute *joined = nullptr);
-    Result JoinRoom(const char *code, u64 game_id, const DiscoveryRoute *route = nullptr, GameRoute *joined = nullptr);
+    Result JoinRoom(const char *code, u64 game_id, const DiscoveryRoute *route = nullptr,
+                    GameRoute *joined = nullptr, const ldn::NetworkInfo *target = nullptr);
     void LeaveRoom();
     void LeaveGameRoom(const GameRoute &owned);
     void GetStatus(Status *out);
@@ -238,6 +239,7 @@ namespace ams::mitm::lanywhere {
     bool PublicEnabled();  // Self-hosted game rooms are always listed.
     // Nonzero only for a complete write to a live relay stream, not a remote ACK.
     void Publish(const void *network_info, size_t size, u64 host_program_id, u64 *published_epoch = nullptr);
+    bool WaitForRosterProcessing(u64 published_epoch);
     // Pregunta con una conexión aparte (no hace falta estar en una sala). Devuelve cuántos o -1.
     // from_app: la pide la lista de la app (no el juego al buscar grupo); el servidor lo cuenta aparte en el panel.
     int FindGroups(u64 local_communication_id, void (*found)(const char *code, const void *network_info, void *user), void *user,

@@ -60,6 +60,7 @@ prelude = r'''
 #include <poll.h>
 #include "tcp_stream_proxy.hpp"
 #include "rise_delivery.hpp"
+#include <functional>
 namespace rise = ams::mitm::lanywhere::rise;
 static rise::Delivery g_delivery;
 
@@ -124,6 +125,15 @@ struct Control{u8 from;LdnMsg msg;u16 size;u8 data[MaxControl];};
 static std::mutex g_lock,g_send_lock,g_queue_lock;
 static RelayState g_state=RelayState::InRoom;
 static std::atomic<bool> g_stream_ready{true};static std::atomic<u64> g_stream_epoch{10};
+static u64 g_roster_epoch{};
+static u32 g_roster_requests{};
+static std::atomic<u32> g_roster_replies{};
+static bool g_recovering=false;
+static u8 g_my_index=0;
+static char g_room_provider[33]="self";
+constexpr u32 CapabilityFilteredFind=16;
+static std::function<void()> tick;
+static void svcSleepThread(s64 ns) { assert(ns==10000000); tick(); }
 static u32 g_capabilities=255,g_my_ip=0x0a0d0101;static int g_tcp=41,g_udp=42;
 static char g_error[64]{};
 static Control g_controls[ControlQueueSize]{};static size_t g_control_head=0,g_control_count=0;
@@ -143,7 +153,11 @@ static ssize_t MockSend(int fd,const void *body,size_t size,int){
 static int MockShutdown(int fd,int how){assert(how==SHUT_RDWR);shutdowns.push_back(fd);return 0;}
 static int MockClose(int fd){closes.push_back(fd);return 0;}
 static int MockSocket(int,int,int){return 51;}
-static int MockPoll(pollfd *p,nfds_t n,int){for(size_t i=0;i<n;i++)p[i].revents=POLLIN;return 1;}
+static bool writable=true;
+static int MockPoll(pollfd *p,nfds_t n,int){
+ for(size_t i=0;i<n;i++) p[i].revents=p[i].events==POLLOUT && !writable ? 0 : p[i].events;
+ return 1;
+}
 #define send MockSend
 #define shutdown MockShutdown
 #define close MockClose
@@ -161,7 +175,8 @@ for name in ('le16','le32','le64','put16','put32','put64'):
 pieces += [function('bool SendFrameTo('), function('bool SendFrame('), function('bool SendControl('),
            function('void EnqueueControl('), function('void AddMember('),
            function('bool CaptureTcpTransport('), function('bool SendTcpFrame('), function('void CloseSockets('),
-           function('int MemberOfIp('), function('void HandleFrame('), function('ssize_t TakeControl('), declaration(relay,'        struct Session {')]
+           function('int MemberOfIp('), function('void HandleFrame('), function('bool WaitForRosterProcessing('),
+           function('ssize_t TakeControl('), declaration(relay,'        struct Session {')]
 
 # ReadFrame / ConnectServer and UDP registration are the mocked external boundary;
 # QueryCapabilities and Handshake below remain unchanged production functions.
@@ -247,6 +262,49 @@ assert 'u64' in handle[:handle.index('{')], 'A4 dispatch must receive the read-s
 pieces += [r'''
 int main(){
  unsigned checks=0;Configure();const auto open=Wire();
+ {
+  u8 caps[4]{};
+  unsigned ticks=0;
+  tick=[&] {
+   ++ticks;
+   if(ticks==1) HandleFrame(0x86,nullptr,0,10);
+   if(ticks==2) HandleFrame(T_CapsReply,caps,sizeof(caps),9);
+   if(ticks==3) HandleFrame(T_CapsReply,caps,3,10);
+   if(ticks==4) HandleFrame(T_CapsReply,caps,sizeof(caps),10);
+  };
+  assert(WaitForRosterProcessing(10) && ticks==4);
+  assert(writes.size()==1 && writes[0].bytes[2]==T_Caps);
+  ticks=0;
+  tick=[&] { ++ticks; };
+  assert(!WaitForRosterProcessing(10) && ticks==60);
+  ticks=0;
+  tick=[&] {
+   ++ticks;
+   if(ticks==1 || ticks==3) HandleFrame(T_CapsReply,caps,4,10);
+  };
+  assert(WaitForRosterProcessing(10) && ticks==3);
+  tick=[] { g_stream_epoch=11; };
+  assert(!WaitForRosterProcessing(10));
+  tick=[&] { HandleFrame(T_CapsReply,caps,4,11); };
+  assert(WaitForRosterProcessing(11));
+  tick={};
+  ResetMocks();
+  std::strcpy(g_room_provider,"lanywhere-public");
+  assert(WaitForRosterProcessing(11) && writes.empty());
+  std::strcpy(g_room_provider,"self");
+  g_recovering=true;
+  assert(!WaitForRosterProcessing(11) && writes.empty());
+  g_recovering=false;
+  writable=false;
+  assert(!WaitForRosterProcessing(11) && writes.empty());
+  writable=true;
+  send_results={-1};
+  assert(!WaitForRosterProcessing(11) && g_stream_ready && shutdowns.empty());
+  ResetMocks();
+  send_results={2};
+  assert(!WaitForRosterProcessing(11) && !g_stream_ready && shutdowns==std::vector<int>{41});
+  Configure();checks++;
+ }
  // The relay logger opens and flushes a file on each call. Keep repeated
  // roster traffic independent of SD latency while retaining other diagnostics.
  u8 roster[0x480]{};

@@ -38,7 +38,7 @@ inline int Scan(const void *, size_t, const NodeRoomLocator *, void (*)(const ch
 inline void Publish(const void *, size_t) { assert(false); }
 inline void Leave() { assert(false); }
 }
-[[maybe_unused]] static Result EnterDirectNode(bool, const char *, uint64_t, const DiscoveryRoute &, GameRoute *) {
+[[maybe_unused]] static Result EnterDirectNode(bool, const char *, uint64_t, const DiscoveryRoute &, GameRoute *, const void *) {
     assert(false); return 1;
 }
 

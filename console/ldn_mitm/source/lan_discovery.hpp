@@ -15,6 +15,7 @@
 #include "ldn_types.hpp"
 #include "station_filter.hpp"
 #include "room_admission.hpp"
+#include "recent_public_rooms.hpp"
 #include "lan_protocol.hpp"
 #include "lanywhere_relay.hpp"
 #include "tcp_stream_proxy.hpp"
@@ -105,6 +106,7 @@ namespace ams::mitm::ldn {
             LANDiscovery *discovery;
         public:
             std::unordered_map<MacAddress, NetworkInfo, MacHash> scanResults;
+            RecentPublicRooms recentRooms;
         public:
             LDUdpSocket(int fd, LANDiscovery *discovery);
             int getFd() override {
@@ -159,7 +161,7 @@ namespace ams::mitm::ldn {
             NetworkId publishedNetwork{};
             u64 publishedEpoch = 0, publishedAtMs = 0;
             StationFilter acceptFilter{};
-            RoomAdmission pendingRoomAdmission{};
+            RoomAdmission stationAdmission{};
             u16 listenPort;
             os::ThreadType workerThread;
             CommState state;
@@ -191,7 +193,7 @@ namespace ams::mitm::ldn {
             static void onPublicGroup(const char *code, const void *info, void *user);
             void worker();
             void pollRoom();
-            void onRoomMessage(u8 from, u8 msg, const void *data, size_t size);
+            void onRoomMessage(u8 from, u8 msg, const void *data, size_t size, bool &newGuests);
             void roomCloseStations();
             int loopPoll();
             void onSyncNetwork(NetworkInfo *info);
@@ -199,7 +201,7 @@ namespace ams::mitm::ldn {
             void onDisconnectFromHost();
             void onNetworkInfoChanged(bool contentChanged = false);
 
-            void updateNodes(bool contentChanged = false);
+            void updateNodes(bool contentChanged = false, bool newGuest = false);
             void resetStations();
             Result getFakeMac(MacAddress *mac);
             Result getNodeInfo(NodeInfo *node, const UserConfig *userConfig, u16 localCommunicationVersion);

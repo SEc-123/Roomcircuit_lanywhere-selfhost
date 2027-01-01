@@ -1579,8 +1579,8 @@ struct Impl {
                 if (peers[i].address && peers[i].fork && now - peers[i].last > 15000)
                     DropPeer(i);
         }
-        if (active && !hosting && !joined && join_attempts && now - join_retry_at >= 500) {
-            if (join_attempts < 8) {
+        if (active && !hosting && !joined && join_attempts && now - join_retry_at >= JoinIntervalMs) {
+            if (join_attempts < JoinAttempts) {
                 LdnUdp(Broadcast, 2, pending_join, sizeof(pending_join), true);
                 join_retry_at = now;
                 join_attempts++;
@@ -1970,6 +1970,40 @@ bool Host(uint64_t game) {
     }
     return true;
 }
+// Different LDN service objects share one transport scan. Temporary room
+// codes can change between Scan and Connect. Run under the same lifecycle
+// lock as Join, with the original identity and any explicit flavor selection.
+bool ResolveJoinCode(const void *network_info, size_t size, const NodeRoomLocator *pin, char (&code)[7]) {
+    const auto *wanted = static_cast<const uint8_t *>(network_info);
+    auto *impl = Peek();
+    if (!impl || !wanted || size != InfoBytes || !ValidInfo(wanted)) return false;
+    const auto find = [&] {
+        std::scoped_lock lock(impl->mutex);
+        if (!impl->configured || impl->active || impl->scanning || impl->collision) return false;
+        for (uint8_t flavor : {NodeFlavorStandard, NodeFlavorFork}) {
+            for (size_t i = 0; i < impl->scan_count; ++i) {
+                const auto &row = impl->scans[i];
+                if (impl->selected_scan >= 0 && impl->selected_scan != static_cast<int>(i)) continue;
+                if (row.locator.flavor != flavor || row.locator.host_ip != Le32(wanted + 0x68) ||
+                    std::memcmp(row.info, wanted, 0x26) || Le16(row.info + 0x96) != Le16(wanted + 0x96) ||
+                    row.info[0x62] == 1 || row.info[0x67] >= row.info[0x66]) continue;
+                if (pin && (!SameLocator(*pin, row.info, row.locator.host_ip, flavor) ||
+                            std::memcmp(pin->code, row.code, 6))) continue;
+                auto normalized = row;
+                if (!impl->ScanInfo(normalized)) continue;
+                std::memcpy(code, row.code, sizeof(code));
+                return true;
+            }
+        }
+        return false;
+    };
+    if (find()) return true;
+    uint8_t filter[96]{};
+    std::memcpy(filter, wanted, 32);
+    Put32(filter + 92, 0x23); // LCID, scene and session
+    return Scan(filter, sizeof(filter), pin, nullptr, nullptr) > 0 && find();
+}
+
 bool Join(const char *code, uint64_t game) {
     auto *impl = Get();
     if (!impl)

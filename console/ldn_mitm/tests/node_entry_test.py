@@ -44,7 +44,10 @@ constexpr u8 Features=3,T_Create=1,T_Join=2;
 constexpr u32 LanPlayNet=0x0a0d0000;
 namespace util {void Strlcpy(char *out,const char *in,size_t n){if(n)std::snprintf(out,n,"%s",in);}}
 namespace os {struct Tick {u64 ms;Tick ToTimeSpan()const{return *this;}u64 GetMilliSeconds()const{return ms;}};Tick GetSystemTick(){return {1000};}}
-namespace ldn {struct ScanFilter{u32 flag;struct{struct{u64 localCommunicationId;}intentId;}networkId;};}
+namespace ldn {
+struct NetworkInfo { u8 bytes[0x480]; };
+struct ScanFilter{u32 flag;struct{struct{u64 localCommunicationId;}intentId;}networkId;};
+}
 namespace tcpstream {constexpr u32 Capability=128,LegacyCapability=256;void ReceiveFrame(u64,const void*,size_t){}}
 enum class RelayState {Idle,Connecting,InRoom,Error};
 static std::mutex g_lock,g_match_lock,g_room_lifecycle_lock;
@@ -81,6 +84,11 @@ bool Configure(u32 node,Endpoint endpoint){if(state.active)return false;state.no
 void SetStreamReply(void(*)(u64,const void*,size_t)){if(configured)callback_ready=true;}
 bool Host(u64 game){assert(configured&&callback_ready);hosts++;state.active=state.hosting=true;state.game=game;state.address=LanPlayNet|0x1234;state.epoch=(u64(1)<<63)|next_epoch++;return true;}
 bool Join(const char *code,u64 game){assert(!strcmp(code,"ABC234"));joins++;return Host(game);}
+bool ResolveJoinCode(const void *,size_t n,const NodeRoomLocator *pin,char (&code)[7]){
+ assert(n==0x480 && pin && pin->flavor==NodeFlavorFork);
+ std::memcpy(code,pin->code,7);
+ return true;
+}
 void Leave(){state.active=false;callback_ready=false;leaves++;}
 int Scan(const void*,size_t,const NodeRoomLocator *locator,void(*)(const char*,const void*,void*),void*){scans++;saw_locator=locator!=nullptr;if(locator)seen_locator=*locator;return 1;}
 }
@@ -160,8 +168,13 @@ int main(){
  assert(FindDirectNodeGroups(captured.discovery,nullptr,found,nullptr)==1&&lanplay::saw_locator);
  assert(!memcmp(&lanplay::seen_locator,&request.locator,sizeof(request.locator))&&lanplay::state.node==3);
  const int attempts=lanplay::joins;
- assert(JoinRoom("ABC234",44,&captured.discovery,nullptr)!=0&&lanplay::joins==attempts);
- assert(JoinRoom("ABC234",43,&captured.discovery,&joined)==0&&lanplay::state.node==3&&central_entries==0);
+ ldn::NetworkInfo selectedRoom{};
+ g_state=RelayState::InRoom;
+ assert(JoinRoom("ABC234",43,&captured.discovery,&joined,&selectedRoom)!=0);
+ assert(g_state==RelayState::InRoom && lanplay::joins==attempts);
+ g_state=RelayState::Idle;
+ assert(JoinRoom("ABC234",44,&captured.discovery,nullptr,&selectedRoom)!=0&&lanplay::joins==attempts);
+ assert(JoinRoom("ABC234",43,&captured.discovery,&joined,&selectedRoom)==0&&lanplay::state.node==3&&central_entries==0);
  assert(lanplay::target.ipv4==htonl(0x0808080b));LeaveGameRoom(joined);cases++;
  request.locator.network_id[16]=0;assert(SelectNodeRoom(request)!=0);
  request.locator.network_id[16]=9;request.locator.host_ip=0xc0a80101;assert(SelectNodeRoom(request)!=0);

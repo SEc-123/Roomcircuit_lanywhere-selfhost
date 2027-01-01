@@ -18,6 +18,15 @@ namespace ams::mitm::udp {
 
     enum class Delivery : uint8_t { Legacy, Unicast, Broadcast };
 
+    // An explicit bind and the source selected by UDP connect() both scope
+    // reception to a local address. Only a bind adds to listener priority.
+    inline bool MatchesLocalAddress(uint32_t address, uint32_t local, Delivery kind) {
+        if (!address || !local || address == local) return true;
+        if (kind != Delivery::Broadcast) return false;
+        return address == UINT32_MAX || address == (local | 255u) ||
+               ((local >> 16) == 0x0a0d && address == (local | 65535u));
+    }
+
     // Independent receive queues refer to a logical socket, including all its
     // duplicated descriptors. A new socket can reuse a slot but not its generation.
     constexpr size_t ListenerSlots = 64;
@@ -41,13 +50,7 @@ namespace ams::mitm::udp {
             uint32_t bound_ip{};
             bool Matches(uint32_t ip, uint16_t src, uint16_t dst, Delivery kind, uint32_t local) const {
                 if (!key || port != dst || (peer_ip && (peer_ip != ip || peer_port != src))) return false;
-                // A virtual bind uses a kernel wildcard. Only the current local
-                // address can own unicast after changing rooms. Keep subnet
-                // broadcast listeners eligible for broadcasts alone.
-                if (!local_bind || !bound_ip || !local || bound_ip == local) return true;
-                if (kind != Delivery::Broadcast) return false;
-                return bound_ip == UINT32_MAX || bound_ip == (local | 255u) ||
-                       ((local >> 16) == 0x0a0d && bound_ip == (local | 65535u));
+                return MatchesLocalAddress(bound_ip, local, kind);
             }
         };
         Listener slots[ListenerSlots]{};

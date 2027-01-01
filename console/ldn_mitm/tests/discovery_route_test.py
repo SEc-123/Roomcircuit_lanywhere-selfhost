@@ -88,7 +88,7 @@ def main():
     assert 'g.route = context.route;' in function(discovery, 'void LANDiscovery::onPublicGroup(')
     connect = function(discovery, 'Result LANDiscovery::connect(')
     assert 'gameRoute.discovery = this->publicGroups[i].route;' in connect
-    assert 'JoinRoom(code, networkInfo->networkId.intentId.localCommunicationId, &gameRoute.discovery, &this->ownedGameRoute)' in connect
+    assert 'JoinRoom(code, networkInfo->networkId.intentId.localCommunicationId, &gameRoute.discovery, &this->ownedGameRoute, networkInfo)' in ' '.join(connect.split())
     template = Path(__file__).with_name('discovery_route_harness.cpp.in').read_text()
     for key, value in pieces.items():
         marker = '/* ACTUAL_' + key + ' */'

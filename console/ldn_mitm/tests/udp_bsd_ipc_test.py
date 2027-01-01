@@ -81,7 +81,8 @@ a=base.index('namespace mitm::lanywhere {');b=base.index('namespace mitm::tcpstr
 base=base[:a]+r'''
 namespace sm::mitm { static constexpr int ResultShouldForwardToSession(){return 9001;} }
 namespace mitm::lanywhere {
-static u32 MyIp(){return 0x0a0d0102;}
+static u32 room_ip=0x0a0d0102;
+static u32 MyIp(){return room_ip;}
 static bool room=true;static RelayQueue queue;static int unavailable=0;static u32 sent_ip;static u16 sent_port,sent_source;static std::vector<u8> sent_data;
 static long NextDataSize(u16 port,u32 peer,u16 source,u64 key=0){return queue.NextSize(port,peer,source,key);}
 static void DiscardSocket(u64 key){queue.DiscardSocket(key);}

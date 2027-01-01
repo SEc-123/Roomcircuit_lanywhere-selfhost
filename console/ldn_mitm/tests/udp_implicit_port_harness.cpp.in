@@ -160,6 +160,98 @@ static void testImplicitPortAndWait() {
     std::cout << "PASS implicit UDP port, aliases, fd reuse and binding during poll/select/recv" << std::endl;
 }
 
+// The host keeps its address while a guest leaves and rejoins on a new IP.
+// Old game descriptors may outlive both the room and the first new packet.
+static void testUdpRoomReentry() {
+    GameNamespace kernel;
+    kernel.next = 30;
+    const sm::MitmProcessInfo owner{{435}, {0x0100c2500fc20000}};
+    BsdSpyService service(std::make_shared<Service>(Service{&kernel}), owner);
+    const u32 previous = lanywhere::room_ip, current = 0x0a0d015a;
+    const tcpstream::Endpoint host{0x0a0d4321, 41001};
+    const auto peer = tcpstream::MakeAddress(host);
+    int ret = -1, err = -1;
+    auto open = [&] {
+        assert(!service.Socket({&ret}, {&err}, AF_INET, SOCK_DGRAM, 0) && ret >= 0);
+        int one = 1;
+        assert(!::setsockopt(kernel.Real(ret), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)));
+        return ret;
+    };
+    auto bind = [&](int fd, u32 ip, u16 port) {
+        const auto local = tcpstream::MakeAddress({ip, port});
+        assert(!service.Bind({&ret}, {&err}, fd, Input(&local, sizeof(local))) && !ret);
+    };
+    auto name = [&](int fd) {
+        u8 address[16]{};
+        u32 length = 0;
+        tcpstream::Endpoint local{};
+        assert(!service.GetSockName({&ret}, {&err}, {&length}, fd, Output(address, sizeof(address))) && !ret);
+        assert(tcpstream::ReadAddress(address, length, &local) && local.port);
+        return local;
+    };
+    auto connect = [&](int fd) {
+        assert(!service.Connect({&ret}, {&err}, fd, Input(&peer, sizeof(peer))));
+        return ret;
+    };
+    auto close = [&](int fd) { assert(!service.Close({&ret}, {&err}, fd) && !ret); };
+    const u8 payload = 7;
+    enum class Binding { Implicit, Wildcard, Explicit };
+    for (auto binding : {Binding::Implicit, Binding::Wildcard, Binding::Explicit}) {
+        lanywhere::room_ip = previous;
+        const int old = open();
+        if (binding != Binding::Implicit) bind(old, binding == Binding::Wildcard ? 0 : previous, 0);
+        assert(!connect(old));
+        const auto local = name(old);
+        assert(local.ip == previous);
+        assert(!service.DuplicateSocket({&ret}, {&err}, {old, 0, 0}) && ret >= 0);
+        const int alias = ret;
+        lanywhere::room = false;
+        lanywhere::queue.Clear();
+        lanywhere::room_ip = current;
+        lanywhere::room = true;
+        auto push = [&](udp::Delivery kind) {
+            assert(lanywhere::queue.Push(host.ip, host.port, local.port, &payload, 1, kind, current));
+        };
+        auto receive = [&](int fd) {
+            u8 data = 0;
+            assert(!service.Recv({&ret}, {&err}, fd, 0x80, Output(&data, 1)));
+            if (ret == 1) assert(data == payload);
+            return ret;
+        };
+        // Both arrival before bind and a live same-port listener must work.
+        push(udp::Delivery::Unicast);
+        const int active = open();
+        bind(active, binding == Binding::Implicit ? current : 0, local.port);
+        if (binding == Binding::Wildcard) assert(!connect(active));
+        for (auto kind : {udp::Delivery::Unicast, udp::Delivery::Broadcast, udp::Delivery::Legacy}) {
+            if (kind != udp::Delivery::Unicast) push(kind);
+            tcpstream::NativePollFd fds[] = {{old, POLLIN, 0}, {active, POLLIN, 0}};
+            assert(!service.Poll({&ret}, {&err}, 2, 0, Input(fds, sizeof(fds)), Output(fds, sizeof(fds))));
+            assert(fds[0].revents == POLLERR && fds[1].revents == POLLIN);
+            assert(receive(alias) == -1 && err == 113);
+            assert(receive(active) == 1 && receive(active) == -1 && err == 11);
+        }
+        close(active);
+        lanywhere::sent_ip = 0;
+        assert(!service.Write({&ret}, {&err}, alias, Input(&payload, 1)) && ret < 0 && err == 113);
+        assert(!service.SendTo({&ret}, {&err}, old, 0, Input(&payload, 1), Input(&peer, sizeof(peer))));
+        assert(ret < 0 && err == 99 && !lanywhere::sent_ip);
+        if (binding == Binding::Explicit) {
+            assert(connect(old) == -1 && err == 99 && name(alias).ip == previous);
+        } else {
+            assert(!connect(alias) && name(old).ip == current && name(old).port == local.port);
+            assert(!service.Write({&ret}, {&err}, old, Input(&payload, 1)) && ret == 1);
+            assert(lanywhere::sent_ip == host.ip && lanywhere::sent_source == local.port);
+            push(udp::Delivery::Unicast);
+            assert(receive(alias) == 1);
+        }
+        close(old);
+        close(alias);
+    }
+    lanywhere::room_ip = previous;
+    std::cout << "PASS same-host rejoin, first UDP packet, stale aliases and reconnect source" << std::endl;
+}
+
 // Stop the first session after the kernel has produced its reply, but before
 // BsdSpyService processes it. Reopening the same number in the second session
 // must not strand a packet already queued for the new socket or its alias.

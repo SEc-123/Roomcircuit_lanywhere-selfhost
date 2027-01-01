@@ -1,5 +1,5 @@
 // Offline shell only. Real rooms, messages and account replies are never cached.
-const CACHE = 'roomcircuit-shell-4';
+const CACHE = 'roomcircuit-shell-5';
 const assets = ['/', '/index.html', '/app.js', '/icons.js', '/home.js','/game-art.js','/waiting.svg', '/plans.js','/version.js','/chat.js','/settings.js',
     '/base.css','/plans.css','/chat.css','/settings.css','/logo.svg','/logo-192.png','/logo-512.png','/app.webmanifest'];
 self.addEventListener('install', e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(assets)).then(()=>self.skipWaiting())));

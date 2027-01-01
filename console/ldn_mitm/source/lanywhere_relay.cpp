@@ -116,6 +116,11 @@ namespace ams::mitm::lanywhere {
         u64 g_last_game_send_ms{};
         u32 g_capabilities;
         std::atomic<u64> g_stream_epoch{1};
+        // Only the host's join path requests CAPS on a running game socket.
+        // Count replies in TCP order, including a late reply after a timeout.
+        u64 g_roster_epoch{};
+        u32 g_roster_requests{};
+        std::atomic<u32> g_roster_replies{};
         // Set under g_lock on fresh admission only. RESUME keeps the lease.
         u64 g_room_start_epoch = 0;
         std::atomic<bool> g_stream_ready{false};
@@ -775,6 +780,11 @@ namespace ams::mitm::lanywhere {
             std::scoped_lock lk(g_lock);
             if(g_stream_epoch.load()!=read_epoch)return;
             switch (type) {
+                case T_CapsReply:
+                    if (size == sizeof(u32) && read_epoch == g_roster_epoch &&
+                        g_roster_replies.load() < g_roster_requests)
+                        ++g_roster_replies;
+                    break;
                 case T_MemberJoined: if (size >= 37) AddMember(body); break;
                 case T_MemberLeft:
                     if (size >= 1 && body[0] < MaxMembers) {
@@ -1755,14 +1765,26 @@ namespace ams::mitm::lanywhere {
     }
 
     namespace {
-        Result EnterDirectNode(bool hosting, const char *code, u64 game_id, const DiscoveryRoute &route, GameRoute *joined) {
-            if (!DirectNodeRoute(route) || !game_id || g_direct_session.load()) return ResultRelayFailed();
+        Result EnterDirectNode(bool hosting, const char *code, u64 game_id, const DiscoveryRoute &route,
+                               GameRoute *joined, const ldn::NetworkInfo *target = nullptr) {
+            if (!DirectNodeRoute(route) || !game_id) return ResultRelayFailed();
             std::scoped_lock lifecycle(g_room_lifecycle_lock);
-            if (!DiscoveryRouteStillSelected(route)) return ResultRelayFailed();
+            if (g_direct_session.load() || InRoom() || !DiscoveryRouteStillSelected(route)) return ResultRelayFailed();
             const lanplay::Endpoint endpoint{route.ipv4, route.port};
             if (hosting && !lanplay::Probe(endpoint)) return ResultCommunityUnreachable();
             LeaveCurrentRoom();
             const bool configured = lanplay::Configure(route.node_id, endpoint);
+            char currentCode[CodeLength + 1]{};
+            if (configured && !hosting && target) {
+                const auto *pin = route.selected_code[0] ? &route.node_locator : nullptr;
+                if (!lanplay::ResolveJoinCode(target, sizeof(*target), pin, currentCode) ||
+                    !DiscoveryRouteStillSelected(route)) {
+                    std::scoped_lock lock(g_lock);
+                    SetError("This game room is no longer available.");
+                    return ResultRelayFailed();
+                }
+                code = currentCode;
+            }
             // Configure creates the lazy transport instance. Register before Host/Join can emit streams.
             if (configured) lanplay::SetStreamReply(tcpstream::ReceiveFrame);
             if (!configured || !(hosting ? lanplay::Host(game_id) : lanplay::Join(code, game_id))) {
@@ -1822,7 +1844,8 @@ namespace ams::mitm::lanywhere {
         R_RETURN(Enter(T_Create, body, sizeof(body), nullptr, nullptr, nullptr, route, joined));
     }
 
-    Result JoinRoom(const char *code, u64 game_id, const DiscoveryRoute *route, GameRoute *joined) {
+    Result JoinRoom(const char *code, u64 game_id, const DiscoveryRoute *route, GameRoute *joined,
+                    const ldn::NetworkInfo *target) {
         if (joined) *joined = {};
         if (route && (!DiscoveryRouteStillSelected(*route) ||
             (route->selected_game_id && (route->selected_game_id != game_id ||
@@ -1832,7 +1855,7 @@ namespace ams::mitm::lanywhere {
             if (g_state != RelayState::InRoom) g_state = RelayState::Error;
             return ResultRelayFailed();
         }
-        if (route && DirectNodeRoute(*route)) return EnterDirectNode(false, code, game_id, *route, joined);
+        if (route && DirectNodeRoute(*route)) return EnterDirectNode(false, code, game_id, *route, joined, target);
         if (MatchArmed()) CancelMatch();
         u8 body[CodeLength + NickLength + 8 + 1] = {};
         std::memcpy(body, code, std::min(std::strlen(code), CodeLength));
@@ -2059,6 +2082,51 @@ namespace ams::mitm::lanywhere {
         // silently falling back to a local-only room on damaged settings.
         if (!LoadServer()) return true;
         return g_public;
+    }
+
+    bool WaitForRosterProcessing(u64 published_epoch) {
+        u32 request;
+        {
+            std::scoped_lock lock(g_lock);
+            if (!published_epoch || published_epoch != g_stream_epoch.load() || !g_stream_ready.load() ||
+                g_recovering || g_state != RelayState::InRoom || g_my_index != 0) return false;
+            if (std::strcmp(g_room_provider, "self") || !(g_capabilities & CapabilityFilteredFind)) return true;
+            // The relay processes PUBLISH, SYNC and then CAPS on the same
+            // stream. PONG is unsuitable here: a keepalive may be in flight.
+            if (g_roster_epoch != published_epoch) {
+                g_roster_epoch = published_epoch;
+                g_roster_requests = 0;
+                g_roster_replies = 0;
+            }
+            // This extra ordering request is optional. Never queue behind a
+            // busy writer or hold the room lock waiting for TCP buffer space.
+            std::unique_lock writer(g_send_lock, std::try_to_lock);
+            if (!writer || g_tcp < 0 || !g_stream_ready.load() || published_epoch != g_stream_epoch.load())
+                return false;
+            pollfd socket{g_tcp, POLLOUT, 0};
+            if (::poll(&socket, 1, 0) != 1 || !(socket.revents & POLLOUT) ||
+                (socket.revents & (POLLHUP | POLLERR | POLLNVAL))) return false;
+            const u8 frame[] = {1, 0, T_Caps};
+            const auto written = ::send(g_tcp, frame, sizeof(frame), MSG_DONTWAIT);
+            if (written != static_cast<ssize_t>(sizeof(frame))) {
+                if (written > 0) {
+                    g_stream_ready = false;
+                    ::shutdown(g_tcp, SHUT_RDWR);
+                }
+                return false;
+            }
+            request = ++g_roster_requests;
+        }
+        // The room worker must be free to read replies and game data. A lost
+        // stream or slow relay must not indefinitely stall the LDN worker.
+        const auto start = os::GetSystemTick();
+        for (unsigned i = 0; i < 60; ++i) {
+            if (!g_stream_ready.load() || published_epoch != g_stream_epoch.load()) return false;
+            if (g_roster_replies.load() >= request) return true;
+            if ((os::GetSystemTick() - start).ToTimeSpan().GetMilliSeconds() >= 600) return false;
+            svcSleepThread(10000000LL);
+        }
+        return false;
     }
 
     void Publish(const void *network_info, size_t size, u64 host_program_id, u64 *published_epoch) {

@@ -13,6 +13,8 @@ namespace ams::mitm::storage { inline bool StorageUseCurrent(){ return false; } 
 #include <vector>
 #include <arpa/inet.h>
 #include "ldn_types.hpp"
+#include "recent_public_rooms.hpp"
+#include "room_admission.hpp"
 #include "lcid_policy.hpp"
 #include "public_scan_pages.hpp"
 using Result=int;
@@ -76,9 +78,36 @@ bool MatchArmed(){return quick;}void CancelMatch(){quick=false;}
 MatchScanResult ScanMatch(const ldn::ScanFilter&f,ldn::NetworkInfo*,const DiscoveryRoute*){++match_calls;seen_scan=f.networkId.intentId.localCommunicationId;return quick?MatchScanResult::Empty:MatchScanResult::Manual;}
 bool InRoom(){return current.room_epoch!=0;}
 bool SendControl(u8,LdnMsg,const void*,size_t){++effects;return true;}
-int FindGroupsFilteredPage(const ldn::ScanFilter&f,u32 offset,u32*next,void(*found)(const char*,const void*,void*),void*user,const DiscoveryRoute*r){++effects;++page_calls;assert(offset==0);assert(!std::strcmp(r->provider,current.discovery.provider));seen_scan=f.networkId.intentId.localCommunicationId;*next=UINT32_MAX;if(have_offer)found("ABCDEF",&offered,user);return have_offer?1:0;}
+static const char *offer_code = "ABCDEF";
+static int page_error = 0;
+static bool change_during_lookup = false;
+static u32 last_filter = 0;
+static char joined_code[8]{};
+int FindGroupsFilteredPage(const ldn::ScanFilter &f, u32 offset, u32 *next,
+                           void (*found)(const char*,const void*,void*), void *user, const DiscoveryRoute *r) {
+    ++effects;
+    ++page_calls;
+    assert(offset == 0 && !std::strcmp(r->provider, current.discovery.provider));
+    seen_scan = f.networkId.intentId.localCommunicationId;
+    last_filter = f.flag;
+    *next = UINT32_MAX;
+    if (page_error) return page_error;
+    if (have_offer) found(offer_code, &offered, user);
+    if (change_during_lookup) ++current.discovery.selection_epoch;
+    return have_offer ? 1 : 0;
+}
 Result CreateRoom(u64 id,const DiscoveryRoute*r,GameRoute*joined){++effects;assert(!std::strcmp(r->provider,"self"));seen_create=id;current.discovery=*r;current.discovery.selection_epoch=0;current.room_epoch=1;current.room_token=42;*joined=current;if(create_race){current.room_epoch++;if(create_race==2)current.room_token++;}return 0;}
-Result JoinRoom(const char*,u64 id,const DiscoveryRoute*r,GameRoute*joined){++effects;assert(!std::strcmp(r->provider,current.discovery.provider));seen_join=id;current.room_epoch=1;current.room_token=42;*joined=current;return 0;}
+Result JoinRoom(const char *code, u64 id, const DiscoveryRoute *r, GameRoute *joined, const ldn::NetworkInfo *target) {
+    ++effects;
+    assert(!std::strcmp(r->provider, current.discovery.provider));
+    assert(target && target->networkId.intentId.localCommunicationId==id);
+    util::Strlcpy(joined_code, code, sizeof(joined_code));
+    seen_join = id;
+    current.room_epoch = 1;
+    current.room_token = 42;
+    *joined = current;
+    return 0;
+}
 Result JoinMatch(const ldn::NetworkInfo&info,u16,MatchJoinAttempt*){++effects;seen_join=info.networkId.intentId.localCommunicationId;current.room_epoch=1;return 0;}
 bool FinishMatch(const MatchJoinAttempt&,bool){return true;}
 void LeaveRoom(){++leaves;current.room_epoch=current.room_token=0;}
@@ -92,9 +121,10 @@ GameCacheResult GameIdentityCacheLookup(u64,u64,GameIdentity*out){++identity_loo
 }
 namespace ams::mitm::ldn {
 constexpr int ModuleID=0xfd,LdnModuleId=0xcb;
+constexpr int LdnAcceptPolicy_AlwaysReject=1;
 enum class LANPacketType {Scan,Connect};
 struct MacLess {bool operator()(const MacAddress&a,const MacAddress&b)const{return std::memcmp(&a,&b,sizeof(a))<0;}};
-struct FakeUdp {std::map<MacAddress,NetworkInfo,MacLess>scanResults;int sendBroadcast(LANPacketType){++effects;++physical_calls;if(have_offer)scanResults.emplace(offered.common.bssid,offered);return 0;}};
+struct FakeUdp {RecentPublicRooms recentRooms;std::map<MacAddress,NetworkInfo,MacLess>scanResults;int sendBroadcast(LANPacketType){++effects;++physical_calls;if(have_offer)scanResults.emplace(offered.common.bssid,offered);return 0;}};
 struct FakeTcp {
  bool closed=false;
  int getFd(){return closed?-1:8;}
@@ -103,6 +133,7 @@ struct FakeTcp {
  int sendPacket(LANPacketType,const void*,size_t){++effects;return 0;}
 };
 class LANDiscovery {public:
+ RoomAdmission stationAdmission{};
  u64 hostProgramId=0,loggedWireLcid=0,loggedCanonicalLcid=0;bool loggedLcid=false;
  ScanFilter activeScanFilter{};
  std::recursive_mutex lifecycleMutex,pollMutex;bool initialized=true,roomScanActive=false,onlineGame=false;

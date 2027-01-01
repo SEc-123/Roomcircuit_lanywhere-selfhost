@@ -25,6 +25,32 @@ static inline uint32_t room_game_update_number(const char *text)
 
 #define ROOM_KNOWN_UPDATE(major, minor, patch) (((major) << 20) | ((minor) << 10) | (patch))
 
+/* Nintendo's Splatoon 3 update notes document a Local Wireless break at
+ * every listed update. Keep unlisted builds eligible for the in-game check. */
+static inline bool room_splatoon3_known_update(uint32_t version)
+{
+    static const uint32_t releases[] = {
+        ROOM_KNOWN_UPDATE(1, 0, 0), ROOM_KNOWN_UPDATE(1, 1, 0), ROOM_KNOWN_UPDATE(1, 1, 1),
+        ROOM_KNOWN_UPDATE(1, 1, 2), ROOM_KNOWN_UPDATE(1, 2, 0), ROOM_KNOWN_UPDATE(1, 2, 1),
+        ROOM_KNOWN_UPDATE(2, 0, 0), ROOM_KNOWN_UPDATE(2, 0, 1), ROOM_KNOWN_UPDATE(2, 1, 0),
+        ROOM_KNOWN_UPDATE(2, 1, 1), ROOM_KNOWN_UPDATE(3, 0, 0), ROOM_KNOWN_UPDATE(3, 0, 1),
+        ROOM_KNOWN_UPDATE(3, 1, 0), ROOM_KNOWN_UPDATE(3, 1, 1), ROOM_KNOWN_UPDATE(4, 0, 0),
+        ROOM_KNOWN_UPDATE(4, 0, 1), ROOM_KNOWN_UPDATE(4, 0, 2), ROOM_KNOWN_UPDATE(4, 1, 0),
+        ROOM_KNOWN_UPDATE(5, 0, 0), ROOM_KNOWN_UPDATE(5, 0, 1), ROOM_KNOWN_UPDATE(5, 1, 0),
+        ROOM_KNOWN_UPDATE(5, 2, 0), ROOM_KNOWN_UPDATE(6, 0, 0), ROOM_KNOWN_UPDATE(6, 0, 1),
+        ROOM_KNOWN_UPDATE(6, 0, 2), ROOM_KNOWN_UPDATE(6, 1, 0), ROOM_KNOWN_UPDATE(7, 0, 0),
+        ROOM_KNOWN_UPDATE(7, 1, 0), ROOM_KNOWN_UPDATE(7, 2, 0), ROOM_KNOWN_UPDATE(8, 0, 0),
+        ROOM_KNOWN_UPDATE(8, 1, 0), ROOM_KNOWN_UPDATE(9, 0, 0), ROOM_KNOWN_UPDATE(9, 1, 0),
+        ROOM_KNOWN_UPDATE(9, 2, 0), ROOM_KNOWN_UPDATE(9, 3, 0), ROOM_KNOWN_UPDATE(10, 0, 0),
+        ROOM_KNOWN_UPDATE(10, 0, 1), ROOM_KNOWN_UPDATE(10, 1, 0), ROOM_KNOWN_UPDATE(11, 0, 0),
+        ROOM_KNOWN_UPDATE(11, 0, 1), ROOM_KNOWN_UPDATE(11, 1, 0), ROOM_KNOWN_UPDATE(11, 2, 0),
+        ROOM_KNOWN_UPDATE(11, 3, 0), ROOM_KNOWN_UPDATE(12, 0, 0), ROOM_KNOWN_UPDATE(12, 0, 1),
+    };
+    for (unsigned i = 0; i < sizeof(releases) / sizeof(releases[0]); ++i)
+        if (version == releases[i]) return true;
+    return false;
+}
+
 /* These editions share a Local Wireless identity. Installed title metadata
  * alone cannot choose which edition the player will use. */
 static inline uint64_t room_game_update_alternate(uint64_t app_id)
@@ -65,7 +91,7 @@ static inline bool room_game_updates_incompatible(uint64_t app_id, const char *h
     case UINT64_C(0x01008F6008C5E000): /* Pokémon Violet */
         return true;
     case UINT64_C(0x0100C2500FC20000): /* Splatoon 3 */
-        return newer == ROOM_KNOWN_UPDATE(3, 1, 0) || newer == ROOM_KNOWN_UPDATE(6, 0, 0);
+        return room_splatoon3_known_update(a) && room_splatoon3_known_update(b);
     case UINT64_C(0x010028600EBDA000): /* Super Mario 3D World + Bowser's Fury */
         return newer == ROOM_KNOWN_UPDATE(1, 2, 2) && older == ROOM_KNOWN_UPDATE(1, 0, 0);
     case UINT64_C(0x01007960049A0000): /* Bayonetta 2 */

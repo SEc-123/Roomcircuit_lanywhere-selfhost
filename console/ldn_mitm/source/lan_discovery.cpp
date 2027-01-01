@@ -171,11 +171,10 @@ namespace ams::mitm::ldn {
     }
 
     void LANDiscovery::onSyncNetwork(NetworkInfo *info) {
-        // While joining a relay room, an earlier host snapshot can precede the
-        // one admitting us. Do not wake the game or publish a TCP binding yet.
-        if (this->state == CommState::Station && this->pendingRoomAdmission.guestIp &&
-            !this->pendingRoomAdmission.accepts(*info)) {
-            this->pendingRoomAdmission.sawIntermediate = true;
+        // A delayed pre-join snapshot can also arrive *after* admission.
+        // Never expose a connected station with a different host or no local slot.
+        if (this->stationAdmission.guestIp && !this->stationAdmission.accepts(*info)) {
+            if (this->state == CommState::Station) this->stationAdmission.sawIntermediate = true;
             return;
         }
         const bool update = this->state == CommState::StationConnected;
@@ -225,6 +224,7 @@ namespace ams::mitm::ldn {
 
     void LANDiscovery::onDisconnectFromHost() {
         LogFormat("onDisconnectFromHost state: %d", static_cast<int>(this->state));
+        this->stationAdmission = {};
         if (this->state == CommState::StationConnected) {
             this->setState(CommState::Station);
         }
@@ -564,8 +564,12 @@ namespace ams::mitm::ldn {
         // never an identity on which to enable our reserved auto-matching.
         const auto match = wrong_selection || gameRoute.room_epoch || !gameRoute.discovery.public_enabled || std::strcmp(gameRoute.discovery.provider, "self") ?
             lanywhere::MatchScanResult::Manual : lanywhere::ScanMatch(filter, &selected, &gameRoute.discovery);
+        const bool samePublicRoute = this->haveScanRoute && !this->lastScanWasMatch &&
+            !gameRoute.room_epoch && gameRoute.discovery.public_enabled &&
+            match == lanywhere::MatchScanResult::Manual && lanywhere::GameRouteStillCurrent(this->lastScanRoute);
         {
             std::scoped_lock lock(this->scanResultsMutex);
+            if (!samePublicRoute) this->udp->recentRooms.clear();
             this->udp->scanResults.clear();
             this->publicGroupCount = 0;
             this->lastScanWasMatch = match != lanywhere::MatchScanResult::Manual;
@@ -658,6 +662,13 @@ namespace ams::mitm::ldn {
             auto &info = item.second;
 
             if (MatchesScanFilter(filter, info)) {
+                for (size_t n = 0; n < this->publicGroupCount; ++n) {
+                    const auto &group = this->publicGroups[n];
+                    if (group.bssid == info.common.bssid) {
+                        this->udp->recentRooms.remember(info, group.code);
+                        break;
+                    }
+                }
                 pOutNetwork[i++] = info;
             }
         }
@@ -684,7 +695,7 @@ namespace ams::mitm::ldn {
         return count;
     }
 
-    void LANDiscovery::updateNodes(bool contentChanged) {
+    void LANDiscovery::updateNodes(bool contentChanged, bool newGuest) {
         int count = 0;
         for (auto &i : this->stations) {
             bool connected = i.getStatus() == NodeStatus::Connected;
@@ -711,6 +722,10 @@ namespace ams::mitm::ldn {
                 }
             }
         }
+
+        // Otherwise a game's first UDP datagram can overtake the roster on
+        // TCP and reach the relay before the guest is eligible to receive it.
+        if (newGuest && epoch && !lanywhere::WaitForRosterProcessing(epoch)) epoch = 0;
 
         // A failed PUBLISH or any failed SYNC must allow an immediate retry.
         this->publishedEpoch = epoch;
@@ -811,6 +826,7 @@ namespace ams::mitm::ldn {
         }
         // One worker must not consume another service object's control traffic.
         // Bound each pass even if the relay continuously refills its queue.
+        bool newGuests = false;
         for (unsigned processed = 0; processed < 24; ++processed) {
             ControlRequest request{};
             request.online = this->onlineGame;
@@ -831,9 +847,18 @@ namespace ams::mitm::ldn {
                 sizeof(this->controlBuffer), &SelectControl, &request);
             if (size < 0) break;
             if (static_cast<size_t>(size) <= sizeof(this->controlBuffer)) {
-                this->onRoomMessage(from, static_cast<u8>(msg), buffer, size);
+                // Publish consecutive admissions together. Never spend one
+                // network round trip per player while the later guests wait.
+                const bool endBatch = newGuests && msg != lanywhere::LdnMsg::Connect;
+                if (endBatch) {
+                    this->updateNodes(false, true);
+                    newGuests = false;
+                }
+                this->onRoomMessage(from, static_cast<u8>(msg), buffer, size, newGuests);
+                if (endBatch) break;
             }
         }
+        if (newGuests) this->updateNodes(false, true);
         this->refreshTcpBinding();
     }
 
@@ -858,7 +883,7 @@ namespace ams::mitm::ldn {
         tcpstream::UpdateGameSession(session);
     }
 
-    void LANDiscovery::onRoomMessage(u8 from, u8 msg, const void *data, size_t size) {
+    void LANDiscovery::onRoomMessage(u8 from, u8 msg, const void *data, size_t size, bool &newGuests) {
         // Avoid a synchronous SD write under pollMutex on each roster refresh.
         if (msg != static_cast<u8>(lanywhere::LdnMsg::Sync))
             lanywhere::Log("ldn: mensaje %u de %u (%zu bytes), estado %d", msg, from, size, static_cast<int>(this->state));
@@ -913,7 +938,8 @@ namespace ams::mitm::ldn {
                 slot->member = from;
                 *slot->nodeInfo = node;
                 slot->status = NodeStatus::Connected;
-                this->updateNodes();
+                if (!rejoin) newGuests = true;
+                else if (!newGuests) this->updateNodes();
                 break;
             }
             case lanywhere::LdnMsg::Sync: {
@@ -965,6 +991,7 @@ namespace ams::mitm::ldn {
     }
 
     void LANDiscovery::leaveAutoRoom() {
+        this->stationAdmission = {};
         this->onlineGame = false;
         if (this->autoRoom) {
             this->autoRoom = false;
@@ -1318,6 +1345,36 @@ namespace ams::mitm::ldn {
         return 0;
     }
 
+    static bool RefreshPublicRoomCode(const lanywhere::GameRoute &route, const PublicRoomIdentity &target,
+                                      char (&code)[lanywhere::CodeLength + 1]) {
+        ScanFilter filter{};
+        filter.flag = ScanFilterFlag_NetworkId;
+        filter.networkId = target.network;
+        struct Lookup {
+            const PublicRoomIdentity &target;
+            bool transientCode;
+            char *code;
+        } lookup{target, route.discovery.node_id >= 2 && !route.discovery.selected_game_id, code};
+        const auto found = [](const char *candidate, const void *data, void *context) {
+            const auto &search = *static_cast<const Lookup *>(context);
+            if (search.code[0] || (!search.transientCode && std::strcmp(candidate, search.target.code))) return;
+            NetworkInfo info;
+            std::memcpy(&info, data, sizeof(info));
+            if (!search.target.matches(info) || info.ldn.nodes[0].isConnected != 1 || info.ldn.nodes[0].nodeId != 0 ||
+                !info.ldn.nodeCount || info.ldn.nodeCount >= info.ldn.nodeCountMax ||
+                info.ldn.nodeCountMax > NodeCountMax || info.ldn.stationAcceptPolicy == LdnAcceptPolicy_AlwaysReject)
+                return;
+            util::Strlcpy(search.code, candidate, lanywhere::CodeLength + 1);
+        };
+        const int result = CollectPublicPages(
+            [&](u32 offset, u32 *next) {
+                if (!lanywhere::GameRouteStillCurrent(route)) return -1;
+                return lanywhere::FindGroupsFilteredPage(filter, offset, next, found, &lookup, &route.discovery);
+            },
+            [&]() { return code[0] != 0; }, lanywhere::GroupPageEnd, 16);
+        return result > 0 && code[0] && lanywhere::GameRouteStillCurrent(route);
+    }
+
     Result LANDiscovery::connect(const NetworkInfo *networkInfo, UserConfig *userConfig, u16 localCommunicationVersion) {
         std::scoped_lock lifecycle(this->lifecycleMutex);
         std::unique_lock state_lock(this->pollMutex);
@@ -1347,6 +1404,7 @@ namespace ams::mitm::ldn {
                         const auto found = this->udp->scanResults.find(networkInfo->common.bssid);
                         if (found == this->udp->scanResults.end() ||
                             std::memcmp(&found->second.networkId, &networkInfo->networkId, sizeof(NetworkId)) ||
+                            found->second.ldn.nodes[0].localCommunicationVersion != networkInfo->ldn.nodes[0].localCommunicationVersion ||
                             found->second.ldn.nodes[0].ipv4Address != networkInfo->ldn.nodes[0].ipv4Address) {
                             return MAKERESULT(ModuleID, 31);
                         }
@@ -1381,8 +1439,26 @@ namespace ams::mitm::ldn {
                 }
                 return rc;
             }
+            if (!code[0] && gameRoute.discovery.public_enabled && this->haveScanRoute && this->udp) {
+                // A rescan may have replaced the list while the game still
+                // displays the old row. Only retry a row returned on this route.
+                const auto *target = this->udp->recentRooms.find(*networkInfo);
+                if (target) {
+                    if (static_cast<u16>(target->version) != localCommunicationVersion)
+                        return MAKERESULT(ModuleID, 31);
+                    // A direct scan replaces every LAN Play code. The lifecycle
+                    // mutex pins the socket and history while the network runs.
+                    if (gameRoute.discovery.node_id >= 2) this->publicGroupCount = 0;
+                    state_lock.unlock();
+                    const bool found = RefreshPublicRoomCode(gameRoute, *target, code);
+                    state_lock.lock();
+                    if (!found || !this->initialized || this->state != CommState::Station)
+                        return MAKERESULT(ModuleID, 31);
+                }
+            }
             if (code[0]) {
-                if (R_FAILED(lanywhere::JoinRoom(code, networkInfo->networkId.intentId.localCommunicationId, &gameRoute.discovery, &this->ownedGameRoute))) {
+                if (R_FAILED(lanywhere::JoinRoom(code, networkInfo->networkId.intentId.localCommunicationId,
+                                                &gameRoute.discovery, &this->ownedGameRoute, networkInfo))) {
                     lanywhere::Log("ldn: no se pudo entrar en la sala %s", code);
                     return MAKERESULT(ModuleID, 31);
                 }
@@ -1537,28 +1613,33 @@ namespace ams::mitm::ldn {
             // its SYNC. A scanner alone never makes this ownership claim.
             tcpstream::Global().BeginBinding(pending);
         }
-        this->pendingRoomAdmission = {networkInfo->networkId, networkInfo->common.bssid,
+        this->stationAdmission = {networkInfo->networkId, networkInfo->common.bssid,
             networkInfo->ldn.nodes[0].ipv4Address, myNode.ipv4Address, localCommunicationVersion};
         if (!lanywhere::SendControl(host, lanywhere::LdnMsg::Connect, &myNode, sizeof(myNode), match)) {
-            this->pendingRoomAdmission = {};
+            this->stationAdmission = {};
             tcpstream::Global().EndBinding(this->tcpBindingId);
             this->hostMember = -1;
             this->onlineGame = false;
             return MAKERESULT(ModuleID, 32);
         }
         state_lock.unlock();
-        for (int i = 0; i < 30; i++) {
+        // Direct LAN Play can still be waiting for one of its last JOIN
+        // replies when the normal station wait ends. Allow two worker ticks.
+        constexpr unsigned pollMs = 100;
+        const unsigned timeoutMs = route.discovery.node_id >= 2 ?
+            lanplay::JoinAttempts * lanplay::JoinIntervalMs + 2 * pollMs : 3000;
+        for (unsigned elapsed = 0; elapsed < timeoutMs; elapsed += pollMs) {
             {
                 std::scoped_lock lock(this->pollMutex);
                 if (this->state != CommState::Station || this->hostMember != host) break;
             }
             if (match && !lanywhere::MatchJoinPending(*match)) break;
-            svcSleepThread(100000000L); // 100ms
+            svcSleepThread(pollMs * 1000000LL);
         }
         state_lock.lock();
-        const bool sawIntermediate = this->pendingRoomAdmission.sawIntermediate;
-        this->pendingRoomAdmission = {};
+        const bool sawIntermediate = this->stationAdmission.sawIntermediate;
         if (this->state != CommState::StationConnected) {
+            this->stationAdmission = {};
             tcpstream::Global().EndBinding(this->tcpBindingId);
             if (!this->autoRoom && !match && this->state == CommState::Station && this->hostMember == host) {
                 lanywhere::DisconnectManualStation(route, host, networkInfo->ldn.nodes[0].ipv4Address, false);

@@ -55,10 +55,20 @@ namespace ams::mitm::bsd {
             bool mayWaitForRoom() const { return used && (!bound_ip || virtual_bound); }
             bool watchesRoomPort() const { return bound_port && !physical_peer && mayWaitForRoom(); }
             bool roomReadsOnly() const { return virtual_bound || peer_ip; }
+            // A wildcard or unbound UDP socket acquires a local address at
+            // connect(). Keep it consistent with getsockname across re-entry.
+            u32 roomAddress() const { return virtual_bound ? bound_ip : connected_local_ip; }
+            bool acceptsRoomAddress() const {
+                const u32 address = roomAddress();
+                return !address || udp::MatchesLocalAddress(address, lanywhere::MyIp(), udp::Delivery::Broadcast);
+            }
+            bool roomUnavailable() const {
+                return roomReadsOnly() && (!lanywhere::InRoom() || !acceptsRoomAddress());
+            }
             bool rejectsDestination(u32 ip) const {
                 if (!bound_ip && !virtual_bound) return false;
                 const bool room = lanywhere::InRoom() && lanywhere::IsVirtual(ip);
-                return virtual_bound != room;
+                return virtual_bound != room || (virtual_bound && !acceptsRoomAddress());
             }
         };
 
@@ -211,7 +221,7 @@ namespace ams::mitm::bsd {
         void SyncListener(const SocketStats &socket) {
             if (socket.domain != AF_INET || socket.type != SOCK_DGRAM) return;
             const u16 port = socket.watchesRoomPort() && !socket.read_shutdown ? socket.bound_port : 0;
-            if (udp::listeners.Set(socket.identity, port, socket.peer_ip, socket.peer_port, socket.virtual_bound, socket.bound_ip))
+            if (udp::listeners.Set(socket.identity, port, socket.peer_ip, socket.peer_port, socket.virtual_bound, socket.roomAddress()))
                 lanywhere::DiscardSocket(socket.identity);
         }
 
@@ -314,7 +324,8 @@ namespace ams::mitm::bsd {
             const auto socket = UdpSocket(owner, fd);
             if (!socket.watchesRoomPort()) return false;
             return socket.read_shutdown ||
-                (lanywhere::InRoom() && lanywhere::HasData(socket.bound_port, socket.peer_ip, socket.peer_port, socket.identity));
+                (lanywhere::InRoom() && socket.acceptsRoomAddress() &&
+                 lanywhere::HasData(socket.bound_port, socket.peer_ip, socket.peer_port, socket.identity));
         }
 
         void Summary(const SocketStats &s, const char *why) {
@@ -483,7 +494,7 @@ namespace ams::mitm::bsd {
                 const auto udp = UdpSocket(owner, request[i].fd);
                 if (udp.roomReadsOnly()) request[i].events &= ~(PollIn | PollRdNorm);
                 // Still query native descriptors so simultaneous events are merged.
-                if (slice && ((udp.roomReadsOnly() && !lanywhere::InRoom()) ||
+                if (slice && (udp.roomUnavailable() ||
                     ((in_fds[i].events & (PollIn | PollRdNorm)) && udp.watchesRoomPort() && UdpReadable(owner, request[i].fd))))
                     slice = 0;
             }
@@ -502,7 +513,7 @@ namespace ams::mitm::bsd {
                 const auto udp = UdpSocket(owner, in_fds[i].fd);
                 if (udp.roomReadsOnly()) {
                     out_fds[i].revents &= ~(PollIn | PollRdNorm);
-                    if (!lanywhere::InRoom()) out_fds[i].revents |= 0x008; // POLLERR; Recv reports no route.
+                    if (udp.roomUnavailable()) out_fds[i].revents |= 0x008; // POLLERR; Recv reports no route.
                 }
                 if ((in_fds[i].events & (PollIn | PollRdNorm)) && UdpReadable(owner, in_fds[i].fd)) {
                     out_fds[i].revents |= in_fds[i].events & (PollIn | PollRdNorm);
@@ -567,7 +578,7 @@ namespace ams::mitm::bsd {
                 if (!sizes[0] || !bit(original[0], fd)) continue;
                 const auto udp = UdpSocket(owner, fd);
                 if (udp.roomReadsOnly()) put(request[0], fd, false);
-                if (sliced && current.microseconds && ((udp.roomReadsOnly() && !lanywhere::InRoom()) ||
+                if (sliced && current.microseconds && (udp.roomUnavailable() ||
                     (udp.watchesRoomPort() && UdpReadable(owner, fd)))) current.microseconds = 0;
             }
             tcpstream::IpcBuffer buffers[6]{};
@@ -581,7 +592,7 @@ namespace ams::mitm::bsd {
                 if(sizes[0]&&bit(original[0],fd)){
                     udp_ready = UdpReadable(owner, fd);
                 }
-                if (UdpSocket(owner, fd).roomReadsOnly() && !lanywhere::InRoom()) udp_ready = true;
+                if (UdpSocket(owner, fd).roomUnavailable()) udp_ready = true;
                 for(size_t set=0;set<3;set++)if(sizes[set]){
                     auto *data=static_cast<u8*>(outs[set]->GetPointer());
                     if(status.state==tcpstream::State::Pending)put(data,fd,false);
@@ -638,7 +649,8 @@ namespace ams::mitm::bsd {
                 return -1;
             }
             const auto socket = UdpSocket(owner, fd);
-            if (socket.descriptor_serial != serial || !socket.watchesRoomPort() || socket.read_shutdown) return -1;
+            if (socket.descriptor_serial != serial || !socket.watchesRoomPort() || socket.read_shutdown ||
+                !socket.acceptsRoomAddress()) return -1;
             u32 src_ip;
             u16 src_port;
             const ssize_t n = lanywhere::ReceiveData(socket.bound_port, buffer, size, &src_ip, &src_port,
@@ -704,7 +716,7 @@ namespace ams::mitm::bsd {
         const auto socket = UdpSocket(owner, fd);
         if (!socket.mayWaitForRoom() || (socket.physical_peer && (flags & BsdDontWait))) R_SUCCEED();
         *handled = true;
-        if (socket.roomReadsOnly() && !lanywhere::InRoom()) {
+        if (socket.roomUnavailable()) {
             *ret = -1; *err = ErrnoHost; *addrlen = 0; R_SUCCEED();
         }
         if (socket.read_shutdown) { *ret = 0; *err = 0; *addrlen = 0; R_SUCCEED(); }
@@ -742,7 +754,7 @@ namespace ams::mitm::bsd {
                 const auto current = UdpSocket(TcpOwner(m_client_info), fd);
                 if (current.descriptor_serial != socket.descriptor_serial) return {-1, 9, 0};
                 if (current.read_shutdown) return {0, 0, 0};
-                if (current.roomReadsOnly()) return {-1, lanywhere::InRoom() ? ErrnoAgain : ErrnoHost, 0};
+                if (current.roomReadsOnly()) return {-1, current.roomUnavailable() ? ErrnoHost : ErrnoAgain, 0};
                 const struct { s32 fd, flags; } in = {fd, flags | BsdDontWait};
                 struct { s32 ret, err; u32 addrlen; } recv{};
                 if (addr) {
@@ -794,7 +806,7 @@ namespace ams::mitm::bsd {
 
         // Mirror ReceiveVirtual: prefer the next matching room datagram, even
         // when it is empty. Wildcard sockets can also receive physical traffic.
-        const long next = socket.read_shutdown ? 0 :
+        const long next = socket.read_shutdown || !socket.acceptsRoomAddress() ? 0 :
             lanywhere::NextDataSize(socket.bound_port, socket.peer_ip, socket.peer_port, socket.identity);
         if (next < 0 && !socket.roomReadsOnly())
             return sm::mitm::ResultShouldForwardToSession();
@@ -911,7 +923,7 @@ namespace ams::mitm::bsd {
         const auto socket = UdpSocket(TcpOwner(m_client_info), fd);
         if (socket.used && socket.peer_ip) {
             if (socket.write_shutdown) { out_ret.SetValue(-1); out_errno.SetValue(32); R_SUCCEED(); }
-            if (!lanywhere::InRoom()) { out_ret.SetValue(-1); out_errno.SetValue(ErrnoHost); R_SUCCEED(); }
+            if (socket.roomUnavailable()) { out_ret.SetValue(-1); out_errno.SetValue(ErrnoHost); R_SUCCEED(); }
             const bool sent = lanywhere::SendData(socket.peer_ip, socket.bound_port, socket.peer_port, data.GetPointer(), data.GetSize());
             out_ret.SetValue(sent ? static_cast<s32>(data.GetSize()) : -1);
             out_errno.SetValue(sent ? 0 : NativeSendError(errno == EMSGSIZE));
@@ -962,6 +974,9 @@ namespace ams::mitm::bsd {
             const sockaddr_in *a = reinterpret_cast<const sockaddr_in *>(addr.GetPointer());
             const u32 dst = a->sin_family == AF_INET ? ntohl(a->sin_addr.s_addr) : 0;
             if (udp_socket.used && lanywhere::IsVirtual(dst)) {
+                if (!udp_socket.acceptsRoomAddress()) {
+                    out_ret.SetValue(-1); out_errno.SetValue(ErrnoAddr); R_SUCCEED();
+                }
                 u16 src_port = udp_socket.bound_port;
                 s32 port_err = 0;
                 if (!src_port) {
@@ -1267,9 +1282,9 @@ namespace ams::mitm::bsd {
         tcpstream::Endpoint local{};
         if(tcpstream::Global().Addresses(TcpOwner(m_client_info),fd,&local,nullptr)){TcpAddress(addr,local);ret.SetValue(0);error.SetValue(0);length.SetValue(16);R_SUCCEED();}
         const auto udp = UdpSocket(TcpOwner(m_client_info), fd);
-        if (udp.used && (udp.virtual_bound || (udp.peer_ip && udp.connected_local_ip && !udp.bound_ip))) {
+        if (udp.used && udp.roomAddress()) {
             ::ams::mitm::udp::local_address_queries.fetch_add(1, std::memory_order_relaxed);
-            TcpAddress(addr, {udp.virtual_bound ? udp.bound_ip : udp.connected_local_ip, udp.bound_port});
+            TcpAddress(addr, {udp.roomAddress(), udp.bound_port});
             ret.SetValue(0); error.SetValue(0); length.SetValue(16); R_SUCCEED();
         }
         tcpstream::Forward forward(m_forward_service.get(), TcpDispatch);
